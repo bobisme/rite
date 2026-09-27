@@ -251,16 +251,24 @@ fn format_time_ago(ts: DateTime<Utc>) -> String {
 /// Close a channel (hide from listings, preserves history).
 pub fn close(channel: &str) -> Result<()> {
     let state_file = ProjectState::new(state_path());
-    let mut state = state_file.load()?;
 
-    // Check if already closed
-    if state.closed_channels.contains(&channel.to_string()) {
+    // Check-and-set under one exclusive lock: a plain load()-then-save()
+    // would let a concurrent state write (e.g. another close/reopen, or a
+    // future channel_offsets update) land between the two and be lost
+    // (bn-202k), and would also let two concurrent `close` calls both pass
+    // the "already closed" check and double-push the channel.
+    let mut already_closed = false;
+    state_file.update(|state| {
+        if state.closed_channels.contains(&channel.to_string()) {
+            already_closed = true;
+        } else {
+            state.closed_channels.push(channel.to_string());
+        }
+    })?;
+
+    if already_closed {
         anyhow::bail!("Channel '{}' is already closed", channel);
     }
-
-    // Add to closed list
-    state.closed_channels.push(channel.to_string());
-    state_file.save(&state)?;
 
     println!("Closed channel '{}'", channel);
     Ok(())
@@ -269,16 +277,21 @@ pub fn close(channel: &str) -> Result<()> {
 /// Reopen a closed channel.
 pub fn reopen(channel: &str) -> Result<()> {
     let state_file = ProjectState::new(state_path());
-    let mut state = state_file.load()?;
 
-    // Check if actually closed
-    if !state.closed_channels.contains(&channel.to_string()) {
+    // See `close` above for why this is a check-and-set inside `update`
+    // rather than a separate load()/save() (bn-202k).
+    let mut not_closed = false;
+    state_file.update(|state| {
+        if !state.closed_channels.contains(&channel.to_string()) {
+            not_closed = true;
+        } else {
+            state.closed_channels.retain(|c| c != channel);
+        }
+    })?;
+
+    if not_closed {
         anyhow::bail!("Channel '{}' is not closed", channel);
     }
-
-    // Remove from closed list
-    state.closed_channels.retain(|c| c != channel);
-    state_file.save(&state)?;
 
     println!("Reopened channel '{}'", channel);
     Ok(())
@@ -319,14 +332,17 @@ pub fn delete(channel: &str) -> Result<()> {
 
     // Perform deletion in order: state → index → file
 
-    // 1. Remove from state (read cursors, closed channels list)
+    // 1. Remove from state (read cursors, closed channels list). Uses
+    // `update` for a single exclusive lock across the read-modify-write, not
+    // a separate load()/save(), so a concurrent state write isn't lost
+    // (bn-202k).
     let state_file = ProjectState::new(state_path());
-    let mut state = state_file.load()?;
-    state.channel_offsets.remove(channel);
-    state.last_seen.remove(channel);
-    state.index_offsets.remove(channel);
-    state.closed_channels.retain(|c| c != channel);
-    state_file.save(&state)?;
+    state_file.update(|state| {
+        state.channel_offsets.remove(channel);
+        state.last_seen.remove(channel);
+        state.index_offsets.remove(channel);
+        state.closed_channels.retain(|c| c != channel);
+    })?;
     eprintln!("✓ Removed from state");
 
     // 2. Remove from per-agent state
@@ -434,33 +450,34 @@ pub fn rename(old_name: &str, new_name: &str) -> Result<()> {
 
     // Perform rename in order: state → index → file
 
-    // 1. Update state (rename keys in maps and closed_channels list)
+    // 1. Update state (rename keys in maps and closed_channels list). Uses
+    // `update` for a single exclusive lock across the read-modify-write, not
+    // a separate load()/save(), so a concurrent state write isn't lost
+    // (bn-202k).
     let state_file = ProjectState::new(state_path());
-    let mut state = state_file.load()?;
+    state_file.update(|state| {
+        // Rename in channel_offsets
+        if let Some(offset) = state.channel_offsets.remove(old_name) {
+            state.channel_offsets.insert(new_name.to_string(), offset);
+        }
 
-    // Rename in channel_offsets
-    if let Some(offset) = state.channel_offsets.remove(old_name) {
-        state.channel_offsets.insert(new_name.to_string(), offset);
-    }
+        // Rename in last_seen
+        if let Some(last_seen) = state.last_seen.remove(old_name) {
+            state.last_seen.insert(new_name.to_string(), last_seen);
+        }
 
-    // Rename in last_seen
-    if let Some(last_seen) = state.last_seen.remove(old_name) {
-        state.last_seen.insert(new_name.to_string(), last_seen);
-    }
+        // Rename in index_offsets
+        if let Some(index_offset) = state.index_offsets.remove(old_name) {
+            state
+                .index_offsets
+                .insert(new_name.to_string(), index_offset);
+        }
 
-    // Rename in index_offsets
-    if let Some(index_offset) = state.index_offsets.remove(old_name) {
-        state
-            .index_offsets
-            .insert(new_name.to_string(), index_offset);
-    }
-
-    // Rename in closed_channels
-    if let Some(pos) = state.closed_channels.iter().position(|c| c == old_name) {
-        state.closed_channels[pos] = new_name.to_string();
-    }
-
-    state_file.save(&state)?;
+        // Rename in closed_channels
+        if let Some(pos) = state.closed_channels.iter().position(|c| c == old_name) {
+            state.closed_channels[pos] = new_name.to_string();
+        }
+    })?;
     eprintln!("✓ Updated state");
 
     // 2. Update agent states

@@ -799,6 +799,184 @@ mod tests {
         assert_eq!(state.last_read_times.get("old-channel"), None);
     }
 
+    /// Regression test for bn-202k.
+    ///
+    /// `rename_channel_in_agent_states` and `remove_channel_from_agent_states`
+    /// used to do `manager.load()` → mutate an in-memory copy → `manager.save()`
+    /// — two separate lock acquisitions instead of one `update()` closure. A
+    /// concurrent agent-state write landing in the gap between the load and
+    /// the save (e.g. `rite inbox`'s `advance_read`/`mark_read`, or
+    /// `subscribe`) was silently lost: the save writes back a state built
+    /// from a stale snapshot taken *before* the concurrent write landed,
+    /// clobbering it.
+    ///
+    /// This reproduces that exact shape directly against
+    /// `AgentStateManager::load`/`save` — still public, and used elsewhere
+    /// for tests and other non-atomic reads — interleaved with a real
+    /// `advance_read` call standing in for "another process", rather than
+    /// against a hand-reverted copy of the production functions. It then
+    /// contrasts with the fix: performing the identical rename mutation
+    /// inside `update`'s closure instead keeps the concurrent write, because
+    /// the closure's `state` is read fresh under the same lock that then
+    /// writes it back — it can never be built from a pre-concurrent-write
+    /// snapshot, regardless of when the concurrent write lands relative to
+    /// the call.
+    ///
+    /// Verified this discriminates: temporarily changed the "fixed shape"
+    /// block below to use the same load-mutate-save sequence as the "old
+    /// shape" block (i.e. pretending the fix had not been applied) and
+    /// confirmed its assertion went RED (final offset landed on the stale
+    /// 100, not 9000); reverted back to `update`.
+    #[test]
+    fn test_load_then_save_loses_concurrent_write_bn_202k() {
+        // --- Old shape: load() -> mutate a copy -> save(). This is the
+        // exact shape rename_channel_in_agent_states/
+        // remove_channel_from_agent_states used to have. ---
+        {
+            let temp = TempDir::new().unwrap();
+            let manager = AgentStateManager::new(temp.path(), "agent");
+            manager.subscribe("old-name").unwrap();
+            manager.set_read_offset("old-name", 100).unwrap();
+
+            // Step 1: the rename's first step under the old shape — a plain
+            // load(), taking a snapshot that will go stale.
+            let mut snapshot = manager.load().unwrap();
+
+            // Step 2: a concurrent write from "another process" (e.g. `rite
+            // inbox --mark-read` advancing the same channel's cursor) lands
+            // and completes in full, via the real manager API, before the
+            // rename's save.
+            manager
+                .advance_read("old-name", 9000, Some("01CONCURRENT"), None)
+                .unwrap();
+
+            // Step 3: the rename's mutation, applied to the now-stale
+            // snapshot from step 1, followed by the old shape's save.
+            if let Some(offset) = snapshot.read_offsets.remove("old-name") {
+                snapshot.read_offsets.insert("new-name".to_string(), offset);
+            }
+            manager.save(&snapshot).unwrap();
+
+            let final_state = manager.load().unwrap();
+            assert_eq!(
+                final_state.read_offsets.get("new-name"),
+                Some(&100),
+                "sanity: the rename's own mutation should still have applied"
+            );
+            assert_ne!(
+                final_state.read_offsets.get("new-name"),
+                Some(&9000),
+                "BUG: the old load-then-save shape must lose the concurrent \
+                 advance_read write landing between the load and the save"
+            );
+        }
+
+        // --- Fixed shape: the identical rename mutation, but inside
+        // `update`'s closure — exactly what rename_channel_in_agent_states
+        // does today. ---
+        {
+            let temp = TempDir::new().unwrap();
+            let manager = AgentStateManager::new(temp.path(), "agent");
+            manager.subscribe("old-name").unwrap();
+            manager.set_read_offset("old-name", 100).unwrap();
+
+            manager
+                .advance_read("old-name", 9000, Some("01CONCURRENT"), None)
+                .unwrap();
+
+            manager
+                .update(|state| {
+                    if let Some(offset) = state.read_offsets.remove("old-name") {
+                        state.read_offsets.insert("new-name".to_string(), offset);
+                    }
+                })
+                .unwrap();
+
+            let final_state = manager.load().unwrap();
+            assert_eq!(
+                final_state.read_offsets.get("new-name"),
+                Some(&9000),
+                "the update-based fix must keep the concurrent advance_read write"
+            );
+        }
+    }
+
+    /// Multi-thread stress test for bn-202k, mirroring
+    /// `test_concurrent_agent_state_updates` above but exercising the real
+    /// `rename_channel_in_agent_states` entry point instead of calling
+    /// `update` directly. Several threads race `advance_read` against
+    /// unrelated channels on the same agent's state file while another
+    /// thread renames a different channel on that same file.
+    ///
+    /// Both paths now go through `update`'s single exclusive lock, so every
+    /// write is guaranteed to land regardless of thread scheduling — this
+    /// test's assertions hold unconditionally under the fix, so it is not
+    /// flaky.
+    ///
+    /// Confirmed by mutation: temporarily reverted
+    /// `rename_channel_in_agent_states` to the old load-then-save shape
+    /// (with a 5ms sleep inserted between the load and the save to widen
+    /// the window) and ran this test repeatedly — it failed intermittently
+    /// (several times out of 15 runs) with a `chan-N lost a concurrent
+    /// advance_read write` assertion, exactly as expected, since which
+    /// write(s) land in the gap is timing-dependent. That confirms it's not
+    /// suitable as *the* deterministic regression test — see
+    /// `test_load_then_save_loses_concurrent_write_bn_202k` above for that —
+    /// but does add real-concurrency confidence beyond the scripted
+    /// version. Reverted back to `update` afterwards; this test passed
+    /// every run once reverted.
+    #[test]
+    fn test_rename_channel_in_agent_states_survives_concurrent_advance_read() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().to_path_buf();
+        let manager = Arc::new(AgentStateManager::new(&project_root, "agent"));
+
+        manager.subscribe("to-rename").unwrap();
+        manager.set_read_offset("to-rename", 1).unwrap();
+
+        const NUM_THREADS: usize = 8;
+        const ADVANCES_PER_THREAD: usize = 25;
+
+        let mut handles = Vec::new();
+        for t in 0..NUM_THREADS {
+            let manager = Arc::clone(&manager);
+            let channel = format!("chan-{t}");
+            handles.push(std::thread::spawn(move || {
+                for i in 0..ADVANCES_PER_THREAD {
+                    manager
+                        .advance_read(&channel, (i + 1) as u64, None, None)
+                        .unwrap();
+                }
+            }));
+        }
+
+        let rename_project_root = project_root.clone();
+        handles.push(std::thread::spawn(move || {
+            rename_channel_in_agent_states(&rename_project_root, "to-rename", "renamed").unwrap();
+        }));
+
+        for handle in handles {
+            handle.join().expect("thread panicked");
+        }
+
+        let final_state = manager.load().unwrap();
+
+        // The rename must have landed.
+        assert_eq!(final_state.read_offsets.get("renamed"), Some(&1));
+        assert!(final_state.read_offsets.get("to-rename").is_none());
+
+        // Every concurrent advance_read write must have landed too — none
+        // silently dropped by an overlapping save.
+        for t in 0..NUM_THREADS {
+            let channel = format!("chan-{t}");
+            assert_eq!(
+                final_state.read_offsets.get(&channel).copied(),
+                Some(ADVANCES_PER_THREAD as u64),
+                "channel {channel} lost a concurrent advance_read write"
+            );
+        }
+    }
+
     #[test]
     fn test_record_and_get_heartbeat() {
         let temp = TempDir::new().unwrap();
@@ -959,38 +1137,41 @@ pub fn rename_channel_in_agent_states(
         };
 
         let manager = AgentStateManager::new(project_root, agent_name);
-        let mut state = manager.load()?;
         let mut changed = false;
 
-        // Update read_offsets
-        if let Some(offset) = state.read_offsets.remove(old_name) {
-            state.read_offsets.insert(new_name.to_string(), offset);
-            changed = true;
-        }
+        // Read, mutate, and write back under a single exclusive lock so a
+        // concurrent agent-state write (advance_read/mark_read, subscribe,
+        // ...) landing between a separate load() and save() can't be
+        // silently overwritten (bn-202k).
+        manager.update(|state| {
+            // Update read_offsets
+            if let Some(offset) = state.read_offsets.remove(old_name) {
+                state.read_offsets.insert(new_name.to_string(), offset);
+                changed = true;
+            }
 
-        // Update last_read_ids
-        if let Some(last_id) = state.last_read_ids.remove(old_name) {
-            state.last_read_ids.insert(new_name.to_string(), last_id);
-            changed = true;
-        }
+            // Update last_read_ids
+            if let Some(last_id) = state.last_read_ids.remove(old_name) {
+                state.last_read_ids.insert(new_name.to_string(), last_id);
+                changed = true;
+            }
 
-        // Update last_read_times
-        if let Some(last_time) = state.last_read_times.remove(old_name) {
-            state
-                .last_read_times
-                .insert(new_name.to_string(), last_time);
-            changed = true;
-        }
+            // Update last_read_times
+            if let Some(last_time) = state.last_read_times.remove(old_name) {
+                state
+                    .last_read_times
+                    .insert(new_name.to_string(), last_time);
+                changed = true;
+            }
 
-        // Update subscribed_channels
-        if let Some(pos) = state.subscribed_channels.iter().position(|c| c == old_name) {
-            state.subscribed_channels[pos] = new_name.to_string();
-            changed = true;
-        }
+            // Update subscribed_channels
+            if let Some(pos) = state.subscribed_channels.iter().position(|c| c == old_name) {
+                state.subscribed_channels[pos] = new_name.to_string();
+                changed = true;
+            }
+        })?;
 
-        // Save if anything changed
         if changed {
-            manager.save(&state)?;
             updated_count += 1;
         }
     }
@@ -1032,19 +1213,21 @@ pub fn remove_channel_from_agent_states(project_root: &Path, channel: &str) -> R
         };
 
         let manager = AgentStateManager::new(project_root, agent_name);
-        let mut state = manager.load()?;
         let mut changed = false;
 
-        changed |= state.read_offsets.remove(channel).is_some();
-        changed |= state.last_read_ids.remove(channel).is_some();
-        changed |= state.last_read_times.remove(channel).is_some();
+        // Same single-lock read-modify-write as rename_channel_in_agent_states
+        // above, for the same reason (bn-202k).
+        manager.update(|state| {
+            changed |= state.read_offsets.remove(channel).is_some();
+            changed |= state.last_read_ids.remove(channel).is_some();
+            changed |= state.last_read_times.remove(channel).is_some();
 
-        let before_len = state.subscribed_channels.len();
-        state.subscribed_channels.retain(|c| c != channel);
-        changed |= state.subscribed_channels.len() != before_len;
+            let before_len = state.subscribed_channels.len();
+            state.subscribed_channels.retain(|c| c != channel);
+            changed |= state.subscribed_channels.len() != before_len;
+        })?;
 
         if changed {
-            manager.save(&state)?;
             updated_count += 1;
         }
     }

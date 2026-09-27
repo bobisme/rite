@@ -270,12 +270,61 @@ fn parse_line<T: DeserializeOwned>(
     }
 }
 
+/// If `file` is non-empty and its last byte is not `\n`, terminate it before
+/// the caller appends its own record.
+///
+/// A crash or a partial write can leave a file ending mid-line. Readers
+/// built on [`scan_lines`] never step past such a fragment (bn-3svk), so an
+/// append straight after one would glue the new record onto the fragment
+/// and lose both to every reader. Terminating the fragment first turns it
+/// into an ordinary complete line — one `parse_line` will fail to parse and
+/// report as a skipped line, same as any other corruption — and the new
+/// record that follows is intact and on its own line.
+///
+/// Cheap by construction: this reads exactly the file's last byte (a seek
+/// plus a 1-byte read), never the whole file. Must run while holding the
+/// file's exclusive lock, and `file` must be openable for both read and
+/// append (`.read(true).append(true)`) so the byte can be read and, if
+/// needed, the newline appended at the true EOF regardless of where the
+/// seek above left the file position.
+///
+/// Callers that read the file under the same lock before deciding whether
+/// to append (`append_if_reporting`) must call this only *after* that
+/// decision: the repair must not change what the read already reported, so
+/// a predicate that fails closed on a torn tail still sees it as an issue.
+fn repair_torn_tail(file: &File) -> Result<()> {
+    let len = file
+        .metadata()
+        .with_context(|| "Failed to stat file for torn-tail repair")?
+        .len();
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut last_byte = [0u8; 1];
+    (&*file)
+        .seek(SeekFrom::Start(len - 1))
+        .with_context(|| "Failed to seek to last byte for torn-tail repair")?;
+    let n = (&*file)
+        .read(&mut last_byte)
+        .with_context(|| "Failed to read last byte for torn-tail repair")?;
+
+    if n == 1 && last_byte[0] != b'\n' {
+        (&*file)
+            .write_all(b"\n")
+            .with_context(|| "Failed to terminate torn tail before append")?;
+    }
+
+    Ok(())
+}
+
 /// Append a single record to a JSONL file with exclusive locking.
 ///
 /// This ensures safe concurrent writes from multiple processes.
 pub fn append_record<T: Serialize>(path: &Path, record: &T) -> Result<()> {
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("Failed to open file for append: {}", path.display()))?;
@@ -283,6 +332,10 @@ pub fn append_record<T: Serialize>(path: &Path, record: &T) -> Result<()> {
     // Acquire exclusive lock (blocks until available)
     file.lock_exclusive()
         .with_context(|| format!("Failed to acquire lock on: {}", path.display()))?;
+
+    // A prior writer may have crashed mid-line; terminate that fragment
+    // before this record joins it (bn-1lt3).
+    repair_torn_tail(&file)?;
 
     // Serialize and write the record
     let json = serde_json::to_string(record).with_context(|| "Failed to serialize record")?;
@@ -311,12 +364,17 @@ pub fn append_records<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
 
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("Failed to open file for append: {}", path.display()))?;
 
     file.lock_exclusive()
         .with_context(|| format!("Failed to acquire lock on: {}", path.display()))?;
+
+    // A prior writer may have crashed mid-line; terminate that fragment
+    // before the batch joins it (bn-1lt3).
+    repair_torn_tail(&file)?;
 
     let mut writer = std::io::BufWriter::new(&file);
 
@@ -458,11 +516,20 @@ where
 
     report_issues(&issues);
 
-    // Check if we should append
+    // Check if we should append. The predicate decides on exactly what this
+    // read found — including a torn tail, reported above as a skipped line
+    // in `issues` — so the repair below must happen only after this call,
+    // never before it.
     if !predicate(&records, &issues) {
         // Lock is released when file is dropped
         return Ok(false);
     }
+
+    // A prior writer may have crashed mid-line; terminate that fragment
+    // before this record joins it (bn-1lt3). Deliberately after the
+    // predicate: the caller's fail-closed decision (see `sessions.rs`) must
+    // see the same `issues` a plain read would have reported.
+    repair_torn_tail(&file)?;
 
     // Append the record
     let json = serde_json::to_string(record).with_context(|| "Failed to serialize record")?;
@@ -1450,6 +1517,185 @@ mod tests {
         assert_eq!(full, vec![first, second]);
     }
 
+    /// bn-1lt3: the crash-simulating scenario from the bone. A writer dies
+    /// mid-line, leaving a fragment with no trailing `\n`. Before this fix,
+    /// `append_record` wrote straight after it, gluing the next record onto
+    /// the fragment and losing both. After it: the fragment becomes its own
+    /// terminated (and unparsable, hence damaged) line, and the appended
+    /// record is intact and independently readable.
+    #[test]
+    fn test_append_record_repairs_a_torn_tail_before_writing() {
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("crash.jsonl");
+
+        let before = TestRecord {
+            id: 1,
+            name: "before-crash".to_string(),
+        };
+        append_record(&path, &before).unwrap();
+
+        // Simulate a crash mid-write: a fragment with no trailing newline.
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"id\":2,\"name\":\"tor").unwrap();
+        }
+
+        let after = TestRecord {
+            id: 3,
+            name: "after-crash".to_string(),
+        };
+        append_record(&path, &after).unwrap();
+
+        // The file must now end in `\n`.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(*bytes.last().unwrap(), b'\n');
+
+        // Reading back: the new record is present, and exactly one
+        // damaged (skipped) line is reported for the repaired fragment —
+        // it is a terminated line now, not a torn tail, so a whole-file
+        // read parses it and fails, same as any other corrupt line.
+        let (records, issues) = read_records_reporting::<TestRecord>(&path).unwrap();
+        assert_eq!(records, vec![before, after]);
+        assert_eq!(issues.skipped.len(), 1, "{:?}", issues.skipped);
+        assert!(issues.damaged.is_empty());
+
+        // A follower using the offset-based continuation API must also see
+        // the appended record exactly once, never glued to the fragment.
+        let full = read_records_continuing::<TestRecord>(&path, None).unwrap();
+        assert_eq!(full.records, records);
+        assert_eq!(full.torn_tail, None, "the tail was repaired, not left open");
+    }
+
+    /// Same scenario through [`append_records`]: the batch appender must
+    /// repair a torn tail exactly like the single-record one, before
+    /// writing any record in the batch.
+    #[test]
+    fn test_append_records_repairs_a_torn_tail_before_writing() {
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("crash-batch.jsonl");
+
+        let before = TestRecord {
+            id: 1,
+            name: "before-crash".to_string(),
+        };
+        append_record(&path, &before).unwrap();
+
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"id\":2,\"name\":\"tor").unwrap();
+        }
+
+        let batch = vec![
+            TestRecord {
+                id: 3,
+                name: "after-crash-1".to_string(),
+            },
+            TestRecord {
+                id: 4,
+                name: "after-crash-2".to_string(),
+            },
+        ];
+        append_records(&path, &batch).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(*bytes.last().unwrap(), b'\n');
+
+        let (records, issues) = read_records_reporting::<TestRecord>(&path).unwrap();
+        let mut expected = vec![before];
+        expected.extend(batch);
+        assert_eq!(records, expected);
+        assert_eq!(issues.skipped.len(), 1, "{:?}", issues.skipped);
+    }
+
+    /// Same scenario through [`append_if_reporting`]: the predicate must see
+    /// the torn tail as an issue (fail-closed callers, like `sessions.rs`,
+    /// rely on this), and the repair — which happens only once the
+    /// predicate has already decided to append — must not change that.
+    #[test]
+    fn test_append_if_reporting_repair_happens_after_predicate_sees_the_torn_tail() {
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("crash-if.jsonl");
+
+        let before = TestRecord {
+            id: 1,
+            name: "before".to_string(),
+        };
+        append_record(&path, &before).unwrap();
+
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"id\":2,\"name\":\"tor").unwrap();
+        }
+
+        let mut saw_issue = false;
+        let record = TestRecord {
+            id: 3,
+            name: "after".to_string(),
+        };
+        let appended = append_if_reporting(&path, &record, |existing, issues| {
+            saw_issue = !issues.is_empty();
+            // Append anyway (unlike sessions.rs's fail-closed predicate) so
+            // the repair path runs.
+            existing == [before.clone()]
+        })
+        .unwrap();
+
+        assert!(
+            saw_issue,
+            "the predicate must see the torn tail as an issue"
+        );
+        assert!(appended);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(*bytes.last().unwrap(), b'\n');
+
+        let (records, issues) = read_records_reporting::<TestRecord>(&path).unwrap();
+        assert_eq!(records, vec![before, record]);
+        assert_eq!(issues.skipped.len(), 1);
+    }
+
+    /// A predicate that fails closed on any issue (sessions.rs's policy)
+    /// must still refuse to append while a torn tail is present: the repair
+    /// runs only after the predicate has already said yes, so declining
+    /// leaves the fragment exactly as it was.
+    #[test]
+    fn test_append_if_reporting_fail_closed_predicate_leaves_torn_tail_untouched() {
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("crash-fail-closed.jsonl");
+
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"{\"id\":1,\"name\":\"tor").unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+
+        let record = TestRecord {
+            id: 2,
+            name: "refused".to_string(),
+        };
+        let appended =
+            append_if_reporting(&path, &record, |_existing, issues| issues.is_empty()).unwrap();
+
+        assert!(!appended);
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before, after,
+            "a declined append must not repair the file either"
+        );
+    }
+
     /// Property tests for the shared pure core ([`scan_lines`]) and the
     /// file-based readers built on it ([`read_records_continuing`],
     /// [`read_records_from_offset`]), over arbitrary byte streams: a mix of
@@ -1524,6 +1770,28 @@ mod tests {
                 2 => (any::<u32>(), ".{0,10}", any::<u8>()).prop_map(|(id, name, cut_byte)| {
                     let json = serde_json::to_string(&TestRecord { id, name }).unwrap();
                     let cut = (cut_byte as usize) % (json.len() + 1);
+                    json.as_bytes()[..cut].to_vec()
+                }),
+            ]
+        }
+
+        /// Like [`arb_maybe_torn`], but `cut` is always strictly less than
+        /// the record's full JSON length: the fragment can never be a
+        /// complete, independently valid record. `arb_maybe_torn`'s
+        /// `cut == json.len()` case (full content, only the newline
+        /// missing) is exactly what a writer-side repair (bn-1lt3) turns
+        /// into a genuinely complete record — correct, but it would make a
+        /// test that repairs-then-reads unable to tell "the fragment" from
+        /// "a record that happened to complete" without also modeling that
+        /// case. Tests that go on to repair and read back use this instead,
+        /// so a non-empty result is unambiguously still-damaged after
+        /// termination.
+        fn arb_strictly_torn() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                3 => Just(Vec::new()),
+                2 => (any::<u32>(), ".{0,10}", any::<u8>()).prop_map(|(id, name, cut_byte)| {
+                    let json = serde_json::to_string(&TestRecord { id, name }).unwrap();
+                    let cut = (cut_byte as usize) % json.len();
                     json.as_bytes()[..cut].to_vec()
                 }),
             ]
@@ -1713,6 +1981,89 @@ mod tests {
                 let fresh = read_records_continuing::<TestRecord>(&path, None).unwrap();
                 prop_assert_eq!(&second.records, &fresh.records);
                 prop_assert_eq!(second.position.offset, fresh.position.offset);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// bn-1lt3: a torn tail left behind (by a crash, or by a copy
+            /// mid-append) must never swallow what a writer appends after
+            /// it. Write some complete lines, then a possibly-torn
+            /// fragment, then append fresh records through the real
+            /// appenders (`append_record`, and `append_if_reporting` with a
+            /// permissive predicate) — every appended record must be
+            /// readable afterwards, by both a whole-file read and a
+            /// follower resuming from scratch, and the file must end in
+            /// `\n` so nothing is left for a *later* append to glue onto.
+            #[test]
+            fn torn_tail_then_append_preserves_every_appended_record(
+                lines in prop::collection::vec(arb_line(), 0..8),
+                torn in arb_strictly_torn(),
+                appended_ids in prop::collection::vec(any::<u32>(), 1..5),
+                use_append_if in prop::bool::ANY,
+            ) {
+                let complete = render_complete(&lines);
+
+                let temp = TempDir::new().unwrap();
+                let path = temp.path().join("torn-then-append.jsonl");
+                std::fs::write(&path, &complete).unwrap();
+                if !torn.is_empty() {
+                    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+                    file.write_all(&torn).unwrap();
+                }
+
+                let appended_records: Vec<TestRecord> = appended_ids
+                    .iter()
+                    .map(|&id| TestRecord {
+                        id,
+                        name: "appended".to_string(),
+                    })
+                    .collect();
+
+                for record in &appended_records {
+                    if use_append_if {
+                        // A permissive predicate: always append. Exercises
+                        // the same repair-after-predicate path as
+                        // `append_record` without the fail-closed policy
+                        // that a caller like `sessions.rs` layers on top.
+                        let ok = append_if_reporting(&path, record, |_existing, _issues| true)
+                            .unwrap();
+                        prop_assert!(ok);
+                    } else {
+                        append_record(&path, record).unwrap();
+                    }
+                }
+
+                // Every appended record must be present, in order, after
+                // whatever complete lines were already in the file.
+                let all: Vec<TestRecord> = read_records(&path).unwrap();
+                let mut expected = expected_records(&lines);
+                expected.extend(appended_records.iter().cloned());
+                prop_assert_eq!(&all, &expected);
+
+                // The file must now end in `\n`: no fragment left dangling.
+                let bytes = std::fs::read(&path).unwrap();
+                prop_assert_eq!(*bytes.last().unwrap(), b'\n');
+
+                // The repaired fragment (if any) is now one terminated,
+                // unparsable line, on top of whatever `Junk` lines `lines`
+                // already contributed: exactly that many skipped lines,
+                // never more — a repair must never eat into a complete
+                // line before it or an appended record after it.
+                let junk_lines = lines
+                    .iter()
+                    .filter(|l| matches!(l, LineKind::Junk(_)))
+                    .count();
+                let expected_skipped = junk_lines + usize::from(!torn.is_empty());
+                let (_, issues) = read_records_reporting::<TestRecord>(&path).unwrap();
+                prop_assert_eq!(issues.skipped.len(), expected_skipped, "{:?}", issues.skipped);
+
+                // A follower starting fresh (no continuation) must fold to
+                // the same records, with no torn tail left open.
+                let follower = read_records_continuing::<TestRecord>(&path, None).unwrap();
+                prop_assert_eq!(&follower.records, &all);
+                prop_assert_eq!(follower.torn_tail, None);
             }
         }
     }

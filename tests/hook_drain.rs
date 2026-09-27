@@ -165,24 +165,34 @@ fn send(project: &TestProject, channel: &str, body: &str, agent: &str) -> String
 /// Make the hook look last-fired long enough ago to be sweep-eligible.
 ///
 /// The sweep floor is measured against `last_fired`, so a test that has just
-/// fired the hook is inside it. hooks.jsonl is append-only with
-/// latest-record-wins, so an amended copy is a legitimate way to age it —
-/// the same way rite itself records every change.
+/// fired the hook is inside it. Since bn-1ojx, `build_active_hooks` folds
+/// `last_fired` as the max over *every* record of the id — needed so a
+/// stale bump synced in from another host can never look newer than a real
+/// firing — rather than whichever record is last in the file. Simply
+/// appending an amended copy with an earlier `last_fired`, as this used to
+/// do, would therefore lose to the real, more recent value already on disk
+/// instead of aging the hook at all. Rewrite the id's history down to just
+/// the aged record instead: with no higher `last_fired` left anywhere in
+/// the log for this id, the fold has no real value to lose to.
 fn age_last_fired(project: &TestProject, hook_id: &str, secs: i64) {
-    let mut record = json_lines(&hooks_file(project))
-        .into_iter()
+    let mut records = json_lines(&hooks_file(project));
+    let mut latest = records
+        .iter()
         .filter(|r| r["id"] == hook_id)
         .next_back()
+        .cloned()
         .expect("hook record");
     let aged = chrono::Utc::now() - chrono::Duration::seconds(secs);
-    record["last_fired"] = Value::String(aged.to_rfc3339());
+    latest["last_fired"] = Value::String(aged.to_rfc3339());
 
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(hooks_file(project))
-        .expect("open hooks.jsonl");
+    records.retain(|r| r["id"] != hook_id);
+    records.push(latest);
+
+    let mut file = std::fs::File::create(hooks_file(project)).expect("truncate hooks.jsonl");
     use std::io::Write;
-    writeln!(file, "{}", serde_json::to_string(&record).unwrap()).expect("append hook record");
+    for record in &records {
+        writeln!(file, "{}", serde_json::to_string(record).unwrap()).expect("write hook record");
+    }
 }
 
 /// Wait out a lease whose TTL is [`SHORT_LEASE_SECS`].

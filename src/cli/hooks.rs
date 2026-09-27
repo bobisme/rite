@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tracing::{info, instrument, warn};
 
@@ -1045,14 +1045,75 @@ pub fn test(hook_id: String, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-/// Build a map of active hooks (latest state per ID wins).
+/// Build a map of active hooks, folding every record of an id to one hook.
+///
+/// hooks.jsonl is append-only and, since bn-10ov's data dir sync work, not
+/// guaranteed to be in causal order: a `git merge` of two hosts' logs can
+/// put this host's older line after a remote's newer one. Plain "last line
+/// in the file wins" then picks the wrong record. hooks.jsonl has no
+/// per-record revision field (unlike `core::claims`, which folds by `(ts,
+/// event rank)` since bn-10ov — see that module), so a fully order-independent
+/// fold is not possible here yet; that needs a format change and is tracked
+/// by bn-2mn0. Two fields *can* be made order-independent without one,
+/// because of properties that hold for every writer:
+///
+/// - **Removal is sticky.** No command ever flips a hook back to
+///   `active: true` — `hooks add --name` only converges onto an *active*
+///   hook (a removed one falls through to creating a fresh id), and
+///   `hooks set` never touches `active` at all (see `apply_edit`). So a
+///   hook is removed if *any* of its records says `active: false`,
+///   regardless of file position. This is what stops a remote's stale
+///   "still active" bump (last_fired, or any other field) — appended after
+///   a local `hooks remove` by a merge — from resurrecting the hook.
+/// - **`last_fired` is monotone under a max fold.** Every writer only ever
+///   bumps it forward (to "now" at firing time) or copies it unchanged
+///   (`set`/`remove`/rename), so the true last-fired time is the max over
+///   all records of the id, independent of order.
+///
+/// Every other field keeps last-line-wins (latest record by file
+/// position). That is still order-dependent: a remote's stale `hooks set`
+/// bump landing after a local edit, by merge order rather than causally,
+/// wins and silently reverts the local edit. Fixing that needs each config
+/// record to carry its own `updated_at` so it can be folded by `(updated_at,
+/// file position)` like claims — tracked by bn-2mn0, which also moves
+/// `last_fired` out of the config record entirely.
+///
+/// O(n) in the number of records: one pass to fold, one pass over the
+/// (much smaller) per-id map to assemble the result.
 pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
-    let mut map: HashMap<String, Hook> = HashMap::new();
+    let mut latest: HashMap<&str, Hook> = HashMap::with_capacity(all_hooks.len());
+    let mut removed: HashSet<&str> = HashSet::new();
+    let mut max_last_fired: HashMap<&str, DateTime<Utc>> = HashMap::new();
+
     for hook in all_hooks {
-        map.insert(hook.id.clone(), hook.clone());
+        if !hook.active {
+            removed.insert(hook.id.as_str());
+        }
+        if let Some(last_fired) = hook.last_fired {
+            max_last_fired
+                .entry(hook.id.as_str())
+                .and_modify(|max| {
+                    if last_fired > *max {
+                        *max = last_fired;
+                    }
+                })
+                .or_insert(last_fired);
+        }
+        // Last line wins for everything else, including `active` on the
+        // hook that turns out to be the survivor: since removal is sticky,
+        // a surviving id has no `active: false` record anywhere, so its
+        // latest record's `active` field is already `true`.
+        latest.insert(hook.id.as_str(), hook.clone());
     }
-    // Remove inactive hooks
-    map.retain(|_, h| h.active);
+
+    let mut map: HashMap<String, Hook> = HashMap::with_capacity(latest.len());
+    for (id, mut hook) in latest {
+        if removed.contains(id) {
+            continue;
+        }
+        hook.last_fired = max_last_fired.get(id).copied();
+        map.insert(id.to_string(), hook);
+    }
     map
 }
 
@@ -2364,6 +2425,59 @@ mod tests {
         assert!(active.is_empty()); // Second record deactivated it
     }
 
+    /// bn-1ojx: a sync merge can put a remote's older line after a local
+    /// one. Here the local `hooks remove` is followed, by file position, by
+    /// a remote record that never saw the remove and still says
+    /// `active: true` (a stale `last_fired` bump, or any other stale
+    /// write). Sticky removal — a hook is gone if *any* record of its id is
+    /// inactive — must win regardless of which record is last in the file.
+    #[test]
+    fn test_merge_stale_active_bump_after_local_remove_stays_removed() {
+        let id = "hk-merge-a";
+        let mut local_remove = hook_fixture(id);
+        local_remove.active = false;
+
+        let mut remote_stale_bump = hook_fixture(id);
+        remote_stale_bump.active = true;
+        remote_stale_bump.last_fired = Some(Utc::now());
+
+        // File order after the merge: the local remove, then the remote's
+        // stale bump appended after it.
+        let hooks = vec![local_remove, remote_stale_bump];
+        let active = build_active_hooks(&hooks);
+        assert!(
+            !active.contains_key(id),
+            "a remote's stale active bump landing after a local remove must not resurrect the hook"
+        );
+    }
+
+    /// bn-1ojx: the mirror case for `last_fired`. A remote's older firing
+    /// lands, by file position, after a local newer one — the merge does
+    /// not know which host's clock is ahead. `last_fired` must be the max
+    /// over every record of the id, not whichever record is last.
+    #[test]
+    fn test_merge_older_remote_last_fired_after_local_newer_max_wins() {
+        let id = "hk-merge-b";
+        let t_new = Utc::now();
+        let t_old = t_new - chrono::Duration::seconds(100);
+
+        let mut local_newer = hook_fixture(id);
+        local_newer.last_fired = Some(t_new);
+
+        let mut remote_older = hook_fixture(id);
+        remote_older.last_fired = Some(t_old);
+
+        // File order after the merge: the local newer firing, then the
+        // remote's older one appended after it.
+        let hooks = vec![local_newer, remote_older];
+        let active = build_active_hooks(&hooks);
+        assert_eq!(
+            active.get(id).and_then(|h| h.last_fired),
+            Some(t_new),
+            "max(last_fired) must win regardless of file position"
+        );
+    }
+
     #[test]
     fn test_is_claim_available_no_claims() {
         // With no claims file, everything is available
@@ -2963,6 +3077,72 @@ mod tests {
                 Some("touched"),
                 "the concurrent `set`'s edit must not be lost (iteration {i})"
             );
+        }
+    }
+}
+
+/// Property: for one hook id, [`build_active_hooks`]'s `removed` and
+/// `last_fired` results do not depend on the order its records appear in —
+/// the property a sync merge can violate (bn-1ojx / bn-10ov). Every other
+/// field is *not* claimed to be order-independent (see the doc comment on
+/// [`build_active_hooks`]), so this only checks those two.
+#[cfg(test)]
+mod merge_fold_proptest {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn fixture_at(id: &str, active: bool, last_fired_secs: Option<i64>) -> Hook {
+        Hook {
+            id: id.to_string(),
+            channel: "test".to_string(),
+            condition: HookCondition::ClaimAvailable {
+                pattern: "p".to_string(),
+            },
+            command: vec!["echo".to_string()],
+            cwd: PathBuf::from("/tmp"),
+            cooldown_secs: 30,
+            last_fired: last_fired_secs
+                .map(|secs| DateTime::UNIX_EPOCH + chrono::Duration::seconds(secs)),
+            created_at: DateTime::UNIX_EPOCH,
+            created_by: None,
+            claim_release: Some(ClaimRelease::OnExit),
+            claim_pattern: None,
+            claim_owner: None,
+            priority: 0,
+            require_flag: None,
+            lease: None,
+            active,
+            description: None,
+            name: None,
+            owner: None,
+            extra: Default::default(),
+        }
+    }
+
+    /// A merge-shaped log for one hook id: any interleaving of `active`
+    /// flags and `last_fired` offsets, none of them causally ordered.
+    fn arb_records() -> impl Strategy<Value = Vec<(bool, Option<i64>)>> {
+        proptest::collection::vec((any::<bool>(), proptest::option::of(0i64..10_000)), 1..8)
+    }
+
+    proptest! {
+        #[test]
+        fn fold_of_removed_and_last_fired_is_order_independent(
+            (hooks, shuffled) in arb_records()
+                .prop_map(|records| {
+                    records
+                        .into_iter()
+                        .map(|(active, lf)| fixture_at("hk-order", active, lf))
+                        .collect::<Vec<_>>()
+                })
+                .prop_flat_map(|hooks| (Just(hooks.clone()), Just(hooks).prop_shuffle())),
+        ) {
+            let a = build_active_hooks(&hooks);
+            let b = build_active_hooks(&shuffled);
+            prop_assert_eq!(a.contains_key("hk-order"), b.contains_key("hk-order"));
+            if let (Some(ha), Some(hb)) = (a.get("hk-order"), b.get("hk-order")) {
+                prop_assert_eq!(ha.last_fired, hb.last_fired);
+            }
         }
     }
 }

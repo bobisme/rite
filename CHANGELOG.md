@@ -91,6 +91,20 @@ All notable changes to this project are documented here. This project adheres to
     from the same read they follow from, and `watch` now reports an
     unreadable channel file at startup instead of starting without context.
 
+- **A sync merge can no longer resurrect a removed hook, or make its
+  cooldown forget how recently it fired (bn-1ojx).** `hooks.jsonl` has no
+  revision field, so `build_active_hooks` folded each hook id to whichever
+  record was last in the file — after a merge that is file position, not
+  causal order. A remote's stale "still active" record (e.g. a `last_fired`
+  bump made before it saw a local `hooks remove`) landing after the removal
+  could bring the hook back; a remote's older firing landing after a
+  local newer one could roll `last_fired` backward. Both are now
+  order-independent: a hook is removed if *any* of its records is inactive
+  (no command ever reactivates one), and `last_fired` is the max over every
+  record of the id. Every other field is unchanged — still the latest
+  record by file position — which stays order-dependent until hook records
+  carry an `updated_at` (bn-2mn0).
+
 - **`rite hooks add` no longer loses a concurrent edit or hands out a
   colliding id (bn-295r).** Its `--name` converge check read the active
   hooks unlocked, then unconditionally appended the edited clone once it

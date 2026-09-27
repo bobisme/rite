@@ -21,7 +21,7 @@ use crate::core::presence::{self, PRESENCE_TTL_SECS};
 use crate::core::project::{
     channel_path, claims_path, hook_queue_path, hooks_audit_path, hooks_path,
 };
-use crate::storage::jsonl::{append_record, read_records};
+use crate::storage::jsonl::{append_computed, append_record, read_records};
 
 /// Reject a claim pattern a hook would otherwise store unchecked.
 ///
@@ -672,19 +672,24 @@ pub fn set(hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()>
         );
     }
 
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
-    let active = build_active_hooks(&all_hooks);
-
-    let hook = active
-        .get(&hook_id)
-        .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
-
-    // Clone the stored record so every field this build does not know about
-    // rides along untouched. See `UnknownFields` / bn-14o5.
-    let mut updated = hook.clone();
-    let changed = apply_edit(&mut updated, edit)?;
-
-    append_record(&hooks_path(), &updated).context("Failed to update hook")?;
+    // Fold to `hook_id`'s latest record and apply the edit under the file
+    // lock, rather than reading it here and appending the edited clone
+    // later: an edit (or a `hooks remove`) landing on `hook_id` in between
+    // would otherwise be silently overwritten by this stale copy. See
+    // `bump_last_fired` for the same shape on the firing path.
+    let mut changed: Vec<String> = Vec::new();
+    let updated = append_computed::<Hook, _>(&hooks_path(), |records| {
+        let active = build_active_hooks(records);
+        let Some(hook) = active.get(&hook_id) else {
+            return Ok(None);
+        };
+        // Clone the stored record so every field this build does not know
+        // about rides along untouched. See `UnknownFields` / bn-14o5.
+        let mut updated = hook.clone();
+        changed = apply_edit(&mut updated, edit)?;
+        Ok(Some(updated))
+    })?
+    .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
 
     match format {
         OutputFormat::Json => {
@@ -709,18 +714,21 @@ pub fn set(hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()>
 
 /// Remove (deactivate) a hook by ID.
 pub fn remove(hook_id: String, format: OutputFormat) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
-    let active = build_active_hooks(&all_hooks);
-
-    let hook = active
-        .get(&hook_id)
-        .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
-
-    // Append a deactivated copy
-    let mut deactivated = hook.clone();
-    deactivated.active = false;
-
-    append_record(&hooks_path(), &deactivated).context("Failed to deactivate hook")?;
+    // Fold to `hook_id`'s latest record under the file lock rather than
+    // reading it here and appending a deactivated clone afterward: a `hooks
+    // set` landing on `hook_id` in between would otherwise be reverted by
+    // this stale copy. See `bump_last_fired` for the same shape on the
+    // firing path.
+    append_computed::<Hook, _>(&hooks_path(), |records| {
+        let active = build_active_hooks(records);
+        Ok(active.get(&hook_id).map(|hook| {
+            let mut deactivated = hook.clone();
+            deactivated.active = false;
+            deactivated
+        }))
+    })
+    .context("Failed to deactivate hook")?
+    .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
 
     // A queue outlives the hook it was queued for, and nothing can ever
     // deliver it: every delivery path matches on the hook id, and that id is
@@ -854,25 +862,32 @@ pub fn drain(
 pub fn rename_channel_in_hooks(old_name: &str, new_name: &str) -> Result<usize> {
     let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
 
-    // Find hooks that need updating (only active hooks with matching channel)
+    // Candidate IDs only — which hooks currently reference `old_name`. The
+    // rename of each one is decided again below, under the lock, against
+    // that hook's latest record: this outer scan can go stale (a `hooks
+    // set`/`remove` racing this rename), and re-appending a clone captured
+    // here would silently overwrite whatever changed it.
     let active = build_active_hooks(&all_hooks);
-    let hooks_to_update: Vec<Hook> = active
+    let candidate_ids: Vec<String> = active
         .values()
         .filter(|h| h.channel == old_name)
-        .cloned()
+        .map(|h| h.id.clone())
         .collect();
 
-    let update_count = hooks_to_update.len();
-
-    // If no hooks need updating, return early
-    if update_count == 0 {
-        return Ok(0);
-    }
-
-    // Append updated versions with new channel name
-    for mut hook in hooks_to_update {
-        hook.channel = new_name.to_string();
-        append_record(&hooks_path(), &hook).context("Failed to update hook")?;
+    let mut update_count = 0;
+    for id in candidate_ids {
+        let appended = append_computed::<Hook, _>(&hooks_path(), |records| {
+            let active = build_active_hooks(records);
+            Ok(active.get(&id).filter(|h| h.channel == old_name).map(|h| {
+                let mut updated = h.clone();
+                updated.channel = new_name.to_string();
+                updated
+            }))
+        })
+        .context("Failed to update hook")?;
+        if appended.is_some() {
+            update_count += 1;
+        }
     }
 
     Ok(update_count)
@@ -1017,6 +1032,38 @@ pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
     // Remove inactive hooks
     map.retain(|_, h| h.active);
     map
+}
+
+/// Bump `last_fired` on `hook_id` without losing a concurrent edit.
+///
+/// The naive version of this — clone the `Hook` this evaluation read at its
+/// start, set `last_fired`, append the clone — appends a stale copy of every
+/// other field. If a `hooks remove` or `hooks set` landed on `hook_id` after
+/// this evaluation's read (evaluation can block a while, e.g. on a
+/// `ClaimRelease::OnExit` spawn), that append silently reverts it: a removed
+/// hook comes back `active: true`, or a `set` edit is undone.
+///
+/// This folds `hooks.jsonl` to `hook_id`'s latest record *under the file
+/// lock* and derives the appended record from that, not from the caller's
+/// copy. A hook whose latest record is inactive (removed) is left alone —
+/// the fold excludes it via [`build_active_hooks`], so a firing can never
+/// resurrect a hook that was removed in the meantime.
+///
+/// Errors are swallowed on purpose, matching every other call site that
+/// stamps `last_fired`: a failed bump must not fail the firing that already
+/// happened, and the next evaluation's cooldown/lease check is the backstop.
+fn bump_last_fired(hook_id: &str, now: DateTime<Utc>) {
+    let result = append_computed::<Hook, _>(&hooks_path(), |records| {
+        let active = build_active_hooks(records);
+        Ok(active.get(hook_id).map(|latest| {
+            let mut updated = latest.clone();
+            updated.last_fired = Some(now);
+            updated
+        }))
+    });
+    if let Err(error) = result {
+        warn!(hook_id, %error, "failed to record hook last_fired");
+    }
 }
 
 /// Whether any claim held at `now` overlaps `pattern`: the same test
@@ -1629,9 +1676,11 @@ pub(crate) fn sweep_stranded_queues(
             // spawn leaves its batch queued, so if the attempt did not move
             // the clock the hook would stay eligible and every rite command
             // on the machine would retry it until the lease TTL ran out.
-            let mut updated = hook.clone();
-            updated.last_fired = Some(now);
-            let _ = append_record(&hooks_path(), &updated);
+            //
+            // Folds to the hook's latest record under the lock rather than
+            // re-appending `hook` (read before the sweep started, and this
+            // sweep runs behind every command): see `bump_last_fired`.
+            bump_last_fired(&hook.id, now);
 
             record_firing(
                 &hook.id,
@@ -2166,10 +2215,12 @@ fn evaluate_hooks_inner(
             });
         }
 
-        // Update last_fired
-        let mut updated = hook.clone();
-        updated.last_fired = Some(now);
-        let _ = append_record(&hooks_path(), &updated);
+        // Update last_fired. Folds to the hook's latest record under the
+        // lock rather than re-appending `hook` (read at the top of this
+        // evaluation, before every gate above — including a blocking
+        // `ClaimRelease::OnExit` spawn — had a chance to run): see
+        // `bump_last_fired`.
+        bump_last_fired(&hook.id, now);
 
         // Audit log
         let firing = HookFiring {
@@ -2530,6 +2581,151 @@ mod tests {
         assert_eq!(hooks_to_process[0].id, "hk-low");
         assert_eq!(hooks_to_process[1].id, "hk-mid");
         assert_eq!(hooks_to_process[2].id, "hk-high");
+    }
+
+    // --- bn-tyx4: last_fired bump must fold to the latest record under the
+    // lock, not re-append whatever a slow evaluation read before it started.
+    //
+    // Both tests below are deterministic and need no threads: the
+    // interleaving write (`remove`/`set`) happens, in-process, after the
+    // stand-in for "what evaluation read at its start" and before the bump —
+    // exactly the window `bump_last_fired` closes by re-reading under the
+    // lock instead of trusting that stand-in. Reverting `bump_last_fired` to
+    // its old shape —
+    //   let mut updated = hook.clone();
+    //   updated.last_fired = Some(now);
+    //   let _ = append_record(&hooks_path(), &updated);
+    // — turns `test_last_fired_bump_does_not_resurrect_a_removed_hook` red:
+    // the stale `active: true` clone resurrects the removed hook.
+
+    /// Minimal active hook for the two regression tests below.
+    fn hook_fixture(id: &str) -> Hook {
+        Hook {
+            id: id.to_string(),
+            channel: "test".to_string(),
+            condition: HookCondition::ClaimAvailable {
+                pattern: "p".to_string(),
+            },
+            command: vec!["echo".to_string()],
+            cwd: PathBuf::from("/tmp"),
+            cooldown_secs: 30,
+            last_fired: None,
+            created_at: Utc::now(),
+            created_by: None,
+            claim_release: Some(ClaimRelease::OnExit),
+            claim_pattern: None,
+            claim_owner: None,
+            priority: 0,
+            require_flag: None,
+            lease: None,
+            active: true,
+            description: None,
+            name: None,
+            owner: None,
+            extra: Default::default(),
+        }
+    }
+
+    /// Points `RITE_DATA_DIR` at a fresh temp dir for the life of the guard.
+    struct DataDirGuard {
+        _temp: tempfile::TempDir,
+    }
+
+    impl DataDirGuard {
+        fn new() -> Self {
+            let temp = tempfile::TempDir::new().unwrap();
+            unsafe {
+                std::env::set_var(
+                    crate::core::project::DATA_DIR_ENV_VAR,
+                    temp.path().to_str().unwrap(),
+                );
+            }
+            Self { _temp: temp }
+        }
+    }
+
+    impl Drop for DataDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var(crate::core::project::DATA_DIR_ENV_VAR);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_last_fired_bump_does_not_resurrect_a_removed_hook() {
+        let _guard = DataDirGuard::new();
+        let hook_id = "hk-tyx4-a".to_string();
+        append_record(&hooks_path(), &hook_fixture(&hook_id)).unwrap();
+
+        // Stand-in for the record `evaluate_hooks_inner` read at the start of
+        // a (possibly slow) evaluation.
+        let read_at_start = build_active_hooks(&read_records(&hooks_path()).unwrap())
+            .get(&hook_id)
+            .cloned()
+            .expect("fixture hook must be active");
+        assert!(read_at_start.active);
+
+        // A `hooks remove` lands while that evaluation is still running.
+        remove(hook_id.clone(), OutputFormat::Text).unwrap();
+
+        // The evaluation that started with the stale read now bumps
+        // last_fired.
+        bump_last_fired(&hook_id, Utc::now());
+
+        let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+        assert!(
+            !build_active_hooks(&all_hooks).contains_key(&hook_id),
+            "a firing must never resurrect a hook removed while it ran"
+        );
+        let latest = all_hooks
+            .iter()
+            .rev()
+            .find(|h| h.id == hook_id)
+            .expect("hook must still have a record");
+        assert!(
+            !latest.active,
+            "the latest record must stay the removal, not a resurrected clone"
+        );
+    }
+
+    /// The other half of the fix: an unrelated field changing between the
+    /// read and the bump must not cost the bump itself. Folding to the
+    /// latest record and touching only `last_fired` keeps both the
+    /// concurrent edit and the new timestamp — never option (b), skip the
+    /// write whenever anything else changed.
+    #[test]
+    #[serial_test::serial]
+    fn test_last_fired_bump_survives_a_concurrent_unrelated_edit() {
+        let _guard = DataDirGuard::new();
+        let hook_id = "hk-tyx4-b".to_string();
+        append_record(&hooks_path(), &hook_fixture(&hook_id)).unwrap();
+
+        // A `hooks set` changes an unrelated field while evaluation runs.
+        let edit = HookEdit {
+            priority: Some(7),
+            ..Default::default()
+        };
+        set(hook_id.clone(), &edit, OutputFormat::Text).unwrap();
+
+        let now = Utc::now();
+        bump_last_fired(&hook_id, now);
+
+        let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+        let latest = build_active_hooks(&all_hooks)
+            .get(&hook_id)
+            .cloned()
+            .expect("hook must still be active");
+        assert_eq!(
+            latest.priority, 7,
+            "the concurrent edit must not be reverted"
+        );
+        assert_eq!(
+            latest.last_fired,
+            Some(now),
+            "the bump must not be dropped just because an unrelated field changed"
+        );
     }
 }
 

@@ -114,6 +114,19 @@ All notable changes to this project are documented here. This project adheres to
   until it expires or is re-staked.
 - **`claims refresh a b` refreshes claims matching either pattern.** It used
   to join them into the single pattern `a b`.
+- **A hook firing can no longer revert a concurrent `hooks remove` or
+  `hooks set`.** Bumping `last_fired` used to clone the hook record read at
+  the start of evaluation and append that clone once the firing finished —
+  so a `hooks remove` (or `set`) landing while the firing was in flight (a
+  `ClaimRelease::OnExit` spawn can hold it open a while) was silently
+  undone by that stale append: a removed hook came back `active: true`, or
+  a `set` edit was reverted. `last_fired` is now bumped by folding
+  `hooks.jsonl` to the hook's latest record *under the file lock* and
+  writing only `last_fired` on top of that — a hook whose latest record is
+  removed stays removed, and an unrelated field changed by a concurrent
+  `set` is kept. `hooks remove`, `hooks set` and channel-rename-on-hooks
+  make the same latest-record check under the lock before writing. The
+  on-disk format is unchanged.
 
 ### Changed
 

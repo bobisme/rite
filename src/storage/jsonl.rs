@@ -2087,3 +2087,269 @@ mod tests {
         }
     }
 }
+
+// --- bn-tyx4: compare-and-append against the latest record under one lock ---
+//
+// Added at the end of the file on purpose: another change in flight in this
+// file (torn-tail repair in the appenders above) touches the same functions
+// this addition calls into, so this stays self-contained to keep the merge
+// mechanical.
+
+/// Compute a record to append while holding the file's exclusive lock, and
+/// append it only if the closure produces one.
+///
+/// Where [`append_if`] decides whether to append a record already computed
+/// *before* the lock was taken, `append_computed` lets the closure derive the
+/// record *from* the locked snapshot itself. That closes a lost-update shape
+/// that neither `append_if` nor [`with_exclusive_read`] can: a caller that
+/// read a record earlier, decided to change one field it owns, and would
+/// otherwise append a stale clone of the whole record — silently reverting
+/// whatever a concurrent writer changed in between. The closure instead folds
+/// against the record as it stands right now, under the lock, and returns
+/// `Ok(Some(record))` to append the freshly-derived record, `Ok(None)` when
+/// there is nothing to do (e.g. the record it would update no longer exists,
+/// or is no longer in a state the caller should act on), or `Err` to abort
+/// without writing anything.
+///
+/// [`with_exclusive_read`] cannot be used for this: it explicitly forbids
+/// appending to `path` from inside its closure, because the lock it holds is
+/// not reentrant within a process — a nested `append_record`/`append_if` call
+/// would open a second file handle and block forever waiting on the lock the
+/// outer call already holds. `append_computed` sidesteps that by holding a
+/// single file handle across both the read and the append.
+///
+/// Returns the record that was appended, or `None` if the closure decided to
+/// skip.
+pub fn append_computed<T, F>(path: &Path, f: F) -> Result<Option<T>>
+where
+    T: Serialize + DeserializeOwned,
+    F: FnOnce(&[T]) -> Result<Option<T>>,
+{
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("Failed to open file: {}", path.display()))?;
+
+    // Acquire exclusive lock for atomic read-compute-write.
+    file.lock_exclusive()
+        .with_context(|| format!("Failed to acquire lock on: {}", path.display()))?;
+
+    let (records, issues) = read_locked::<T>(&file, path)?;
+    report_issues(&issues);
+
+    let Some(record) = f(&records)? else {
+        // Lock is released when `file` is dropped.
+        return Ok(None);
+    };
+
+    // As in append_if_reporting: repair only after the decision, so `f`
+    // sees the torn tail exactly as a plain read would.
+    repair_torn_tail(&file)?;
+
+    let json = serde_json::to_string(&record).with_context(|| "Failed to serialize record")?;
+
+    let mut writer = std::io::BufWriter::new(&file);
+    writeln!(writer, "{}", json)
+        .with_context(|| format!("Failed to write to: {}", path.display()))?;
+
+    writer.flush()?;
+    file.sync_all()?;
+
+    Ok(Some(record))
+}
+
+#[cfg(test)]
+mod append_computed_tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use tempfile::TempDir;
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    struct Rec {
+        id: u32,
+        active: bool,
+        value: u32,
+    }
+
+    /// Folds a slice of `Rec` to each id's latest record — the same
+    /// last-write-wins fold every reader of an append-only log in this
+    /// codebase performs (e.g. `hooks::build_active_hooks`).
+    fn latest_by_id(records: &[Rec]) -> std::collections::HashMap<u32, Rec> {
+        let mut map = std::collections::HashMap::new();
+        for r in records {
+            map.insert(r.id, r.clone());
+        }
+        map
+    }
+
+    #[test]
+    fn appends_the_computed_record_when_closure_returns_some() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("computed.jsonl");
+
+        append_record(
+            &path,
+            &Rec {
+                id: 1,
+                active: true,
+                value: 0,
+            },
+        )
+        .unwrap();
+
+        let appended = append_computed::<Rec, _>(&path, |records| {
+            let latest = latest_by_id(records);
+            Ok(latest.get(&1).map(|r| Rec {
+                value: r.value + 1,
+                ..r.clone()
+            }))
+        })
+        .unwrap();
+
+        assert_eq!(
+            appended,
+            Some(Rec {
+                id: 1,
+                active: true,
+                value: 1
+            })
+        );
+
+        let records: Vec<Rec> = read_records(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].value, 1);
+    }
+
+    #[test]
+    fn skips_the_append_when_closure_returns_none() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("computed.jsonl");
+
+        append_record(
+            &path,
+            &Rec {
+                id: 1,
+                active: true,
+                value: 0,
+            },
+        )
+        .unwrap();
+
+        let appended =
+            append_computed::<Rec, _>(&path, |records| Ok(latest_by_id(records).get(&2).cloned()))
+                .unwrap();
+
+        assert_eq!(appended, None);
+        let records: Vec<Rec> = read_records(&path).unwrap();
+        assert_eq!(records.len(), 1, "nothing should have been written");
+    }
+
+    #[test]
+    fn folds_against_the_latest_record_not_a_snapshot_the_caller_captured() {
+        // The whole point: a caller that captured a record earlier and then
+        // derives its append from *that* stale copy would resurrect whatever
+        // a concurrent writer changed. append_computed's closure only ever
+        // sees the state under the lock, so it cannot do that.
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("computed.jsonl");
+
+        let stale = Rec {
+            id: 1,
+            active: true,
+            value: 0,
+        };
+        append_record(&path, &stale).unwrap();
+
+        // Simulate a concurrent writer deactivating the record after the
+        // caller's stale read but before the caller's append.
+        append_record(
+            &path,
+            &Rec {
+                id: 1,
+                active: false,
+                value: 0,
+            },
+        )
+        .unwrap();
+
+        // A closure that folds to the latest record and refuses to touch an
+        // inactive one — the shape this bone requires of the hook last_fired
+        // bump — must not resurrect it.
+        let appended = append_computed::<Rec, _>(&path, |records| {
+            let latest = latest_by_id(records);
+            match latest.get(&1) {
+                Some(r) if r.active => Ok(Some(Rec {
+                    value: r.value + 1,
+                    ..r.clone()
+                })),
+                _ => Ok(None),
+            }
+        })
+        .unwrap();
+
+        assert_eq!(appended, None, "an inactive record must not be revived");
+        let records: Vec<Rec> = read_records(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(!records[1].active);
+    }
+
+    #[test]
+    fn propagates_an_error_from_the_closure_without_writing() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("computed.jsonl");
+
+        append_record(
+            &path,
+            &Rec {
+                id: 1,
+                active: true,
+                value: 0,
+            },
+        )
+        .unwrap();
+
+        let result =
+            append_computed::<Rec, _>(&path, |_records| anyhow::bail!("closure decided to abort"));
+
+        assert!(result.is_err());
+        let records: Vec<Rec> = read_records(&path).unwrap();
+        assert_eq!(records.len(), 1, "an aborted compute must not write");
+    }
+
+    /// Like every other appender, a torn tail left by a crash is terminated
+    /// before the computed record is written, so the record stays intact.
+    #[test]
+    fn append_computed_repairs_a_torn_tail() {
+        use std::io::Write;
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("recs.jsonl");
+        append_record(
+            &path,
+            &Rec {
+                id: 1,
+                active: true,
+                value: 0,
+            },
+        )
+        .unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"{"id":2,"act"#).unwrap();
+        }
+        let written = append_computed::<Rec, _>(&path, |_| {
+            Ok(Some(Rec {
+                id: 3,
+                active: true,
+                value: 0,
+            }))
+        })
+        .unwrap();
+        assert!(written.is_some());
+        let records: Vec<Rec> = read_records(&path).unwrap();
+        assert_eq!(records.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 3]);
+    }
+}

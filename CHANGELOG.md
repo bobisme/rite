@@ -49,6 +49,18 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **`rite inbox --mentions` no longer silently drops unread @mentions after
+  a plain `mark-read`/`--offset` reset (bn-r9as).** Once a channel's read
+  cursor had no stored `last_id` (e.g. after `rite mark-read <channel>
+  --offset N`), mentions mode compared a message's position in its
+  per-channel enumerated list against the cursor's byte offset
+  (`idx >= cursor.offset`). Those are different units — a channel almost
+  always has far fewer messages than bytes — so once the offset was
+  nonzero, every later mention was wrongly treated as already read. It now
+  resolves the cursor to a byte offset (translating `last_id` through the
+  same by-id-to-offset lookup the non-mentions inbox path already uses) and
+  reads only what comes after it.
+
 - **`rite sync pull` and channel rename/delete no longer lose concurrent
   writes (bn-3hdk).** `git merge` and a channel rename replace files; a
   `rite send` that had already opened the old file appended its message to

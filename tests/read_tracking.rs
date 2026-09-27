@@ -314,3 +314,59 @@ fn test_inbox_limit_per_channel_with_mark_read() {
     assert!(!stdout.contains(": Message 2\n"));
     assert!(!stdout.contains(": Message 3\n"));
 }
+
+/// Regression test for bn-r9as: `inbox --mentions` compared a message's
+/// position in the enumerated per-channel list against a stored byte offset
+/// (`(idx as u64) >= cursor.offset`). Those are different units that only
+/// happen to agree when the offset is 0 -- as soon as a cursor is stored at
+/// a real byte offset (the normal state after any `mark-read`/`--mark-read`
+/// without a `last_id`), the comparison is nonsense: a channel almost always
+/// has far fewer messages than bytes, so `idx >= offset` is false for every
+/// message and every later mention is wrongly treated as already read.
+///
+/// This constructs exactly that: mark a channel read at an explicit byte
+/// offset (which, per `mark_read.rs`, clears `last_id`), then post a new
+/// mention. The new message is index 1 in the enumerated list but the
+/// stored offset is the byte length of the first message alone (comfortably
+/// more than 1), so the old code hid it.
+#[test]
+fn test_inbox_mentions_after_explicit_offset_mark_read() {
+    let mut project = TestProject::new();
+    let alice = project.agent("Alice");
+    let bob = project.agent("Bob");
+
+    bob.send("general", "@Alice first mention").assert_success();
+
+    // Mark read at an explicit byte offset with no `last_id` -- the same
+    // state `rite mark-read general --offset N` leaves behind.
+    let channel_file = project.data_path().join("channels/general.jsonl");
+    let offset_after_first = std::fs::metadata(&channel_file).unwrap().len();
+    assert!(
+        offset_after_first > 1,
+        "a single JSONL line is always more than 1 byte, so idx=1 (the next \
+         message) must be smaller than this offset for the regression to bite"
+    );
+    alice
+        .mark_read_at("general", offset_after_first)
+        .assert_success();
+
+    // Index 1 in the enumerated list, but well "before" the stored byte
+    // offset -- this is the unread mention the old comparison dropped.
+    bob.send("general", "@Alice second mention")
+        .assert_success();
+
+    let output = alice.run(&["inbox", "--mentions", "-c", "general", "--format", "json"]);
+    output.assert_success();
+
+    let json: serde_json::Value = serde_json::from_str(&output.stdout_str())
+        .unwrap_or_else(|e| panic!("expected JSON, got {e}:\n{}", output.stdout_str()));
+
+    assert_eq!(
+        json["total_count"], 1,
+        "expected exactly the second mention to be unread, got: {json}"
+    );
+    assert_eq!(
+        json["mentions"][0]["message"]["body"],
+        "@Alice second mention"
+    );
+}

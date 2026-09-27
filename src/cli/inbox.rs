@@ -10,7 +10,7 @@ use crate::cli::OutputFormat;
 use crate::cli::history::{self, HistoryOptions, HistoryOutput};
 use crate::core::channel::{dm_agents, is_dm_channel};
 use crate::core::identity::require_agent;
-use crate::core::message::{Message, read_messages};
+use crate::core::message::{Message, offset_after_message_id, read_messages_from_offset};
 use crate::core::project::{channel_path, channels_dir, data_dir};
 use crate::storage::agent_state::AgentStateManager;
 
@@ -508,13 +508,32 @@ fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
         // Get read cursor for this channel
         let cursor = manager.get_read_cursor(&channel_name)?;
 
-        // Read all messages from this channel
-        let messages: Vec<Message> = read_messages(&path).unwrap_or_default();
+        // Resolve the cursor to a single byte offset, the same way the
+        // non-mentions inbox path resolves `after_id` to a byte offset
+        // before reading (see history::run_with_output, which turns
+        // `after_id` into `after_offset` via this same helper). A ULID
+        // doesn't carry its byte position, so it has to be translated.
+        //
+        // This also replaces the old comparison, which checked
+        // `(idx as u64) >= cursor.offset` — comparing a message's position
+        // in the enumerated list against a byte offset. Those are different
+        // units that only coincidentally agree (e.g. cursor.offset == 0),
+        // so it silently mis-marked messages as read/unread whenever the
+        // cursor had actually advanced (bn-r9as).
+        let start_offset = match &cursor.last_id {
+            Some(last_id) => offset_after_message_id(&path, last_id)?.unwrap_or(0),
+            None => cursor.offset,
+        };
 
-        // Filter for messages mentioning this agent (case-sensitive)
-        // and only include messages after the read cursor
+        // Read only the messages after the cursor. Every message returned
+        // here is unread by construction, so no further is-unread check is
+        // needed.
+        let (messages, _next_offset) =
+            read_messages_from_offset(&path, start_offset).unwrap_or_default();
+
+        // Filter for messages mentioning this agent (case-sensitive).
         // Skip system messages (e.g., hook firings)
-        for (idx, msg) in messages.iter().enumerate() {
+        for msg in &messages {
             // Skip system messages
             if matches!(
                 &msg.meta,
@@ -525,21 +544,10 @@ fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
 
             // Check if agent is in the mentions field
             if msg.mentions.iter().any(|m| m == agent) {
-                // Check if this message is after the read cursor
-                let is_unread = if let Some(ref last_id) = cursor.last_id {
-                    // Use ID-based tracking if available
-                    msg.id.to_string() > *last_id
-                } else {
-                    // Fall back to offset-based tracking
-                    (idx as u64) >= cursor.offset
-                };
-
-                if is_unread {
-                    all_mentions.push(MentionedMessage {
-                        message: msg.clone(),
-                        channel: channel_name.clone(),
-                    });
-                }
+                all_mentions.push(MentionedMessage {
+                    message: msg.clone(),
+                    channel: channel_name.clone(),
+                });
             }
         }
     }

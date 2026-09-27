@@ -886,3 +886,205 @@ fn quoted_local_paths_are_still_detected_and_untracked() {
         String::from_utf8_lossy(&listing)
     );
 }
+
+/// `sync init`'s `.gitignore` must ignore the SQLite search index and its
+/// WAL/SHM siblings (bn-q131), not just `*.db`: `index.sqlite` is a
+/// different extension, and `sync commit`'s `git add -A` would otherwise
+/// pick it up like any other untracked file.
+#[test]
+fn sync_init_gitignore_covers_index_sqlite() {
+    let mut project = TestProject::with_name("sync-init-ignores-index");
+    let agent = project.agent("agent");
+    let data = project.data_path().to_path_buf();
+    agent.run(&["sync", "init"]).assert_success();
+    disable_gpg_signing(&data);
+
+    // The index and its WAL/SHM siblings (index/fts.rs runs in WAL mode).
+    std::fs::write(data.join("index.sqlite"), b"fake").unwrap();
+    std::fs::write(data.join("index.sqlite-wal"), b"fake").unwrap();
+    std::fs::write(data.join("index.sqlite-shm"), b"fake").unwrap();
+
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        assert!(
+            git_success(&data, &["check-ignore", "-q", name]),
+            "{name} is not ignored by the .gitignore sync init wrote"
+        );
+    }
+
+    agent
+        .run(&["sync", "commit", "-m", "after index build"])
+        .assert_success();
+    let listing = String::from_utf8_lossy(&git(&data, &["ls-files"]).stdout).to_string();
+    assert!(
+        !listing.contains("index.sqlite"),
+        "index.sqlite (or a sibling) was committed: {listing}"
+    );
+}
+
+/// A data repo initialised before `index.sqlite*` was added to the ignore
+/// rules has an older `.gitignore`. `sync commit` must repair it in place —
+/// appending only the missing lines, never duplicating ones already there —
+/// and commit the repaired file itself, so every host converges on the same
+/// rule without a manual edit (bn-q131).
+#[test]
+fn sync_commit_repairs_an_older_gitignore_idempotently() {
+    let mut project = TestProject::with_name("sync-gitignore-repair");
+    let agent = project.agent("agent");
+    let data = project.data_path().to_path_buf();
+    agent.run(&["sync", "init"]).assert_success();
+    disable_gpg_signing(&data);
+
+    // Roll .gitignore back to a version that predates index.sqlite*.
+    let older = "# SQLite indexes (derived from JSONL)\n*.db\n*.db-wal\n*.db-shm\n\n\
+                 # Local state (machine-specific), whatever its case\nstate.json\nlocal/\n\
+                 [Ll][Oo][Cc][Aa][Ll]/\n\n# Attachments (synced separately, or reference-only)\n\
+                 attachments/\n\n# Temp files\n*.tmp\n*.lock\n";
+    std::fs::write(data.join(".gitignore"), older).unwrap();
+    assert!(git_success(&data, &["add", ".gitignore"]));
+    assert!(git_success(
+        &data,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "simulate a repo from before bn-q131"
+        ]
+    ));
+
+    agent
+        .run(&["sync", "commit", "-m", "repair"])
+        .assert_success();
+
+    let repaired = std::fs::read_to_string(data.join(".gitignore")).unwrap();
+    for line in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        assert!(
+            repaired.lines().any(|l| l.trim() == line),
+            "repaired .gitignore is missing {line}:\n{repaired}"
+        );
+    }
+    // The repair itself must be committed, not left dirty in the working tree.
+    let status =
+        String::from_utf8_lossy(&git(&data, &["status", "--porcelain"]).stdout).to_string();
+    assert!(
+        status.is_empty(),
+        "the .gitignore repair was not committed: {status}"
+    );
+
+    // Idempotent: running commit again must not duplicate any line.
+    agent
+        .run(&["sync", "commit", "-m", "no-op"])
+        .assert_success();
+    let after = std::fs::read_to_string(data.join(".gitignore")).unwrap();
+    assert_eq!(
+        repaired, after,
+        "a second commit changed an already-repaired .gitignore"
+    );
+    for line in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        assert_eq!(
+            after.lines().filter(|l| l.trim() == line).count(),
+            1,
+            "{line} appears more than once in the repaired .gitignore"
+        );
+    }
+}
+
+/// Auto-commit (not just `sync commit`) must repair an older `.gitignore`
+/// too — `send`'s auto-commit goes through `commit_files`, a different code
+/// path than `sync commit`'s `commit_all` (bn-q131).
+#[test]
+fn auto_commit_repairs_an_older_gitignore() {
+    let mut project = TestProject::with_name("sync-gitignore-repair-autocommit");
+    let agent = project.agent("agent");
+    let data = project.data_path().to_path_buf();
+    agent.run(&["sync", "init"]).assert_success();
+    disable_gpg_signing(&data);
+
+    let older = "*.db\n*.db-wal\n*.db-shm\n\nstate.json\nlocal/\n[Ll][Oo][Cc][Aa][Ll]/\n\n\
+                 attachments/\n\n*.tmp\n*.lock\n";
+    std::fs::write(data.join(".gitignore"), older).unwrap();
+    assert!(git_success(&data, &["add", ".gitignore"]));
+    assert!(git_success(
+        &data,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "simulate a repo from before bn-q131"
+        ]
+    ));
+
+    agent
+        .send("general", "trigger auto-commit")
+        .assert_success();
+
+    let repaired = std::fs::read_to_string(data.join(".gitignore")).unwrap();
+    assert!(repaired.lines().any(|l| l.trim() == "index.sqlite"));
+    let status =
+        String::from_utf8_lossy(&git(&data, &["status", "--porcelain"]).stdout).to_string();
+    assert!(
+        status.is_empty(),
+        "auto-commit left the .gitignore repair uncommitted: {status}"
+    );
+}
+
+/// `rite doctor` must warn when a derived artifact (the SQLite index, or a
+/// `*.db`-named sibling from an older format) is tracked, name it, and give
+/// the exact command to untrack it — but never run that command itself
+/// (bn-q131: the fix must never touch a real data repo automatically).
+#[test]
+fn doctor_warns_when_a_derived_file_is_tracked() {
+    let mut project = TestProject::with_name("sync-doctor-derived-tracked");
+    let agent = project.agent("agent");
+    let data = project.data_path().to_path_buf();
+    agent.run(&["sync", "init"]).assert_success();
+    disable_gpg_signing(&data);
+
+    // A clean repo passes.
+    let clean = agent.run(&["doctor", "--format", "json"]);
+    assert!(
+        clean.stdout_contains("derived_files_untracked"),
+        "{}",
+        clean.stdout_str()
+    );
+    assert!(
+        !clean.stdout_contains("\"status\":\"fail\""),
+        "{}",
+        clean.stdout_str()
+    );
+
+    // Force-track index.sqlite the way an older rite (or a manual `git add
+    // -f`) could have, despite the ignore rule.
+    std::fs::write(data.join("index.sqlite"), b"fake").unwrap();
+    assert!(git_success(&data, &["add", "-f", "index.sqlite"]));
+    assert!(git_success(
+        &data,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "legacy: track the index"
+        ]
+    ));
+
+    let doctor = agent.run(&["doctor", "--format", "json"]);
+    assert!(
+        doctor.stdout_contains("derived_files_untracked") && doctor.stdout_contains("index.sqlite"),
+        "doctor did not report the tracked index: {}",
+        doctor.stdout_str()
+    );
+    assert!(
+        doctor.stdout_contains("git rm --cached"),
+        "doctor's suggestion is missing the exact command: {}",
+        doctor.stdout_str()
+    );
+
+    // Doctor only reports; it must never untrack anything itself.
+    let listing = String::from_utf8_lossy(&git(&data, &["ls-files"]).stdout).to_string();
+    assert!(
+        listing.contains("index.sqlite"),
+        "doctor untracked the file on its own, which it must never do"
+    );
+}

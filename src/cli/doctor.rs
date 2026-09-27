@@ -195,6 +195,7 @@ pub fn run(format: OutputFormat) -> Result<()> {
     // Check 11: the data directory's git store still works
     check_data_repo_git(&mut report);
     check_local_state_untracked(&mut report);
+    check_derived_files_untracked(&mut report);
 
     // Build advice based on failed/warned checks
     for check in &report.checks {
@@ -916,6 +917,52 @@ fn check_local_state_untracked(report: &mut DoctorReport) {
             suggestion: Some(
                 "Run `rite sync commit` to untrack it (a later `rite sync pull` quarantines anything a remote brings in).".to_string(),
             ),
+        });
+    }
+}
+
+/// Flag a derived artifact (the SQLite search index, or a `*.db`-named
+/// sibling from an older index format) that is tracked by sync's git repo.
+///
+/// It is always rebuildable from the JSONL logs — `rite index rebuild`, or
+/// `sync pull`'s own auto-rebuild — so committing it buys nothing and costs
+/// two things: its WAL/SHM siblings churn on every write, bloating history,
+/// and two hosts that each rebuild it independently commit conflicting
+/// binary blobs git cannot merge. `sync init`'s `.gitignore`, and `sync
+/// commit`'s repair of an older one, keep a repo from tracking it going
+/// forward; this check is for a repo that already does, from before either
+/// rule existed. It never untracks anything itself — the user's own
+/// `~/.local/share/rite` tracks `index.sqlite`, `index.db` and `botbus.db`
+/// today (bn-q131), and `git rm --cached` on someone's live history is not
+/// something to run without asking first. Kept in its own function so it
+/// merges cleanly alongside a sibling change adding `doctor --repair`.
+fn check_derived_files_untracked(report: &mut DoctorReport) {
+    let dir = data_dir();
+    if !dir.join(".git").exists() {
+        return;
+    }
+    let tracked = crate::sync::git::tracked_derived_paths(&dir);
+    if tracked.is_empty() {
+        report.add(Check {
+            name: "derived_files_untracked".to_string(),
+            status: CheckStatus::Pass,
+            message: "No derived artifacts (index.sqlite, *.db) are tracked by sync".to_string(),
+            suggestion: None,
+        });
+    } else {
+        report.add(Check {
+            name: "derived_files_untracked".to_string(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "Derived artifact(s) tracked by sync, shipping a rebuildable binary between hosts: {}",
+                tracked.join(", ")
+            ),
+            suggestion: Some(format!(
+                "Untrack it (kept on disk, only removed from git): cd {} && git rm --cached -- {}. \
+                 Then `rite sync commit` to add the ignore rule and commit the removal.",
+                dir.display(),
+                tracked.join(" ")
+            )),
         });
     }
 }

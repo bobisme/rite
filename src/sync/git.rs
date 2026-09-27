@@ -1,9 +1,49 @@
 //! Git operations for Rite data directory sync.
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{debug, warn};
+
+/// Every derived-artifact `.gitignore` line `sync init` writes into a fresh
+/// repo, and the exact pathspecs `rite doctor` checks the index against for
+/// a tracked leftover (bn-q131). One list for both, so the ignore rule and
+/// the tracked-file check can never drift apart.
+///
+/// `index.sqlite` is [`crate::core::project::index_path`]'s current name;
+/// `*.db`/`*.db-wal`/`*.db-shm` cover both a possible future rename and the
+/// older `index.db`/`botbus.db` names a store initialised before this rule
+/// existed may still carry (the user's own `~/.local/share/rite` tracks all
+/// three today — see bn-q131's description). SQLite's WAL mode (see
+/// `src/index/fts.rs`) means the index always has `-wal`/`-shm` siblings
+/// while it is open.
+const DERIVED_ARTIFACT_GITIGNORE_LINES: &[&str] = &[
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "index.sqlite",
+    "index.sqlite-wal",
+    "index.sqlite-shm",
+];
+
+/// The `.gitignore` header line introduced with the rules above, used both
+/// to write them into a fresh repo and to recognise them (so a re-run does
+/// not duplicate the comment) when repairing an older one.
+const DERIVED_ARTIFACT_GITIGNORE_HEADER: &str = "# SQLite indexes (derived from JSONL)";
+
+/// Render the derived-artifact section of `.gitignore`: the header comment
+/// followed by every line in [`DERIVED_ARTIFACT_GITIGNORE_LINES`].
+fn derived_artifact_gitignore_section() -> String {
+    let mut section = String::from(DERIVED_ARTIFACT_GITIGNORE_HEADER);
+    section.push('\n');
+    for line in DERIVED_ARTIFACT_GITIGNORE_LINES {
+        section.push_str(line);
+        section.push('\n');
+    }
+    section
+}
 
 /// Check if git is available on the system.
 pub fn check_git_available() -> bool {
@@ -59,12 +99,8 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
 
     // Create .gitignore
     let gitignore = data_dir.join(".gitignore");
-    std::fs::write(
-        &gitignore,
-        "# SQLite indexes (derived from JSONL)\n\
-         *.db\n\
-         *.db-wal\n\
-         *.db-shm\n\
+    let gitignore_content = format!(
+        "{}\
          \n\
          # Local state (machine-specific), whatever its case\n\
          state.json\n\
@@ -77,8 +113,9 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
          # Temp files\n\
          *.tmp\n\
          *.lock\n",
-    )
-    .context("Failed to create .gitignore")?;
+        derived_artifact_gitignore_section()
+    );
+    std::fs::write(&gitignore, gitignore_content).context("Failed to create .gitignore")?;
 
     // Add and commit .gitattributes and .gitignore
     let status = Command::new("git")
@@ -172,16 +209,46 @@ pub fn commit_files(data_dir: &Path, files: &[&str], message: &str) -> Result<()
     // Not while `sync pull` merges: the two would race on git's index.
     let _fence = crate::storage::fence::shared_in(data_dir)?;
 
+    // An older data repo's `.gitignore` predates a rule added since (bn-q131);
+    // repair it in place so this and every future commit stops re-tracking
+    // the rule covers. Best-effort: a repair failure must not block the
+    // commit it was trying to help.
+    let gitignore_repaired = match ensure_gitignore_rules(data_dir) {
+        Ok(changed) => changed,
+        Err(error) => {
+            warn!(%error, "could not repair .gitignore (auto-commit)");
+            false
+        }
+    };
+
     // Git's own output must never reach the caller's stdout: auto-commit runs
     // inside `send` and `claims stake`, whose stdout is a structured envelope
     // under `--format json|toon`. Capture everything and report through
     // tracing instead.
+
+    // Wait for any in-flight append into one of these files to finish before
+    // `git add` reads it, so a torn tail is never staged (bn-1y47). Each
+    // writer (`storage::jsonl::append_record` et al.) holds this same file's
+    // flock exclusive only for the duration of its write; a shared hold here
+    // just waits its turn, in the fence-then-file order documented in
+    // `storage::fence`.
+    let target_paths: Vec<PathBuf> = files.iter().map(|f| data_dir.join(f)).collect();
+    let _locks = match shared_lock_files(&target_paths) {
+        Ok(locks) => locks,
+        Err(error) => {
+            warn!(%error, "flock failed (auto-commit)");
+            return Ok(());
+        }
+    };
 
     // Add files
     let mut cmd = Command::new("git");
     cmd.current_dir(data_dir).arg("add");
     for file in files {
         cmd.arg(file);
+    }
+    if gitignore_repaired {
+        cmd.arg(".gitignore");
     }
 
     match cmd.output() {
@@ -198,6 +265,10 @@ pub fn commit_files(data_dir: &Path, files: &[&str], message: &str) -> Result<()
             return Ok(());
         }
     }
+    // `git add` has already read the files; release before `git commit`
+    // (which only touches the index) so a waiting writer isn't held up any
+    // longer than the staging read itself.
+    drop(_locks);
 
     // Commit (disable GPG signing to avoid interactive prompts)
     let output = Command::new("git")
@@ -242,6 +313,19 @@ pub fn commit_all(data_dir: &Path, message: &str) -> Result<bool> {
     // Not while `sync pull` merges (see storage::fence).
     let _fence = crate::storage::fence::shared_in(data_dir)?;
 
+    // Repair an older `.gitignore` that predates a rule added since
+    // (bn-q131); `git add -A` below then stages the repair along with
+    // everything else.
+    ensure_gitignore_rules(data_dir)
+        .with_context(|| "could not repair .gitignore for derived artifacts")?;
+
+    // Wait for any in-flight append to finish before `git add` reads the
+    // working tree, so a torn tail is never staged (bn-1y47). `-A` can stage
+    // any append-only log this build knows how to write, and we don't know
+    // in advance which ones actually changed, so every one of them is
+    // locked shared, in a stable sorted order, for the duration of the add.
+    let _locks = shared_lock_files(&append_target_paths(data_dir))?;
+
     // Stage everything
     let status = Command::new("git")
         .current_dir(data_dir)
@@ -252,6 +336,9 @@ pub fn commit_all(data_dir: &Path, message: &str) -> Result<bool> {
     if !status.success() {
         bail!("git add failed");
     }
+    // `git add` has already read the files; release before touching the
+    // index further.
+    drop(_locks);
 
     untrack_local_state(data_dir)?;
 
@@ -280,6 +367,154 @@ pub fn commit_all(data_dir: &Path, message: &str) -> Result<bool> {
     }
 
     Ok(true)
+}
+
+/// Append any [`DERIVED_ARTIFACT_GITIGNORE_LINES`] line missing from an
+/// existing `.gitignore`, idempotently. A data repo initialised before a
+/// rule existed (or before this one specifically — bn-q131 added
+/// `index.sqlite*`) has a `.gitignore` that simply predates it; `sync
+/// commit` and auto-commit call this before staging so the fix reaches
+/// every such repo without a manual edit. Matching is line-exact against
+/// the trimmed file, so a rule already present in any position is left
+/// alone and never duplicated.
+///
+/// A data directory with no `.gitignore` at all is left untouched: creating
+/// one is `sync init`'s job, not commit's, and a directory that was never
+/// `sync init`-ed will already have been turned away by `is_git_repo`
+/// before either commit function calls this.
+///
+/// Returns whether the file was changed, so the caller knows to stage it.
+fn ensure_gitignore_rules(data_dir: &Path) -> Result<bool> {
+    let path = data_dir.join(".gitignore");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+
+    let present: HashSet<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<&&str> = DERIVED_ARTIFACT_GITIGNORE_LINES
+        .iter()
+        .filter(|line| !present.contains(*line))
+        .collect();
+    let header_present = present.contains(DERIVED_ARTIFACT_GITIGNORE_HEADER);
+    if missing.is_empty() {
+        return Ok(false);
+    }
+
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !header_present {
+        updated.push_str(DERIVED_ARTIFACT_GITIGNORE_HEADER);
+        updated.push('\n');
+    }
+    for line in missing {
+        updated.push_str(line);
+        updated.push('\n');
+    }
+
+    std::fs::write(&path, updated)
+        .with_context(|| format!("Failed to update {}", path.display()))?;
+    Ok(true)
+}
+
+/// Every file inside `data_dir` a concurrent process might be mid-append
+/// into: every JSONL log written through `storage::jsonl::append_record` (or
+/// a sibling) whose path lives directly in the synced tree. `commit_all`
+/// locks all of them before `git add -A`, since it does not know in advance
+/// which ones actually changed (bn-1y47).
+///
+/// Sorted, for a stable lock order shared with [`commit_files`]'s targets.
+fn append_target_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(data_dir.join("channels")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                paths.push(path);
+            }
+        }
+    }
+    for name in [
+        "claims.jsonl",
+        "statuses.jsonl",
+        "hooks.jsonl",
+        "hooks_audit.jsonl",
+        "hook_queue.jsonl",
+    ] {
+        paths.push(data_dir.join(name));
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Hold each of `paths` locked shared, in sorted order, skipping any that do
+/// not exist (nothing can be mid-append into a file that was never
+/// created). Every writer that appends to one of these files
+/// (`storage::jsonl::append_record` and its siblings) holds this same
+/// file's flock exclusive only for the duration of its write; a shared hold
+/// here therefore waits out any write already in flight before `git add`
+/// reads the file, and lets any number of other readers (including another
+/// commit) proceed concurrently.
+///
+/// A stable, sorted order across every caller (`commit_files` and
+/// `commit_all` both go through this) means two commits racing each other
+/// for overlapping file sets always request their shared locks in the same
+/// order — moot for shared-shared, which never blocks, but it keeps the
+/// invariant simple if a future caller ever needs an exclusive one.
+///
+/// The returned `Vec<File>` must be kept alive for as long as the lock
+/// should be held; dropping it releases every lock.
+fn shared_lock_files(paths: &[PathBuf]) -> Result<Vec<File>> {
+    let mut sorted: Vec<&PathBuf> = paths.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+
+    let mut held = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        if !path.is_file() {
+            continue;
+        }
+        let file = File::open(path)
+            .with_context(|| format!("Failed to open {} to flock", path.display()))?;
+        file.lock_shared()
+            .with_context(|| format!("Failed to flock {} shared", path.display()))?;
+        held.push(file);
+    }
+    Ok(held)
+}
+
+/// Derived artifacts tracked in the index (`git ls-files`) — never removed
+/// automatically. `sync init`'s `.gitignore` (and `ensure_gitignore_rules`'s
+/// repair of an older one) keeps a repo from tracking these going forward;
+/// this is for `rite doctor` to report a repo that already does, from
+/// before the rule existed. The user's own `~/.local/share/rite` is exactly
+/// such a repo today (bn-q131) and `git rm --cached` is not something to
+/// run on someone's history without asking first.
+pub fn tracked_derived_paths(data_dir: &Path) -> Vec<String> {
+    if !is_git_repo(data_dir) {
+        return Vec::new();
+    }
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(DERIVED_ARTIFACT_GITIGNORE_LINES.iter().copied());
+    let output = Command::new("git")
+        .current_dir(data_dir)
+        .args(&args)
+        .output();
+    match output {
+        Ok(o) if o.status.success() => o
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Host-local state never syncs. `sync init` ignores `local/`, but a store

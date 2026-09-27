@@ -61,6 +61,26 @@ All notable changes to this project are documented here. This project adheres to
   same by-id-to-offset lookup the non-mentions inbox path already uses) and
   reads only what comes after it.
 
+- **The SQLite search index is no longer tracked by `rite sync` (bn-q131).**
+  `sync init`'s `.gitignore` ignored `*.db`/`*.db-wal`/`*.db-shm` but not
+  `index.sqlite` and its WAL/SHM siblings, so `sync commit`'s `git add -A`
+  could pick up and commit a rebuilt index — a binary blob that churns on
+  every write and conflicts between hosts that each rebuild it. `sync
+  commit` and auto-commit now also repair an older `.gitignore` in place
+  (appending only the missing lines, idempotently) and commit the repair
+  itself, so an existing data repo converges without a manual edit. `rite
+  doctor` gained a check that warns when a derived artifact is tracked
+  anyway (from before either rule existed) and prints the exact `git rm
+  --cached` command to fix it — it never runs that command itself.
+
+- **`sync commit` and auto-commit no longer stage a channel file mid-append
+  (bn-1y47).** `git add` could read a channel's JSONL file while another
+  process's `append_record` was partway through writing a line, staging
+  (and then syncing to other hosts) a torn tail. Both now take each
+  candidate file's own flock shared before staging — a writer holds it
+  exclusive only for the duration of its write, so a shared request simply
+  waits its turn — in a stable, sorted order.
+
 - **`rite sync pull` and channel rename/delete no longer lose concurrent
   writes (bn-3hdk).** `git merge` and a channel rename replace files; a
   `rite send` that had already opened the old file appended its message to

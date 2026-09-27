@@ -249,7 +249,11 @@ pub fn collect_thread(messages: &[Message], anchor: Ulid) -> Option<Thread> {
             depth: depths.get(&m.id).copied().unwrap_or(0),
         })
         .collect();
-    collected.sort_by_key(|t| t.message.id);
+    // Root first, then ULID order. The root is usually the oldest message,
+    // but not always: a reply from a machine whose clock ran behind, or the
+    // entry point of a synced-in cycle, can carry a smaller ULID than the
+    // root it hangs off.
+    collected.sort_by_key(|t| (t.message.id != resolved.root, t.message.id));
 
     Some(Thread {
         anchor,
@@ -468,5 +472,364 @@ mod tests {
         let thread = collect_thread(&messages, looped.id).unwrap();
         assert_eq!(thread.len(), 1);
         assert_eq!(thread.kind, RootKind::SelfReference);
+    }
+}
+
+/// Property tests over randomly generated parent graphs: self-edges, cycles,
+/// missing parents, and (via a dedicated generator) chains past
+/// [`MAX_THREAD_DEPTH`], which a ≤40-node random graph cannot produce on its
+/// own.
+///
+/// `resolve_anchor`'s correctness is checked against `reference_resolve`, a
+/// walk written independently below (recursive, with a `Vec` visited set,
+/// rather than the loop-plus-`HashSet` in `resolve_anchor`) but honoring the
+/// same contract: [`RootKind`]'s doc table, and `depth >= MAX_THREAD_DEPTH`
+/// checked after the self-reference and cycle checks.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    const NODE_BASE_MS: u64 = 1_700_000_000_000;
+    // Offset large enough that `missing_id_for` never collides with an
+    // `id_for` index used by any generator in this module (n <= 40, chain
+    // lengths < 400).
+    const MISSING_OFFSET: u64 = 1_000_000;
+
+    /// Deterministic id for generator index `i`. Strictly increasing in `i`,
+    /// so index order doubles as ULID order without any shared mutable
+    /// counter (proptest generates and shrinks values purely, so a
+    /// process-global counter like the `next_id` used by `mod tests` above
+    /// would not shrink deterministically).
+    fn id_for(i: u64) -> Ulid {
+        Ulid::from_parts(NODE_BASE_MS + i, i as u128)
+    }
+
+    /// An id guaranteed absent from any node set this module generates.
+    fn missing_id_for(i: u64) -> Ulid {
+        id_for(MISSING_OFFSET + i)
+    }
+
+    fn node_message(i: u64) -> Message {
+        let mut m = Message::new("agent", "general", format!("body {i}"));
+        m.id = id_for(i);
+        m
+    }
+
+    /// One node's reply target, before it is resolved against the concrete
+    /// id set built for a given `n`.
+    #[derive(Debug, Clone, Copy)]
+    enum ReplyChoice {
+        None,
+        SelfRef,
+        Missing,
+        Existing(usize),
+    }
+
+    fn arb_reply_choice(n: usize) -> impl Strategy<Value = ReplyChoice> {
+        prop_oneof![
+            2 => Just(ReplyChoice::None),
+            1 => Just(ReplyChoice::SelfRef),
+            2 => Just(ReplyChoice::Missing),
+            5 => (0..n).prop_map(ReplyChoice::Existing),
+        ]
+    }
+
+    /// `n` nodes (self-edges, cycles, and missing parents all reachable), a
+    /// key to shuffle their array order, and an anchor index into them.
+    ///
+    /// The shuffle key matters: without it, `build_messages` would hand
+    /// `collect_thread` and `direct_replies` a slice already in ULID order
+    /// (index order == id order), so a property checking their output is
+    /// ULID-sorted would pass even if the sort inside them were deleted —
+    /// it'd be reading back the input order by accident. Shuffling breaks
+    /// that coincidence.
+    fn arb_graph() -> impl Strategy<Value = (usize, Vec<ReplyChoice>, Vec<u64>, usize)> {
+        (1..=40usize).prop_flat_map(|n| {
+            (
+                Just(n),
+                pvec(arb_reply_choice(n), n),
+                pvec(any::<u64>(), n),
+                0..n,
+            )
+        })
+    }
+
+    fn build_messages(n: usize, choices: &[ReplyChoice], shuffle_keys: &[u64]) -> Vec<Message> {
+        let messages = (0..n).map(|i| {
+            let mut m = node_message(i as u64);
+            m.reply_to = match choices[i] {
+                ReplyChoice::None => None,
+                ReplyChoice::SelfRef => Some(m.id),
+                ReplyChoice::Missing => Some(missing_id_for(i as u64)),
+                ReplyChoice::Existing(j) => Some(id_for(j as u64)),
+            };
+            m
+        });
+        let mut keyed: Vec<(u64, Message)> = shuffle_keys.iter().copied().zip(messages).collect();
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, m)| m).collect()
+    }
+
+    fn index_of(messages: &[Message]) -> HashMap<Ulid, &Message> {
+        messages.iter().map(|m| (m.id, m)).collect()
+    }
+
+    /// Independent reference implementation of the anchor walk: recursive,
+    /// with an explicit visited `Vec`, checking cases in the order the
+    /// module's docs specify.
+    fn reference_resolve(start: Ulid, by_id: &HashMap<Ulid, &Message>) -> Anchor {
+        fn walk(
+            current: Ulid,
+            depth: usize,
+            seen: &mut Vec<Ulid>,
+            by_id: &HashMap<Ulid, &Message>,
+        ) -> Anchor {
+            let Some(message) = by_id.get(&current) else {
+                return Anchor {
+                    root: current,
+                    kind: RootKind::MissingParent,
+                    depth,
+                    missing_parent: Some(current),
+                };
+            };
+            seen.push(current);
+            let Some(parent) = message.reply_to else {
+                let kind = if depth == 0 {
+                    RootKind::Root
+                } else {
+                    RootKind::Resolved
+                };
+                return Anchor {
+                    root: current,
+                    kind,
+                    depth,
+                    missing_parent: None,
+                };
+            };
+            if parent == current {
+                return Anchor {
+                    root: current,
+                    kind: RootKind::SelfReference,
+                    depth,
+                    missing_parent: None,
+                };
+            }
+            if seen.contains(&parent) {
+                return Anchor {
+                    root: current,
+                    kind: RootKind::Cycle,
+                    depth,
+                    missing_parent: None,
+                };
+            }
+            if depth >= MAX_THREAD_DEPTH {
+                return Anchor {
+                    root: current,
+                    kind: RootKind::DepthLimit,
+                    depth,
+                    missing_parent: None,
+                };
+            }
+            if !by_id.contains_key(&parent) {
+                return Anchor {
+                    root: current,
+                    kind: RootKind::MissingParent,
+                    depth,
+                    missing_parent: Some(parent),
+                };
+            }
+            walk(parent, depth + 1, seen, by_id)
+        }
+        let mut seen = Vec::new();
+        walk(start, 0, &mut seen, by_id)
+    }
+
+    /// Follow raw `reply_to` pointers from `start`, unconditionally, up to
+    /// `cap` hops — no self/cycle/depth handling at all. Blunter than
+    /// `resolve_anchor`; used only to check that the reported root really is
+    /// where you land by chasing the pointer, not a label the walk invented.
+    fn raw_walk(start: Ulid, by_id: &HashMap<Ulid, &Message>, cap: usize) -> Vec<Ulid> {
+        let mut path = vec![start];
+        let mut current = start;
+        for _ in 0..cap {
+            let Some(m) = by_id.get(&current) else {
+                break;
+            };
+            let Some(parent) = m.reply_to else {
+                break;
+            };
+            path.push(parent);
+            current = parent;
+        }
+        path
+    }
+
+    proptest! {
+        /// `resolve_anchor` agrees with the independent reference walk on
+        /// every shape the generator can reach.
+        #[test]
+        fn resolve_anchor_matches_reference((n, choices, shuffle_keys, anchor_idx) in arb_graph()) {
+            let messages = build_messages(n, &choices, &shuffle_keys);
+            let by_id = index_of(&messages);
+            let start = id_for(anchor_idx as u64);
+
+            let got = resolve_anchor(start, &by_id);
+            let want = reference_resolve(start, &by_id);
+            prop_assert_eq!(got.root, want.root);
+            prop_assert_eq!(got.kind, want.kind);
+            prop_assert_eq!(got.depth, want.depth);
+            prop_assert_eq!(got.missing_parent, want.missing_parent);
+        }
+
+        /// The reported root is exactly where raw pointer-chasing lands after
+        /// `depth` hops from `start`: it is genuinely reachable by following
+        /// `reply_to`, not merely a label `resolve_anchor` invented.
+        #[test]
+        fn root_is_reachable_from_start((n, choices, shuffle_keys, anchor_idx) in arb_graph()) {
+            let messages = build_messages(n, &choices, &shuffle_keys);
+            let by_id = index_of(&messages);
+            let start = id_for(anchor_idx as u64);
+
+            let anchor = resolve_anchor(start, &by_id);
+            let path = raw_walk(start, &by_id, n + 4);
+            prop_assert!(anchor.depth < path.len());
+            prop_assert_eq!(path[anchor.depth], anchor.root);
+        }
+
+        /// `collect_thread`: contains the anchor and the root, has no
+        /// duplicate ids, is sorted by ULID, and every member's parent chain
+        /// (self-edges stripped, as `parent_id` does) lands back on the root
+        /// without leaving the set.
+        #[test]
+        fn collect_thread_shape((n, choices, shuffle_keys, anchor_idx) in arb_graph()) {
+            let messages = build_messages(n, &choices, &shuffle_keys);
+            let by_id = index_of(&messages);
+            let anchor_id = id_for(anchor_idx as u64);
+
+            let thread = collect_thread(&messages, anchor_id).expect("anchor is in the set");
+            let ids: Vec<Ulid> = thread.messages.iter().map(|t| t.message.id).collect();
+
+            prop_assert!(ids.contains(&anchor_id));
+            prop_assert!(ids.contains(&thread.root));
+
+            let unique: HashSet<Ulid> = ids.iter().copied().collect();
+            prop_assert_eq!(unique.len(), ids.len(), "no duplicate members");
+
+            prop_assert_eq!(ids[0], thread.root, "root first");
+            let mut rest = ids[1..].to_vec();
+            rest.sort();
+            prop_assert_eq!(&ids[1..], &rest[..], "then ULID ascending");
+
+            let cap = ids.len() + 1;
+            for id in &ids {
+                let mut current = *id;
+                let mut hops = 0;
+                let reached_root = loop {
+                    if current == thread.root {
+                        break true;
+                    }
+                    if hops > cap {
+                        break false;
+                    }
+                    let Some(m) = by_id.get(&current) else {
+                        break false;
+                    };
+                    let Some(parent) = m.parent_id() else {
+                        break false;
+                    };
+                    current = parent;
+                    hops += 1;
+                };
+                prop_assert!(reached_root, "member {id} never reaches root {}", thread.root);
+            }
+        }
+
+        /// No message is ever its own direct reply, whatever the graph.
+        #[test]
+        fn no_message_is_its_own_reply((n, choices, shuffle_keys, _anchor_idx) in arb_graph()) {
+            let messages = build_messages(n, &choices, &shuffle_keys);
+            for m in &messages {
+                let replies = direct_replies(&messages, m.id);
+                prop_assert!(!replies.iter().any(|r| r.id == m.id));
+            }
+        }
+
+        /// `direct_replies` is exactly the parent-matching subset, ULID sorted.
+        #[test]
+        fn direct_replies_matches_reference((n, choices, shuffle_keys, anchor_idx) in arb_graph()) {
+            let messages = build_messages(n, &choices, &shuffle_keys);
+            let parent = id_for(anchor_idx as u64);
+            let got: Vec<Ulid> = direct_replies(&messages, parent)
+                .iter()
+                .map(|m| m.id)
+                .collect();
+
+            let mut want: Vec<Ulid> = messages
+                .iter()
+                .filter(|m| m.parent_id() == Some(parent))
+                .map(|m| m.id)
+                .collect();
+            want.sort();
+            prop_assert_eq!(got, want);
+        }
+    }
+
+    /// A chain longer than [`MAX_THREAD_DEPTH`]: the ≤40-node random graph
+    /// above cannot produce one (a 40-node graph has no room for a
+    /// 257-message chain), so this gets its own generator — a plain linear
+    /// chain with the anchor placed anywhere along it.
+    fn arb_long_chain() -> impl Strategy<Value = (usize, usize)> {
+        (300..400usize).prop_flat_map(|len| (Just(len), 0..len))
+    }
+
+    proptest! {
+        #[test]
+        fn depth_limit_triggers_past_max_thread_depth((len, anchor_idx) in arb_long_chain()) {
+            let mut messages = Vec::with_capacity(len);
+            for i in 0..len {
+                let mut m = node_message(i as u64);
+                if i > 0 {
+                    m.reply_to = Some(id_for((i - 1) as u64));
+                }
+                messages.push(m);
+            }
+            let by_id = index_of(&messages);
+            let start = id_for(anchor_idx as u64);
+
+            let got = resolve_anchor(start, &by_id);
+            let want = reference_resolve(start, &by_id);
+            prop_assert_eq!(got.kind, want.kind);
+            prop_assert_eq!(got.depth, want.depth);
+            prop_assert_eq!(got.root, want.root);
+
+            if anchor_idx > MAX_THREAD_DEPTH {
+                prop_assert_eq!(got.kind, RootKind::DepthLimit);
+                prop_assert_eq!(got.depth, MAX_THREAD_DEPTH);
+                prop_assert_eq!(got.root, id_for((anchor_idx - MAX_THREAD_DEPTH) as u64));
+            } else {
+                prop_assert!(got.kind.is_complete());
+                prop_assert_eq!(got.depth, anchor_idx);
+                prop_assert_eq!(got.root, id_for(0));
+            }
+        }
+    }
+
+    /// The root leads the thread even when it does not hold the smallest
+    /// ULID: here the walk from `a` meets the cycle at `b`, so `b` is the
+    /// root although `a` is older.
+    #[test]
+    fn root_comes_first_even_when_it_is_not_the_oldest() {
+        let mut a = node_message(0); // smaller ULID
+        let mut b = node_message(1); // larger ULID
+        a.reply_to = Some(b.id);
+        b.reply_to = Some(a.id);
+        let messages = vec![a.clone(), b.clone()];
+
+        let thread = collect_thread(&messages, a.id).unwrap();
+        assert_eq!(thread.root, b.id, "the walk detects the cycle back at b");
+        assert_eq!(thread.messages[0].message.id, thread.root);
+        assert_eq!(thread.messages[1].message.id, a.id);
     }
 }

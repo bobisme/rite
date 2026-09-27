@@ -670,4 +670,233 @@ mod tests {
         }
         assert_eq!(SessionKind::parse("push").unwrap().as_str(), "push");
     }
+
+    #[test]
+    fn empty_session_id_is_never_reserved_even_if_stored() {
+        // Nothing constructs a record this way today, but nothing stops one
+        // arriving with an empty `session` either (a mangled adapter, a
+        // future field default). The guard in `reserved_for_session` and
+        // `active_for_session` must hold regardless.
+        let r = SessionRecord::attached("a", "codex", "", SessionKind::Push, None);
+        let state = fold(&[r]);
+        assert!(reserved_for_session(&state, "").is_none());
+        assert!(active_for_session(&state, "").is_none());
+    }
+}
+
+/// Property tests over randomly generated session logs.
+///
+/// `SessionRecord` fields are set directly (they are all `pub`) so the
+/// generator has full control without going through the constructors, which
+/// bake in choices (e.g. `attached` always writes `SessionEvent::Attached`)
+/// that would narrow what gets covered here.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    /// Small pool of attachment ids, shared across generated records so a
+    /// vector of them actually contains repeats for `fold` to collapse.
+    const ATTACHMENT_POOL: usize = 5;
+
+    fn attachment_id_for(i: usize) -> Ulid {
+        Ulid::from_parts(1_700_000_000_000 + i as u64, i as u128)
+    }
+
+    const AGENTS: &[&str] = &["alice", "bob-agent", "zeta9"];
+
+    /// Re-case an ASCII string byte by byte, one mask bit per byte (cycling
+    /// through the mask's 32 bits for longer strings). Used to prove agent
+    /// matching does not care how either side spelled the name.
+    fn recase(s: &str, mask: u32) -> String {
+        s.bytes()
+            .enumerate()
+            .map(|(i, b)| {
+                if b.is_ascii_alphabetic() && (mask >> (i % 32)) & 1 == 1 {
+                    b.to_ascii_uppercase()
+                } else {
+                    b.to_ascii_lowercase()
+                }
+            })
+            .map(|b| b as char)
+            .collect()
+    }
+
+    fn arb_kind() -> impl Strategy<Value = SessionKind> {
+        prop_oneof![
+            Just(SessionKind::Push),
+            Just(SessionKind::Stream),
+            Just(SessionKind::Pull),
+        ]
+    }
+
+    fn arb_event() -> impl Strategy<Value = SessionEvent> {
+        prop_oneof![
+            3 => Just(SessionEvent::Attaching),
+            3 => Just(SessionEvent::Attached),
+            3 => Just(SessionEvent::Detached),
+            // An event a newer rite wrote and this build does not
+            // recognize: reserves the identity/session but never counts as
+            // attached. Without this arm the generator never exercises
+            // `is_unknown()`, so a bug that dropped it from a `reserved_*`
+            // predicate would pass unnoticed (found via mutation testing).
+            1 => Just(SessionEvent::Unknown(serde_json::json!("suspended"))),
+        ]
+    }
+
+    fn arb_record() -> impl Strategy<Value = SessionRecord> {
+        (
+            0..ATTACHMENT_POOL,
+            0..AGENTS.len(),
+            any::<u32>(),
+            "[a-z]{1,6}",
+            "[a-z0-9]{1,8}",
+            arb_kind(),
+            arb_event(),
+        )
+            .prop_map(|(att, agent_idx, mask, harness, session, kind, event)| {
+                SessionRecord {
+                    ts: Utc::now(),
+                    attachment_id: attachment_id_for(att),
+                    agent: recase(AGENTS[agent_idx], mask),
+                    harness,
+                    session,
+                    kind,
+                    event,
+                    claim_id: None,
+                    note: None,
+                    replaces: None,
+                    pending_until: None,
+                    adapter: None,
+                    host_pid: None,
+                }
+            })
+    }
+
+    fn arb_records() -> impl Strategy<Value = Vec<SessionRecord>> {
+        pvec(arb_record(), 0..24)
+    }
+
+    /// Field-by-field equality. `SessionRecord` has no `PartialEq` (its
+    /// `Unknown` variants hold raw `Value`s that do implement it, but the
+    /// derive was never added to the outer struct), so tests compare this
+    /// way instead of deriving one just for test code to use.
+    fn same_record(a: &SessionRecord, b: &SessionRecord) -> bool {
+        a.ts == b.ts
+            && a.attachment_id == b.attachment_id
+            && a.agent == b.agent
+            && a.harness == b.harness
+            && a.session == b.session
+            && a.kind == b.kind
+            && a.event == b.event
+            && a.claim_id == b.claim_id
+            && a.note == b.note
+            && a.replaces == b.replaces
+            && a.pending_until == b.pending_until
+            && a.host_pid == b.host_pid
+    }
+
+    fn same_records(a: &[SessionRecord], b: &[SessionRecord]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_record(x, y))
+    }
+
+    /// Independent reference for `fold`: last record per attachment id, in
+    /// first-seen order. Tracks the winning *index* per id rather than
+    /// cloning into a running map on every record, so it is not just `fold`
+    /// retyped.
+    fn reference_fold(records: &[SessionRecord]) -> Vec<SessionRecord> {
+        let mut order: Vec<Ulid> = Vec::new();
+        let mut winner: HashMap<Ulid, usize> = HashMap::new();
+        for (i, r) in records.iter().enumerate() {
+            if !winner.contains_key(&r.attachment_id) {
+                order.push(r.attachment_id);
+            }
+            winner.insert(r.attachment_id, i);
+        }
+        order
+            .into_iter()
+            .map(|id| records[winner[&id]].clone())
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn fold_matches_reference(records in arb_records()) {
+            let got = fold(&records);
+            let want = reference_fold(&records);
+            prop_assert!(same_records(&got, &want));
+        }
+
+        #[test]
+        fn fold_is_idempotent(records in arb_records()) {
+            let once = fold(&records);
+            let twice = fold(&once);
+            prop_assert!(same_records(&once, &twice));
+        }
+
+        /// The property that makes log compaction safe: replacing an
+        /// already-folded prefix with its fold, then appending whatever
+        /// comes after, folds to the same thing as folding everything at
+        /// once — order included, not just the resulting set of latest
+        /// records. See the module-level comment below for why this holds.
+        #[test]
+        fn fold_is_safe_to_compact_before_appending(x in arb_records(), y in arb_records()) {
+            let whole: Vec<SessionRecord> = x.iter().chain(y.iter()).cloned().collect();
+            let compacted: Vec<SessionRecord> =
+                fold(&x).into_iter().chain(y.iter().cloned()).collect();
+            prop_assert!(same_records(&fold(&whole), &fold(&compacted)));
+        }
+
+        /// Agent matching is ASCII case-insensitive on both sides: however
+        /// the record's `agent` was cased when stored, and however the
+        /// caller spells the query.
+        #[test]
+        fn agent_matching_is_case_insensitive(
+            records in arb_records(),
+            agent_idx in 0..AGENTS.len(),
+            mask_a in any::<u32>(),
+            mask_b in any::<u32>(),
+        ) {
+            let state = fold(&records);
+            let query_a = recase(AGENTS[agent_idx], mask_a);
+            let query_b = recase(AGENTS[agent_idx], mask_b);
+
+            let active_a = active_for_agent(&state, &query_a).map(|r| r.attachment_id);
+            let active_b = active_for_agent(&state, &query_b).map(|r| r.attachment_id);
+            prop_assert_eq!(active_a, active_b);
+
+            let reserved_a: Vec<Ulid> = reserved_for_agent(&state, &query_a)
+                .iter()
+                .map(|r| r.attachment_id)
+                .collect();
+            let reserved_b: Vec<Ulid> = reserved_for_agent(&state, &query_b)
+                .iter()
+                .map(|r| r.attachment_id)
+                .collect();
+            prop_assert_eq!(reserved_a, reserved_b);
+        }
+
+        /// `reserved_for_session` matches a plain linear-scan reference. The
+        /// query is usually drawn from a session id actually present in
+        /// `state`, so the "found" branch gets exercised, not just "absent".
+        #[test]
+        fn reserved_for_session_matches_reference(records in arb_records(), pick in 0..8usize) {
+            let state = fold(&records);
+            let session = state
+                .get(pick % state.len().max(1))
+                .map(|r| r.session.clone())
+                .unwrap_or_else(|| "nowhere".to_string());
+
+            let want = state.iter().find(|r| {
+                r.session == session
+                    && (r.is_attached() || r.is_unknown() || (r.is_pending() && !r.is_abandoned()))
+            });
+            let got = reserved_for_session(&state, &session);
+            prop_assert_eq!(
+                got.map(|r| r.attachment_id),
+                want.map(|r| r.attachment_id)
+            );
+        }
+    }
 }

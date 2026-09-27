@@ -60,20 +60,20 @@ use crate::core::claim::{ClaimEvent, FileClaim};
 use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::Message;
-use crate::core::project::{adapters_path, claims_path, data_dir, local_dir, sessions_path};
 use crate::core::session::{AdapterTable, builtin_adapters, host_pid};
 use crate::core::session::{
     SessionKind, SessionRecord, active_for_agent, fold, occupancy_pattern, reserved_for_agent,
     reserved_for_session,
 };
+use crate::env::Env;
 use crate::storage::jsonl::{
     ScanIssues, append_if_reporting, read_records_reporting, with_exclusive_read,
 };
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
 /// The folded session log plus whatever this build could not read in it.
-fn load_state_reporting() -> Result<(Vec<SessionRecord>, ScanIssues)> {
-    let path = sessions_path();
+fn load_state_reporting(env: &Env) -> Result<(Vec<SessionRecord>, ScanIssues)> {
+    let path = env.paths.sessions_path();
     if !path.exists() {
         return Ok((Vec::new(), ScanIssues::default()));
     }
@@ -88,19 +88,19 @@ fn load_state_reporting() -> Result<(Vec<SessionRecord>, ScanIssues)> {
 /// attachment or expose a retired one, and every decision below reuses an
 /// identity or releases occupancy on the strength of what it reads. The
 /// same check runs again immediately before each conditional append.
-fn load_state() -> Result<Vec<SessionRecord>> {
-    let (state, issues) = load_state_reporting()?;
-    ensure_readable(&issues)?;
+fn load_state(env: &Env) -> Result<Vec<SessionRecord>> {
+    let (state, issues) = load_state_reporting(env)?;
+    ensure_readable(env, &issues)?;
     Ok(state)
 }
 
-fn ensure_readable(issues: &ScanIssues) -> Result<()> {
+fn ensure_readable(env: &Env, issues: &ScanIssues) -> Result<()> {
     if issues.is_empty() {
         return Ok(());
     }
     bail!(
         "{} has {} unreadable record(s) and {} damaged field(s); refusing to change session state. Inspect with rite doctor, quarantine torn or junk lines with rite doctor --repair --yes, then retry.",
-        sessions_path().display(),
+        env.paths.sessions_path().display(),
         issues.skipped.len(),
         issues.damaged.len()
     )
@@ -110,23 +110,24 @@ fn ensure_readable(issues: &ScanIssues) -> Result<()> {
 /// must not travel with it. It stays in `local/sessions.jsonl` only.
 const CLAIM_MESSAGE: &str = "live harness session";
 
-fn ensure_local_dir() -> Result<()> {
-    std::fs::create_dir_all(local_dir()).with_context(|| "Failed to create local state dir")
+fn ensure_local_dir(env: &Env) -> Result<()> {
+    std::fs::create_dir_all(env.paths.local_dir())
+        .with_context(|| "Failed to create local state dir")
 }
 
 /// Append a session record only if `predicate` holds on the folded state
 /// under the sessions-file lock.
-fn append_session_if<F>(record: &SessionRecord, predicate: F) -> Result<bool>
+fn append_session_if<F>(env: &Env, record: &SessionRecord, predicate: F) -> Result<bool>
 where
     F: FnOnce(&[SessionRecord]) -> bool,
 {
-    ensure_local_dir()?;
+    ensure_local_dir(env)?;
     // The readability decision uses the same locked snapshot as the append:
     // a torn record left by a concurrent writer must not make the fold look
     // free, and a separate pre-check could be invalidated between the check
     // and the lock.
     let damaged: std::cell::RefCell<Option<ScanIssues>> = std::cell::RefCell::new(None);
-    let appended = append_if_reporting(&sessions_path(), record, |existing, issues| {
+    let appended = append_if_reporting(&env.paths.sessions_path(), record, |existing, issues| {
         if !issues.is_empty() {
             *damaged.borrow_mut() = Some(issues.clone());
             return false;
@@ -135,7 +136,7 @@ where
     })
     .with_context(|| "Failed to write session record")?;
     if let Some(issues) = damaged.into_inner() {
-        ensure_readable(&issues)?;
+        ensure_readable(env, &issues)?;
     }
     Ok(appended)
 }
@@ -144,22 +145,22 @@ where
 /// predicate sees the folded claims (`core::claims::ClaimSet`, whose `owner`
 /// is sticky) from the locked snapshot, and nothing is written if any record
 /// in it was unreadable.
-fn append_claim_if<F>(record: &FileClaim, predicate: F) -> Result<bool>
+fn append_claim_if<F>(env: &Env, record: &FileClaim, predicate: F) -> Result<bool>
 where
     F: FnOnce(&ClaimSet) -> bool,
 {
-    claimset::append_if(&claims_path(), record, predicate)
+    claimset::append_if(&env.paths.claims_path(), record, predicate)
         .with_context(|| "Failed to write claim record")
 }
 
 /// The claims log, for a decision: a damaged record is an error.
-fn latest_claims() -> Result<ClaimSet> {
-    claimset::read_for_decision(&claims_path())
+fn latest_claims(env: &Env) -> Result<ClaimSet> {
+    claimset::read_for_decision(&env.paths.claims_path())
 }
 
 /// The claims log, for display: what could be read.
-fn claims_for_display() -> Result<ClaimSet> {
-    claimset::read_for_display(&claims_path())
+fn claims_for_display(env: &Env) -> Result<ClaimSet> {
+    claimset::read_for_display(&env.paths.claims_path())
 }
 
 /// The principal an owned occupancy claim is written under. Not the agent's
@@ -178,8 +179,8 @@ fn owned_by(claim: &FileClaim, attachment: Ulid) -> bool {
 /// The sessions log as it is now, for a decision made under the claims lock
 /// (claims-then-sessions, the established order). `None` when it cannot be
 /// read cleanly: callers fail closed.
-fn sessions_under_claims_lock() -> Option<Vec<SessionRecord>> {
-    match load_state_reporting() {
+fn sessions_under_claims_lock(env: &Env) -> Option<Vec<SessionRecord>> {
+    match load_state_reporting(env) {
         Ok((state, issues)) if issues.is_empty() => Some(state),
         _ => None,
     }
@@ -190,33 +191,33 @@ fn sessions_under_claims_lock() -> Option<Vec<SessionRecord>> {
 /// grants an attachment occupancy, so a decision made from an earlier
 /// snapshot of the sessions log cannot hand the identity to an attachment
 /// that has since been retired or replaced (bn-1x8x).
-fn still_reserved(attachment: Ulid) -> bool {
-    sessions_under_claims_lock().is_some_and(|state| {
+fn still_reserved(env: &Env, attachment: Ulid) -> bool {
+    sessions_under_claims_lock(env).is_some_and(|state| {
         state.iter().any(|r| {
             r.attachment_id == attachment
-                && (r.is_attached() || (r.is_pending() && !r.is_abandoned()))
+                && (r.is_attached() || (r.is_pending() && !r.is_abandoned(env.now())))
         })
     })
 }
 
 /// Release `claim_id` only if it is still active and still owned by
 /// `attachment`, under the claims lock. Returns whether a release was written.
-fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
-    let claims = latest_claims()?;
+fn release_owned(env: &Env, claim_id: Ulid, attachment: Ulid) -> Result<bool> {
+    let claims = latest_claims(env)?;
     let Some(claim) = claims.get(claim_id) else {
         return Ok(false);
     };
     if !claim.active || !owned_by(claim, attachment) {
         return Ok(false);
     }
-    let release = claim.release();
-    let released = append_claim_if(&release, |latest| {
+    let release = claim.release(env.now());
+    let released = append_claim_if(env, &release, |latest| {
         latest
             .get(claim_id)
             .is_some_and(|c| c.active && owned_by(c, attachment))
     })?;
     if released {
-        auto_commit_after_release(&data_dir(), &claim_id.to_string());
+        auto_commit_after_release(env.paths.data_dir(), &claim_id.to_string());
     }
     Ok(released)
 }
@@ -228,16 +229,16 @@ fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
 /// replacement fails or is abandoned after the claim already changed hands,
 /// so the live predecessor never loses occupancy. Returns whether it was
 /// written.
-fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool> {
-    let claims = latest_claims()?;
+fn hand_back(env: &Env, claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool> {
+    let claims = latest_claims(env)?;
     let Some(claim) = claims.get(claim_id) else {
         return Ok(false);
     };
-    if !claimset::is_active(claim, Utc::now()) || !owned_by(claim, from) {
+    if !claimset::is_active(claim, env.now()) || !owned_by(claim, from) {
         return Ok(false);
     }
     let mut handback = claim
-        .extend(ttl_remaining(claim))
+        .extend(ttl_remaining(env, claim), env.now())
         .with_owner(to.to_string());
     handback.agent = occupancy_principal(to);
     // The caller decided from a sessions snapshot that `from` is finished
@@ -245,11 +246,11 @@ fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool
     // abandoned in the snapshot may have committed. Re-check them here,
     // under the claims lock, so a committed attachment never loses its claim
     // to the one it replaced.
-    let written = append_claim_if(&handback, |latest| {
+    let written = append_claim_if(env, &handback, |latest| {
         latest
-            .holder_of(pattern, Utc::now())
+            .holder_of(pattern, env.now())
             .is_some_and(|h| h.id == claim_id && owned_by(h, from))
-            && sessions_under_claims_lock().is_some_and(|state| {
+            && sessions_under_claims_lock(env).is_some_and(|state| {
                 let attached = |id: Ulid| {
                     state
                         .iter()
@@ -259,7 +260,7 @@ fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool
             })
     })?;
     if written {
-        auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
+        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
     }
     Ok(written)
 }
@@ -304,7 +305,9 @@ enum Occupancy {
 /// claim writes comes second sees the first: the hook's stake fails because
 /// the pattern is held, or attach fails here because the holder is
 /// ownerless. Neither can spawn beside the other.
+#[allow(clippy::too_many_arguments)]
 fn occupy(
+    env: &Env,
     claim_id: Ulid,
     attachment: Ulid,
     takeover_from: Option<Ulid>,
@@ -323,14 +326,16 @@ fn occupy(
         vec![pattern.to_string()],
         ttl_secs,
         Some(message.to_string()),
+        env.now(),
     )
     .with_owner(attachment.to_string());
     extended.id = claim_id;
     extended.event = ClaimEvent::Extended;
-    if append_claim_if(&extended, |latest| {
-        latest.holder_of(pattern, Utc::now()).is_some_and(entitled) && still_reserved(attachment)
+    if append_claim_if(env, &extended, |latest| {
+        latest.holder_of(pattern, env.now()).is_some_and(entitled)
+            && still_reserved(env, attachment)
     })? {
-        auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
+        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Extended(extended));
     }
 
@@ -339,13 +344,14 @@ fn occupy(
         vec![pattern.to_string()],
         ttl_secs,
         Some(message.to_string()),
+        env.now(),
     )
     .with_owner(attachment.to_string());
     created.id = claim_id;
-    if append_claim_if(&created, |latest| {
-        latest.holder_of(pattern, Utc::now()).is_none() && still_reserved(attachment)
+    if append_claim_if(env, &created, |latest| {
+        latest.holder_of(pattern, env.now()).is_none() && still_reserved(env, attachment)
     })? {
-        auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
+        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Staked(created));
     }
 
@@ -353,15 +359,15 @@ fn occupy(
     // replaced since the caller last read the sessions log; otherwise
     // someone holds the pattern. Report which. A holder that vanishes
     // between the failed appends and this read is a benign retry.
-    if !still_reserved(attachment) {
+    if !still_reserved(env, attachment) {
         bail!(
             "attachment {} is no longer reserved (retired, replaced, or its window lapsed); it cannot hold {}",
             attachment,
             pattern
         );
     }
-    let claims = claims_for_display()?;
-    match claims.holder_of(pattern, Utc::now()) {
+    let claims = claims_for_display(env)?;
+    match claims.holder_of(pattern, env.now()) {
         Some(held) if held.owner.is_some() || held.agent.eq_ignore_ascii_case(agent) => {
             match &held.owner {
                 None => bail!(
@@ -391,8 +397,8 @@ fn occupy(
 
 /// Best-effort reconciliation for callers on a hot path (hook admission):
 /// errors are logged, never propagated.
-pub fn reconcile_best_effort(agent: &str) {
-    if let Err(e) = reconcile(agent) {
+pub fn reconcile_best_effort(env: &Env, agent: &str) {
+    if let Err(e) = reconcile(env, agent) {
         eprintln!("warning: could not reconcile sessions for {agent}: {e:#}");
     }
 }
@@ -401,10 +407,10 @@ pub fn reconcile_best_effort(agent: &str) {
 /// an `attaching` record that never committed, and an `agent://` claim whose
 /// owner is no longer reserved. Both repairs are conditional, so a concurrent
 /// attach that is still inside its window is left alone.
-fn reconcile(agent: &str) -> Result<()> {
-    let state = load_state()?;
+fn reconcile(env: &Env, agent: &str) -> Result<()> {
+    let state = load_state(env)?;
     for r in state.iter().filter(|r| r.agent.eq_ignore_ascii_case(agent)) {
-        if !r.is_abandoned() {
+        if !r.is_abandoned(env.now()) {
             continue;
         }
         let id = r.attachment_id;
@@ -420,17 +426,22 @@ fn reconcile(agent: &str) -> Result<()> {
                 .iter()
                 .any(|x| x.attachment_id == old_id && x.is_attached())
         {
-            hand_back(claim_id, id, old_id, &occupancy_pattern(agent))?;
+            hand_back(env, claim_id, id, old_id, &occupancy_pattern(agent))?;
         }
-        append_session_if(&r.detached(Some("abandoned attach".to_string())), |s| {
-            s.iter().any(|x| x.attachment_id == id && x.is_abandoned())
-        })?;
+        append_session_if(
+            env,
+            &r.detached(Some("abandoned attach".to_string()), env.now()),
+            |s| {
+                s.iter()
+                    .any(|x| x.attachment_id == id && x.is_abandoned(env.now()))
+            },
+        )?;
     }
 
     // A committed successor logically retires the attachment it replaced.
     // Attach detaches it in a separate append, so a crash between the two
     // can leave both attached; finish that here before anything routes.
-    let state = load_state()?;
+    let state = load_state(env)?;
     for succ in state
         .iter()
         .filter(|r| r.is_attached() && r.agent.eq_ignore_ascii_case(agent))
@@ -441,7 +452,8 @@ fn reconcile(agent: &str) -> Result<()> {
                 .find(|x| x.attachment_id == old_id && x.is_attached())
         {
             append_session_if(
-                &old.detached(Some("replaced by a new attachment".to_string())),
+                env,
+                &old.detached(Some("replaced by a new attachment".to_string()), env.now()),
                 |s| {
                     s.iter()
                         .any(|x| x.attachment_id == old_id && x.is_attached())
@@ -450,14 +462,14 @@ fn reconcile(agent: &str) -> Result<()> {
         }
     }
 
-    let state = load_state()?;
-    let now = Utc::now();
+    let state = load_state(env)?;
+    let now = env.now();
     let reserved: Vec<Ulid> = reserved_for_agent(&state, agent, now)
         .into_iter()
         .map(|r| r.attachment_id)
         .collect();
     let pattern = occupancy_pattern(agent);
-    let claims = latest_claims()?;
+    let claims = latest_claims(env)?;
     for claim in claims.holders(&pattern, now) {
         let Some(owner) = claim.owner.as_deref().and_then(|o| o.parse::<Ulid>().ok()) else {
             continue;
@@ -479,19 +491,19 @@ fn reconcile(agent: &str) -> Result<()> {
                     .any(|x| x.attachment_id == *old && x.is_attached())
             });
         match predecessor {
-            Some(old) if hand_back(claim.id, owner, old, &pattern)? => {}
+            Some(old) if hand_back(env, claim.id, owner, old, &pattern)? => {}
             _ => {
                 // The snapshot above may be stale: an attach or reserve can
                 // have made this owner live since. Re-read right before
                 // acting, and leave a now-reserved owner alone.
-                let now_state = load_state()?;
-                if reserved_for_agent(&now_state, agent, Utc::now())
+                let now_state = load_state(env)?;
+                if reserved_for_agent(&now_state, agent, env.now())
                     .iter()
                     .any(|r| r.attachment_id == owner)
                 {
                     continue;
                 }
-                release_owned(claim.id, owner)?;
+                release_owned(env, claim.id, owner)?;
             }
         }
     }
@@ -520,72 +532,83 @@ enum CommitOutcome {
 /// reservation must still be pending and not abandoned, and the session id
 /// must not be reserved elsewhere.
 fn commit_fenced(
+    env: &Env,
     bound: &SessionRecord,
     claim_id: Ulid,
     attachment: Ulid,
     pattern: &str,
 ) -> Result<CommitOutcome> {
     let session_id = bound.session.clone();
-    with_exclusive_read::<FileClaim, CommitOutcome, _>(&claims_path(), |existing, issues| {
-        let snapshot = match ClaimSet::from_log(existing, issues) {
-            Ok(set) => set,
-            Err(damage) => bail!(
-                "{} has {damage}; refusing to commit an attachment. Repair the file, then retry.",
-                claims_path().display(),
-            ),
-        };
-        let ours = |claims: &ClaimSet| {
-            claims
-                .holder_of(pattern, Utc::now())
-                .is_some_and(|h| h.id == claim_id && owned_by(h, attachment))
-        };
-        if !ours(&snapshot) {
-            return Ok(CommitOutcome::OccupancyLost);
-        }
-        let appended = append_session_if(bound, |s| {
-            reserved_for_session(s, &session_id, Utc::now())
-                .is_none_or(|r| r.attachment_id == attachment)
-                && s.iter()
-                    .any(|x| x.attachment_id == attachment && x.is_pending() && !x.is_abandoned())
-        })?;
-        if !appended {
-            return Ok(CommitOutcome::ReservationGone);
-        }
-        // Same snapshot: nothing could have been written to the claims log
-        // while this lock is held; only expiry can have changed.
-        if !ours(&snapshot) {
-            append_session_if(
-                &bound.detached(Some("occupancy expired during commit".to_string())),
-                |s| {
-                    s.iter()
-                        .any(|x| x.attachment_id == attachment && x.is_attached())
-                },
-            )?;
-            return Ok(CommitOutcome::OccupancyLost);
-        }
-        Ok(CommitOutcome::Committed)
-    })
+    with_exclusive_read::<FileClaim, CommitOutcome, _>(
+        &env.paths.claims_path(),
+        |existing, issues| {
+            let snapshot = match ClaimSet::from_log(existing, issues) {
+                Ok(set) => set,
+                Err(damage) => bail!(
+                    "{} has {damage}; refusing to commit an attachment. Repair the file, then retry.",
+                    env.paths.claims_path().display(),
+                ),
+            };
+            let ours = |claims: &ClaimSet| {
+                claims
+                    .holder_of(pattern, env.now())
+                    .is_some_and(|h| h.id == claim_id && owned_by(h, attachment))
+            };
+            if !ours(&snapshot) {
+                return Ok(CommitOutcome::OccupancyLost);
+            }
+            let appended = append_session_if(env, bound, |s| {
+                reserved_for_session(s, &session_id, env.now())
+                    .is_none_or(|r| r.attachment_id == attachment)
+                    && s.iter().any(|x| {
+                        x.attachment_id == attachment
+                            && x.is_pending()
+                            && !x.is_abandoned(env.now())
+                    })
+            })?;
+            if !appended {
+                return Ok(CommitOutcome::ReservationGone);
+            }
+            // Same snapshot: nothing could have been written to the claims log
+            // while this lock is held; only expiry can have changed.
+            if !ours(&snapshot) {
+                append_session_if(
+                    env,
+                    &bound.detached(
+                        Some("occupancy expired during commit".to_string()),
+                        env.now(),
+                    ),
+                    |s| {
+                        s.iter()
+                            .any(|x| x.attachment_id == attachment && x.is_attached())
+                    },
+                )?;
+                return Ok(CommitOutcome::OccupancyLost);
+            }
+            Ok(CommitOutcome::Committed)
+        },
+    )
 }
 
 /// Whether `attachment` is still a pending, unabandoned reservation that is
 /// the owned, unexpired holder of `pattern`. Both facts are read under the
 /// claims lock (the session log is read inside it, in the established
 /// claims-then-sessions order), so the answer describes one instant.
-fn reservation_is_live(claim_id: Ulid, attachment: Ulid, pattern: &str) -> Result<bool> {
-    with_exclusive_read::<FileClaim, bool, _>(&claims_path(), |existing, issues| {
+fn reservation_is_live(env: &Env, claim_id: Ulid, attachment: Ulid, pattern: &str) -> Result<bool> {
+    with_exclusive_read::<FileClaim, bool, _>(&env.paths.claims_path(), |existing, issues| {
         let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(false);
         };
         if !latest
-            .holder_of(pattern, Utc::now())
+            .holder_of(pattern, env.now())
             .is_some_and(|h| h.id == claim_id && owned_by(h, attachment))
         {
             return Ok(false);
         }
-        let state = load_state()?;
+        let state = load_state(env)?;
         Ok(state
             .iter()
-            .any(|x| x.attachment_id == attachment && x.is_pending() && !x.is_abandoned()))
+            .any(|x| x.attachment_id == attachment && x.is_pending() && !x.is_abandoned(env.now())))
     })
 }
 
@@ -594,14 +617,14 @@ fn reservation_is_live(claim_id: Ulid, attachment: Ulid, pattern: &str) -> Resul
 /// an unreadable claims file or any error is "no". A live consumer
 /// (`rite channel`) asks this before every delivery and reply, so a
 /// replacement revokes it at once rather than at its next renewal.
-pub fn attachment_holds_occupancy(agent: &str, attachment: Ulid) -> bool {
+pub fn attachment_holds_occupancy(env: &Env, agent: &str, attachment: Ulid) -> bool {
     let pattern = occupancy_pattern(agent);
-    with_exclusive_read::<FileClaim, bool, _>(&claims_path(), |existing, issues| {
+    with_exclusive_read::<FileClaim, bool, _>(&env.paths.claims_path(), |existing, issues| {
         let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(false);
         };
         Ok(latest
-            .holder_of(&pattern, Utc::now())
+            .holder_of(&pattern, env.now())
             .is_some_and(|h| owned_by(h, attachment)))
     })
     .unwrap_or(false)
@@ -615,17 +638,18 @@ pub fn attachment_holds_occupancy(agent: &str, attachment: Ulid) -> bool {
 /// begun, and one that lands before it finds the action refused. Actions
 /// must be short and must never take the claims lock themselves.
 pub fn with_owned_occupancy<R>(
+    env: &Env,
     agent: &str,
     attachment: Ulid,
     action: impl FnOnce() -> R,
 ) -> Option<R> {
     let pattern = occupancy_pattern(agent);
-    with_exclusive_read::<FileClaim, Option<R>, _>(&claims_path(), |existing, issues| {
+    with_exclusive_read::<FileClaim, Option<R>, _>(&env.paths.claims_path(), |existing, issues| {
         let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(None);
         };
         if !latest
-            .holder_of(&pattern, Utc::now())
+            .holder_of(&pattern, env.now())
             .is_some_and(|h| owned_by(h, attachment))
         {
             return Ok(None);
@@ -636,8 +660,8 @@ pub fn with_owned_occupancy<R>(
 }
 
 /// the existing expiry rather than granting a fresh TTL.
-fn ttl_remaining(claim: &FileClaim) -> u64 {
-    (claim.expires_at - Utc::now()).num_seconds().max(1) as u64
+fn ttl_remaining(env: &Env, claim: &FileClaim) -> u64 {
+    (claim.expires_at - env.now()).num_seconds().max(1) as u64
 }
 
 #[derive(Debug, Serialize)]
@@ -704,7 +728,7 @@ struct ReserveOutput {
 /// session id. The reservation already holds the occupancy claim; `attach
 /// --attachment <id> --session <sid>` binds the session id once known. An
 /// unbound reservation lapses after `window_secs` and is reconciled away.
-pub fn reserve(options: ReserveOptions) -> Result<()> {
+pub fn reserve(env: &Env, options: ReserveOptions) -> Result<()> {
     let agent = require_agent(options.agent.as_deref())?;
     let kind = SessionKind::parse(&options.kind).with_context(|| {
         format!(
@@ -724,19 +748,26 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
             options.window_secs
         );
     }
-    reconcile(&agent)?;
+    reconcile(env, &agent)?;
 
     let claim_id = Ulid::new();
-    let pending = SessionRecord::attaching(&agent, &options.harness, "", kind.clone(), claim_id)
-        .with_pending_window(options.window_secs)
-        .with_adapter(options.adapter.clone());
+    let pending = SessionRecord::attaching(
+        &agent,
+        &options.harness,
+        "",
+        kind.clone(),
+        claim_id,
+        env.now(),
+    )
+    .with_pending_window(options.window_secs)
+    .with_adapter(options.adapter.clone());
     let agent_name = agent.clone();
-    let reserved = append_session_if(&pending, |state| {
-        reserved_for_agent(state, &agent_name, Utc::now()).is_empty()
+    let reserved = append_session_if(env, &pending, |state| {
+        reserved_for_agent(state, &agent_name, env.now()).is_empty()
     })?;
     if !reserved {
-        let state = load_state()?;
-        let current = reserved_for_agent(&state, &agent, Utc::now());
+        let state = load_state(env)?;
+        let current = reserved_for_agent(&state, &agent, env.now());
         bail!(
             "{} is already reserved or attached{}",
             agent,
@@ -749,6 +780,7 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
     let attachment = pending.attachment_id;
     let pattern = occupancy_pattern(&agent);
     let claim = match occupy(
+        env,
         claim_id,
         attachment,
         None,
@@ -760,10 +792,11 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
         Ok(Occupancy::Staked(c) | Occupancy::Extended(c)) => c,
         Err(error) => {
             append_session_if(
-                &pending.detached(Some("occupancy refused".to_string())),
+                env,
+                &pending.detached(Some("occupancy refused".to_string()), env.now()),
                 |s| {
                     s.iter()
-                        .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
+                        .any(|x| x.attachment_id == attachment && x.is_reserved(env.now()))
                 },
             )?;
             return Err(error);
@@ -775,15 +808,17 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
     // that lapsed meanwhile (lock contention, a slow auto-commit, a
     // concurrent detach or reconcile) can already have retired it, and a
     // launcher that then starts its harness would run without exclusion.
-    if !reservation_is_live(claim.id, attachment, &pattern)? {
-        release_owned(claim.id, attachment)?;
+    if !reservation_is_live(env, claim.id, attachment, &pattern)? {
+        release_owned(env, claim.id, attachment)?;
         append_session_if(
-            &pending.detached(Some(
-                "reservation lapsed before it was reported".to_string(),
-            )),
+            env,
+            &pending.detached(
+                Some("reservation lapsed before it was reported".to_string()),
+                env.now(),
+            ),
             |s| {
                 s.iter()
-                    .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
+                    .any(|x| x.attachment_id == attachment && x.is_reserved(env.now()))
             },
         )?;
         bail!(
@@ -833,15 +868,16 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
 /// held; this is the commit, conditional on the reservation still pending
 /// and the session id not being reserved elsewhere.
 fn bind_reservation(
+    env: &Env,
     attachment: Ulid,
     session: &str,
     agent: &str,
     ttl_secs: u64,
 ) -> Result<SessionRecord> {
-    let state = load_state()?;
+    let state = load_state(env)?;
     let Some(pending) = state
         .iter()
-        .find(|r| r.attachment_id == attachment && r.is_pending() && !r.is_abandoned())
+        .find(|r| r.attachment_id == attachment && r.is_pending() && !r.is_abandoned(env.now()))
         .cloned()
     else {
         bail!(
@@ -868,6 +904,7 @@ fn bind_reservation(
         bail!("Reservation {} has no claim id; reserve again", attachment);
     };
     let occupancy = occupy(
+        env,
         claim_id,
         attachment,
         None,
@@ -886,7 +923,8 @@ fn bind_reservation(
         }
         Err(error) => {
             append_session_if(
-                &pending.detached(Some("occupancy lost before bind".to_string())),
+                env,
+                &pending.detached(Some("occupancy lost before bind".to_string()), env.now()),
                 |s| {
                     s.iter()
                         .any(|x| x.attachment_id == attachment && x.is_pending())
@@ -899,13 +937,14 @@ fn bind_reservation(
         }
     };
     let bound = pending
-        .committed_with_session(session)
+        .committed_with_session(session, env.now())
         .with_host_pid(host_pid(&pending.harness));
-    let outcome = commit_fenced(&bound, claim.id, attachment, &pattern)?;
+    let outcome = commit_fenced(env, &bound, claim.id, attachment, &pattern)?;
     let committed = matches!(outcome, CommitOutcome::Committed);
     if let CommitOutcome::OccupancyLost = outcome {
         append_session_if(
-            &pending.detached(Some("occupancy lost before bind".to_string())),
+            env,
+            &pending.detached(Some("occupancy lost before bind".to_string()), env.now()),
             |s| {
                 s.iter()
                     .any(|x| x.attachment_id == attachment && x.is_pending())
@@ -918,8 +957,8 @@ fn bind_reservation(
         );
     }
     if !committed {
-        let state = load_state()?;
-        if let Some(existing) = reserved_for_session(&state, session, Utc::now()) {
+        let state = load_state(env)?;
+        if let Some(existing) = reserved_for_session(&state, session, env.now()) {
             bail!(
                 "Session {} is already attached to {} as attachment {}",
                 session,
@@ -929,7 +968,7 @@ fn bind_reservation(
         }
         // The reservation lapsed or was detached; its claim goes with it.
         if let Some(claim_id) = pending.claim_id {
-            release_owned(claim_id, attachment)?;
+            release_owned(env, claim_id, attachment)?;
         }
         bail!(
             "Reservation {} lapsed before the session id was bound",
@@ -939,7 +978,7 @@ fn bind_reservation(
     Ok(bound)
 }
 
-pub fn attach(options: AttachOptions) -> Result<()> {
+pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
     let agent = require_agent(options.agent.as_deref())?;
     if options.session.trim().is_empty() {
         bail!("--session must be the harness's session id");
@@ -949,9 +988,9 @@ pub fn attach(options: AttachOptions) -> Result<()> {
         let id: Ulid = attachment
             .parse()
             .with_context(|| format!("'{attachment}' is not an attachment id"))?;
-        reconcile(&agent)?;
-        let bound = bind_reservation(id, &options.session, &agent, options.ttl_secs)?;
-        let claims = claims_for_display()?;
+        reconcile(env, &agent)?;
+        let bound = bind_reservation(env, id, &options.session, &agent, options.ttl_secs)?;
+        let claims = claims_for_display(env)?;
         let claim = bound.claim_id.and_then(|cid| claims.get(cid).cloned());
         let pattern = occupancy_pattern(&agent);
         let output = AttachOutput {
@@ -1003,7 +1042,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
         None => None,
     };
 
-    reconcile(&agent)?;
+    reconcile(env, &agent)?;
 
     // If replacing, the successor inherits the old claim id and re-tags its
     // owner under the claims lock, so occupancy is never dropped. Otherwise
@@ -1012,7 +1051,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     // agent's claim id inherited here would let occupy() re-tag that
     // agent's claim and strip its live session of occupancy.
     let inherited = replace.and_then(|id| {
-        load_state()
+        load_state(env)
             .ok()?
             .iter()
             .find(|r| {
@@ -1028,8 +1067,14 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     // 1. Reserve. Uniqueness is decided under the sessions-file lock: no
     // other reservation for this session id, and none for this agent except
     // the attachment being replaced. A loser writes nothing at all.
-    let mut pending =
-        SessionRecord::attaching(&agent, &harness, &options.session, kind.clone(), claim_id);
+    let mut pending = SessionRecord::attaching(
+        &agent,
+        &harness,
+        &options.session,
+        kind.clone(),
+        claim_id,
+        env.now(),
+    );
     if let Some(old) = replace {
         pending = pending.replacing(old);
     }
@@ -1038,11 +1083,11 @@ pub fn attach(options: AttachOptions) -> Result<()> {
         .with_host_pid(host_pid(&harness));
     let (session_id, agent_name) = (options.session.clone(), agent.clone());
     let replaced_record: std::cell::RefCell<Option<SessionRecord>> = std::cell::RefCell::new(None);
-    let reserved = append_session_if(&pending, |state| {
-        if reserved_for_session(state, &session_id, Utc::now()).is_some() {
+    let reserved = append_session_if(env, &pending, |state| {
+        if reserved_for_session(state, &session_id, env.now()).is_some() {
             return false;
         }
-        let others = reserved_for_agent(state, &agent_name, Utc::now());
+        let others = reserved_for_agent(state, &agent_name, env.now());
         match (others.as_slice(), replace) {
             ([], None) => true,
             // A replacement must name this agent's live attachment. With no
@@ -1058,8 +1103,8 @@ pub fn attach(options: AttachOptions) -> Result<()> {
 
     if !reserved {
         // Explain from a fresh read; nothing was written.
-        let state = load_state()?;
-        if let Some(existing) = reserved_for_session(&state, &options.session, Utc::now()) {
+        let state = load_state(env)?;
+        if let Some(existing) = reserved_for_session(&state, &options.session, env.now()) {
             bail!(
                 "Session {} is already {} to {} as attachment {}. Detach it first: rite sessions detach --session {}",
                 options.session,
@@ -1073,7 +1118,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
                 options.session
             );
         }
-        let others = reserved_for_agent(&state, &agent, Utc::now());
+        let others = reserved_for_agent(&state, &agent, env.now());
         match (others.first(), replace) {
             (Some(current), Some(id)) => bail!(
                 "--replace names {}, but {}'s live attachment is {} (session {})",
@@ -1100,10 +1145,14 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     }
     let attachment = pending.attachment_id;
     let abort = |note: &str| -> Result<()> {
-        append_session_if(&pending.detached(Some(note.to_string())), |s| {
-            s.iter()
-                .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
-        })?;
+        append_session_if(
+            env,
+            &pending.detached(Some(note.to_string()), env.now()),
+            |s| {
+                s.iter()
+                    .any(|x| x.attachment_id == attachment && x.is_reserved(env.now()))
+            },
+        )?;
         Ok(())
     };
 
@@ -1112,6 +1161,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     let replaced = replaced_record.into_inner();
     let pattern = occupancy_pattern(&agent);
     let occupancy = match occupy(
+        env,
         claim_id,
         attachment,
         replaced.as_ref().map(|r| r.attachment_id),
@@ -1130,17 +1180,23 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     // 3. Commit, fenced by the claims lock, only if the reservation is still
     // ours and the claim is still ours. A detach that landed in between
     // wins: undo the claim and report.
-    let outcome = commit_fenced(&pending.committed(), claim_id, attachment, &pattern)?;
+    let outcome = commit_fenced(
+        env,
+        &pending.committed(env.now()),
+        claim_id,
+        attachment,
+        &pattern,
+    )?;
     let committed = matches!(outcome, CommitOutcome::Committed);
     if !committed {
         // A takeover that cannot commit gives the claim back to the live
         // predecessor; a fresh attach releases what it staked.
         let handed_back = match &replaced {
-            Some(old) => hand_back(claim_id, attachment, old.attachment_id, &pattern)?,
+            Some(old) => hand_back(env, claim_id, attachment, old.attachment_id, &pattern)?,
             None => false,
         };
         if !handed_back {
-            release_owned(claim_id, attachment)?;
+            release_owned(env, claim_id, attachment)?;
         }
         bail!(
             "Attachment {} was detached before it could be committed",
@@ -1153,7 +1209,8 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     if let Some(old) = &replaced {
         let old_id = old.attachment_id;
         append_session_if(
-            &old.detached(Some("replaced by a new attachment".to_string())),
+            env,
+            &old.detached(Some("replaced by a new attachment".to_string()), env.now()),
             |s| {
                 s.iter()
                     .any(|x| x.attachment_id == old_id && x.is_attached())
@@ -1242,12 +1299,13 @@ struct DetachOutput {
 /// attachment, so a detach that read a record before it was replaced does
 /// nothing to the successor.
 pub fn detach(
+    env: &Env,
     session: Option<String>,
     attachment: Option<String>,
     format: OutputFormat,
 ) -> Result<()> {
-    let state = load_state()?;
-    let now = Utc::now();
+    let state = load_state(env)?;
+    let now = env.now();
     let current = match (session.as_deref(), attachment.as_deref()) {
         (Some(s), _) => reserved_for_session(&state, s, now),
         (None, Some(a)) => {
@@ -1269,7 +1327,7 @@ pub fn detach(
                 current.attachment_id
             );
         }
-        reconcile(&current.agent)?;
+        reconcile(env, &current.agent)?;
     }
 
     let output = match current {
@@ -1283,9 +1341,9 @@ pub fn detach(
         },
         Some(current) => {
             let id = current.attachment_id;
-            let retired = append_session_if(&current.detached(None), |s| {
+            let retired = append_session_if(env, &current.detached(None, env.now()), |s| {
                 s.iter()
-                    .any(|x| x.attachment_id == id && x.is_reserved(Utc::now()))
+                    .any(|x| x.attachment_id == id && x.is_reserved(env.now()))
             })?;
             if !retired {
                 DetachOutput {
@@ -1298,7 +1356,7 @@ pub fn detach(
                 }
             } else {
                 let released = match current.claim_id {
-                    Some(claim_id) if release_owned(claim_id, id)? => Some(claim_id),
+                    Some(claim_id) if release_owned(env, claim_id, id)? => Some(claim_id),
                     _ => None,
                 };
                 DetachOutput {
@@ -1350,18 +1408,18 @@ struct RenewOutput {
 /// re-staked only if nobody else took the identity, never extended over a
 /// newer holder, and never touched once a replacement owns it. If the
 /// attachment was detached while this ran, whatever was staked is released.
-pub fn renew(attachment: &str, ttl_secs: u64, format: OutputFormat) -> Result<()> {
+pub fn renew(env: &Env, attachment: &str, ttl_secs: u64, format: OutputFormat) -> Result<()> {
     let id: Ulid = attachment
         .parse()
         .with_context(|| format!("'{attachment}' is not an attachment id"))?;
-    let state = load_state()?;
+    let state = load_state(env)?;
     let Some(current) = state
         .iter()
         .find(|r| r.attachment_id == id && r.is_attached())
     else {
         bail!("No live attachment {}", id);
     };
-    reconcile(&current.agent)?;
+    reconcile(env, &current.agent)?;
     let Some(claim_id) = current.claim_id else {
         bail!(
             "Attachment {} has no claim id; detach it and attach again",
@@ -1370,6 +1428,7 @@ pub fn renew(attachment: &str, ttl_secs: u64, format: OutputFormat) -> Result<()
     };
     let pattern = occupancy_pattern(&current.agent);
     let occupancy = occupy(
+        env,
         claim_id,
         id,
         None,
@@ -1381,11 +1440,11 @@ pub fn renew(attachment: &str, ttl_secs: u64, format: OutputFormat) -> Result<()
 
     // A detach may have landed between the read above and the write. Its
     // release could not see what we just wrote, so undo it here.
-    let still_live = load_state()?
+    let still_live = load_state(env)?
         .iter()
         .any(|r| r.attachment_id == id && r.is_attached());
     if !still_live {
-        release_owned(claim_id, id)?;
+        release_owned(env, claim_id, id)?;
         bail!(
             "Attachment {} was detached while renewing; nothing kept",
             id
@@ -1448,10 +1507,10 @@ struct ListOutput {
 }
 
 /// Session infos for every live attachment, for other commands to embed.
-pub fn live_sessions() -> Result<Vec<SessionInfo>> {
-    let state = load_state()?;
-    let claims = claims_for_display()?;
-    let now = Utc::now();
+pub fn live_sessions(env: &Env) -> Result<Vec<SessionInfo>> {
+    let state = load_state(env)?;
+    let claims = claims_for_display(env)?;
+    let now = env.now();
     Ok(state
         .iter()
         .filter(|r| r.is_attached())
@@ -1504,23 +1563,24 @@ fn info_for(r: &SessionRecord, claims: &ClaimSet, now: DateTime<Utc>) -> Session
 }
 
 pub fn list(
+    env: &Env,
     name: Option<String>,
     all: bool,
     agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
     let filter = name.or_else(|| resolve_agent(agent)).filter(|_| !all);
-    let (state, issues) = load_state_reporting()?;
+    let (state, issues) = load_state_reporting(env)?;
     if !issues.is_empty() {
         eprintln!(
             "warning: {} unreadable record(s) and {} damaged field(s) in {}; attach, detach, and renew are refused until it is repaired",
             issues.skipped.len(),
             issues.damaged.len(),
-            sessions_path().display()
+            env.paths.sessions_path().display()
         );
     }
-    let claims = claims_for_display()?;
-    let now = Utc::now();
+    let claims = claims_for_display(env)?;
+    let now = env.now();
     let sessions: Vec<SessionInfo> = state
         .iter()
         .filter(|r| all || r.is_attached())
@@ -1646,9 +1706,9 @@ const PUSH_MAX_BYTES: usize = 64 * 1024;
 pub const SESSION_GONE_EXIT: i32 = 66;
 
 /// The host's adapter table: configured entries over the built-ins.
-fn load_adapters() -> AdapterTable {
+fn load_adapters(env: &Env) -> AdapterTable {
     let mut table = builtin_adapters();
-    let path = adapters_path();
+    let path = env.paths.adapters_path();
     if !path.exists() {
         return table;
     }
@@ -1677,15 +1737,15 @@ fn render_envelope(msg: &Message, channel: &str, reply_target: &str, route: &str
 
 /// Push `msg` into the live push session of every agent it addresses. Never
 /// fails the send: problems come back as `Delivery { ok: false }`.
-pub fn push_deliveries(msg: &Message, channel: &str, sender: &str) -> Vec<Delivery> {
-    let (state, issues) = match load_state_reporting() {
+pub fn push_deliveries(env: &Env, msg: &Message, channel: &str, sender: &str) -> Vec<Delivery> {
+    let (state, issues) = match load_state_reporting(env) {
         Ok(x) => x,
         Err(_) => return Vec::new(),
     };
     if !issues.is_empty() {
         eprintln!(
             "warning: {} has unreadable records; not pushing this message into live sessions",
-            sessions_path().display()
+            env.paths.sessions_path().display()
         );
         return Vec::new();
     }
@@ -1702,13 +1762,13 @@ pub fn push_deliveries(msg: &Message, channel: &str, sender: &str) -> Vec<Delive
         return Vec::new();
     }
     // Fail closed: a tracked local/ may have come from a remote.
-    if crate::sync::git::local_state_is_tracked(&data_dir()) {
+    if crate::sync::git::local_state_is_tracked(env.paths.data_dir()) {
         eprintln!(
             "warning: local/ is tracked by sync, so its session records may not be this host's; not pushing. Run rite doctor."
         );
         return Vec::new();
     }
-    let adapters = load_adapters();
+    let adapters = load_adapters(env);
 
     let mut out = Vec::new();
     for agent in agents {
@@ -1768,18 +1828,20 @@ pub fn push_deliveries(msg: &Message, channel: &str, sender: &str) -> Vec<Delive
         // claim. Only the spawn is inside the lock; the wait is not, so the
         // hold lasts a fork and exec, never the adapter's run.
         let pattern = occupancy_pattern(&r.agent);
-        let spawned =
-            with_exclusive_read::<FileClaim, Option<_>, _>(&claims_path(), |existing, issues| {
+        let spawned = with_exclusive_read::<FileClaim, Option<_>, _>(
+            &env.paths.claims_path(),
+            |existing, issues| {
                 let Ok(latest) = ClaimSet::from_log(existing, issues) else {
                     return Ok(None);
                 };
                 let occupied = latest
-                    .holder_of(&pattern, Utc::now())
+                    .holder_of(&pattern, env.now())
                     .is_some_and(|h| Some(h.id) == r.claim_id && owned_by(h, r.attachment_id));
                 if !occupied {
                     return Ok(None);
                 }
                 Ok(Some(spawn_push(
+                    env,
                     &args,
                     msg,
                     channel,
@@ -1787,8 +1849,9 @@ pub fn push_deliveries(msg: &Message, channel: &str, sender: &str) -> Vec<Delive
                     route,
                     &r.session,
                 )))
-            })
-            .unwrap_or(None);
+            },
+        )
+        .unwrap_or(None);
         let Some(spawned) = spawned else {
             out.push(Delivery {
                 agent: r.agent.clone(),
@@ -1881,6 +1944,7 @@ fn kill_group(pid: u32) -> std::io::Result<()> {
 /// the linearization point of a delivery, so the caller does it under the
 /// claims lock right after the occupancy check.
 fn spawn_push(
+    env: &Env,
     args: &[String],
     msg: &Message,
     channel: &str,
@@ -1916,8 +1980,8 @@ fn spawn_push(
     if let Ok(dir) = std::env::var("RITE_DATA_DIR") {
         cmd.env("RITE_DATA_DIR", dir);
     }
-    let _ = std::fs::create_dir_all(local_dir());
-    cmd.current_dir(local_dir());
+    let _ = std::fs::create_dir_all(env.paths.local_dir());
+    cmd.current_dir(env.paths.local_dir());
 
     let child = cmd
         .spawn()

@@ -1149,12 +1149,11 @@ mod tests {
     /// 34,209 of the 34,313 claim records live there — on an empty screen.
     #[test]
     fn does_not_treat_claim_extensions_as_system_messages() {
-        let msg = Message::new("botbox-dev", "claims", "Claim extended").with_meta(
-            MessageMeta::ClaimExtended {
+        let msg = Message::new("botbox-dev", "claims", "Claim extended", chrono::Utc::now())
+            .with_meta(MessageMeta::ClaimExtended {
                 patterns: vec!["agent://botbox-dev".to_string()],
                 ttl_secs: 600,
-            },
-        );
+            });
 
         assert!(!is_system_message(&msg));
     }
@@ -1164,21 +1163,25 @@ mod tests {
     fn treats_hook_firings_as_system_messages() {
         use crate::core::message::SystemEvent;
 
-        let msg = Message::new("system", "rite", "Hook hk-abc fired: vessel spawn").with_meta(
-            MessageMeta::System {
-                event: SystemEvent::HookFired {
-                    hook_id: "hk-abc".to_string(),
-                    command: vec!["vessel".to_string(), "spawn".to_string()],
-                },
+        let msg = Message::new(
+            "system",
+            "rite",
+            "Hook hk-abc fired: vessel spawn",
+            chrono::Utc::now(),
+        )
+        .with_meta(MessageMeta::System {
+            event: SystemEvent::HookFired {
+                hook_id: "hk-abc".to_string(),
+                command: vec!["vessel".to_string(), "spawn".to_string()],
             },
-        );
+        });
 
         assert!(is_system_message(&msg));
     }
 
     #[test]
     fn does_not_treat_regular_messages_as_system_messages() {
-        let msg = Message::new("botbox-dev", "general", "hello");
+        let msg = Message::new("botbox-dev", "general", "hello", chrono::Utc::now());
 
         assert!(!is_system_message(&msg));
     }
@@ -1206,7 +1209,7 @@ mod tests {
         /// connector, no badge, no preview line.
         #[test]
         fn flat_message_has_no_reply_decoration() {
-            let msg = Message::new("agent", "general", "hello");
+            let msg = Message::new("agent", "general", "hello", chrono::Utc::now());
             let by_id: HashMap<Ulid, &Message> = HashMap::new();
 
             let lines = render(&msg, &by_id);
@@ -1220,8 +1223,14 @@ mod tests {
         /// is what keeps the reply legible once the parent scrolls away.
         #[test]
         fn reply_with_loaded_parent_shows_connector_and_preview() {
-            let parent = Message::new("asker", "general", "who owns review 42?");
-            let reply = Message::new("answerer", "general", "I do").with_reply_to(parent.id);
+            let parent = Message::new(
+                "asker",
+                "general",
+                "who owns review 42?",
+                chrono::Utc::now(),
+            );
+            let reply = Message::new("answerer", "general", "I do", chrono::Utc::now())
+                .with_reply_to(parent.id);
             let by_id: HashMap<Ulid, &Message> = [(parent.id, &parent), (reply.id, &reply)]
                 .into_iter()
                 .collect();
@@ -1244,7 +1253,8 @@ mod tests {
         #[test]
         fn reply_with_missing_parent_is_flagged_not_smoothed_over() {
             let orphan_parent = Ulid::new();
-            let reply = Message::new("agent", "general", "on it").with_reply_to(orphan_parent);
+            let reply = Message::new("agent", "general", "on it", chrono::Utc::now())
+                .with_reply_to(orphan_parent);
             let by_id: HashMap<Ulid, &Message> = [(reply.id, &reply)].into_iter().collect();
 
             let lines = render(&reply, &by_id);
@@ -1260,7 +1270,8 @@ mod tests {
         #[test]
         fn reply_to_a_tombstoned_parent_degrades_like_a_missing_one() {
             let tombstoned_id = Ulid::new();
-            let reply = Message::new("agent", "general", "thanks").with_reply_to(tombstoned_id);
+            let reply = Message::new("agent", "general", "thanks", chrono::Utc::now())
+                .with_reply_to(tombstoned_id);
             // The tombstoned message and its tombstone record are both
             // filtered out by `read_messages` before the TUI ever sees them,
             // so the loaded window simply does not contain `tombstoned_id`.
@@ -1275,11 +1286,12 @@ mod tests {
         /// chain really goes.
         #[test]
         fn deep_chain_caps_visual_indent_but_reports_true_depth() {
-            let mut messages = vec![Message::new("agent", "general", "root")];
+            let mut messages = vec![Message::new("agent", "general", "root", chrono::Utc::now())];
             for i in 0..(MAX_VISUAL_DEPTH + 3) {
                 let parent = messages.last().unwrap().clone();
                 messages.push(
-                    Message::new("agent", "general", format!("hop {i}")).with_reply_to(parent.id),
+                    Message::new("agent", "general", format!("hop {i}"), chrono::Utc::now())
+                        .with_reply_to(parent.id),
                 );
             }
             let by_id: HashMap<Ulid, &Message> = messages.iter().map(|m| (m.id, m)).collect();
@@ -1310,9 +1322,10 @@ mod tests {
         /// a plain reply badge.
         #[test]
         fn self_reference_upstream_is_surfaced() {
-            let mut looped = Message::new("agent", "general", "me");
+            let mut looped = Message::new("agent", "general", "me", chrono::Utc::now());
             looped.reply_to = Some(looped.id);
-            let child = Message::new("agent", "general", "child").with_reply_to(looped.id);
+            let child = Message::new("agent", "general", "child", chrono::Utc::now())
+                .with_reply_to(looped.id);
             let by_id: HashMap<Ulid, &Message> = [(looped.id, &looped), (child.id, &child)]
                 .into_iter()
                 .collect();
@@ -1326,8 +1339,8 @@ mod tests {
         /// chain is clean.
         #[test]
         fn cycle_upstream_is_surfaced() {
-            let mut a = Message::new("agent", "general", "a");
-            let mut b = Message::new("agent", "general", "b");
+            let mut a = Message::new("agent", "general", "a", chrono::Utc::now());
+            let mut b = Message::new("agent", "general", "b", chrono::Utc::now());
             a.reply_to = Some(b.id);
             b.reply_to = Some(a.id);
             let by_id: HashMap<Ulid, &Message> = [(a.id, &a), (b.id, &b)].into_iter().collect();

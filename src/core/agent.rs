@@ -22,9 +22,9 @@ pub struct Agent {
 
 impl Agent {
     /// Create a new agent registration record.
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, now: DateTime<Utc>) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             name: name.into(),
             description: None,
             event: AgentEvent::Registered,
@@ -38,9 +38,13 @@ impl Agent {
     }
 
     /// Create a rename event record.
-    pub fn renamed(new_name: impl Into<String>, old_name: impl Into<String>) -> Self {
+    pub fn renamed(
+        new_name: impl Into<String>,
+        old_name: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             name: new_name.into(),
             description: None,
             event: AgentEvent::Renamed {
@@ -107,7 +111,7 @@ mod tests {
 
     #[test]
     fn test_agent_roundtrip() {
-        let agent = Agent::new("BlueCastle").with_description("Claude Sonnet 3.5");
+        let agent = Agent::new("BlueCastle", Utc::now()).with_description("Claude Sonnet 3.5");
 
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: Agent = serde_json::from_str(&json).unwrap();
@@ -118,7 +122,7 @@ mod tests {
 
     #[test]
     fn test_agent_renamed() {
-        let agent = Agent::renamed("NewName", "OldName");
+        let agent = Agent::renamed("NewName", "OldName", Utc::now());
 
         let json = serde_json::to_string(&agent).unwrap();
         assert!(json.contains("renamed"));

@@ -4,7 +4,6 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use rite::cli::{self, Cli, Commands, OutputFormat};
-use rite::core::project::ensure_data_dir;
 
 /// Exit status for an error a command returns: what `fn main() -> Result`
 /// exited with before the error envelope existed.
@@ -137,13 +136,17 @@ fn json_requested(args: impl Iterator<Item = String>) -> bool {
 }
 
 fn run(cli: Cli, format: OutputFormat) -> Result<()> {
+    // The clock and paths every Env-aware command decides against, built
+    // once. See rite::env.
+    let env = &rite::env::Env::from_process();
+
     // Ensure data directory exists for most commands
     // (init creates it explicitly; generate-name, doctor, and tldr don't require it)
     if !matches!(
         cli.command,
         Commands::GenerateName | Commands::Init | Commands::Doctor { .. } | Commands::Tldr
     ) {
-        ensure_data_dir()?;
+        env.paths.ensure_data_dir()?;
 
         // Record a presence heartbeat for whoever is running this command.
         // This is how presence is derived (see rite::core::presence): every
@@ -152,7 +155,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         // Best-effort — a heartbeat write failure must not block the actual
         // command.
         if let Some(agent) = rite::core::identity::resolve_agent(cli.agent.as_deref()) {
-            let _ = rite::core::presence::record_heartbeat(&agent);
+            let _ = rite::core::presence::record_heartbeat(&env.paths, &agent, env.now());
         }
     }
 
@@ -293,36 +296,40 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     patterns,
                     ttl,
                     message,
-                } => cli::claim::claim(cli::claim::ClaimOptions {
-                    patterns,
-                    ttl,
-                    message,
-                    extend: None,
-                    agent: cli.agent,
-                    format,
-                }),
-                ClaimsCommands::Refresh { patterns, ttl } => {
-                    cli::claim::claim(cli::claim::ClaimOptions {
+                } => cli::claim::claim(
+                    env,
+                    cli::claim::ClaimOptions {
+                        patterns,
+                        ttl,
+                        message,
+                        extend: None,
+                        agent: cli.agent,
+                        format,
+                    },
+                ),
+                ClaimsCommands::Refresh { patterns, ttl } => cli::claim::claim(
+                    env,
+                    cli::claim::ClaimOptions {
                         patterns: vec![],
                         ttl,
                         message: None,
                         extend: Some(patterns),
                         agent: cli.agent,
                         format,
-                    })
-                }
+                    },
+                ),
                 ClaimsCommands::Release { patterns, all } => {
-                    cli::claim::release(patterns, all, cli.agent.as_deref(), format)
+                    cli::claim::release(env, patterns, all, cli.agent.as_deref(), format)
                 }
                 ClaimsCommands::List {
                     all,
                     mine,
                     limit,
                     since,
-                } => cli::claim::claims(format, all, mine, limit, since, cli.agent.as_deref()),
-                ClaimsCommands::Compact => cli::claim::compact(format),
+                } => cli::claim::claims(env, format, all, mine, limit, since, cli.agent.as_deref()),
+                ClaimsCommands::Compact => cli::claim::compact(env, format),
                 ClaimsCommands::Check { path } => {
-                    let safe = cli::claim::check_claim(path, format, cli.agent.as_deref())?;
+                    let safe = cli::claim::check_claim(env, path, format, cli.agent.as_deref())?;
                     if !safe {
                         std::process::exit(cli::claim::EXIT_CONFLICT);
                     }
@@ -463,6 +470,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     name,
                     owner,
                 } => cli::hooks::add(
+                    env,
                     channel,
                     claim,
                     mention,
@@ -483,7 +491,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     cli.agent.as_deref(),
                     format,
                 ),
-                HooksCommands::List { owner } => cli::hooks::list(owner.as_deref(), format),
+                HooksCommands::List { owner } => cli::hooks::list(env, owner.as_deref(), format),
                 HooksCommands::Set {
                     hook_id,
                     channel,
@@ -505,6 +513,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     owner,
                     command,
                 } => cli::hooks::set(
+                    env,
                     hook_id,
                     &cli::hooks::HookEdit {
                         channel,
@@ -528,14 +537,14 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     },
                     format,
                 ),
-                HooksCommands::Remove { hook_id } => cli::hooks::remove(hook_id, format),
-                HooksCommands::Test { hook_id } => cli::hooks::test(hook_id, format),
+                HooksCommands::Remove { hook_id } => cli::hooks::remove(env, hook_id, format),
+                HooksCommands::Test { hook_id } => cli::hooks::test(env, hook_id, format),
                 HooksCommands::Drain {
                     hook_id,
                     dry_run,
                     discard,
                     all,
-                } => cli::hooks::drain(hook_id, dry_run, discard, all, format),
+                } => cli::hooks::drain(env, hook_id, dry_run, discard, all, format),
             }
         }
 
@@ -559,15 +568,18 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     ttl,
                     window,
                     adapter,
-                } => cli::sessions::reserve(cli::sessions::ReserveOptions {
-                    harness,
-                    adapter,
-                    kind,
-                    ttl_secs: cli::statuses::parse_ttl(&ttl)?,
-                    window_secs: cli::statuses::parse_ttl(&window)? as i64,
-                    agent: cli.agent,
-                    format,
-                }),
+                } => cli::sessions::reserve(
+                    env,
+                    cli::sessions::ReserveOptions {
+                        harness,
+                        adapter,
+                        kind,
+                        ttl_secs: cli::statuses::parse_ttl(&ttl)?,
+                        window_secs: cli::statuses::parse_ttl(&window)? as i64,
+                        agent: cli.agent,
+                        format,
+                    },
+                ),
                 SessionsCommands::Attach {
                     harness,
                     attachment,
@@ -576,26 +588,29 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     ttl,
                     replace,
                     adapter,
-                } => cli::sessions::attach(cli::sessions::AttachOptions {
-                    harness,
-                    adapter,
-                    session,
-                    kind,
-                    ttl_secs: cli::statuses::parse_ttl(&ttl)?,
-                    replace,
-                    attachment,
-                    agent: cli.agent,
-                    format,
-                }),
+                } => cli::sessions::attach(
+                    env,
+                    cli::sessions::AttachOptions {
+                        harness,
+                        adapter,
+                        session,
+                        kind,
+                        ttl_secs: cli::statuses::parse_ttl(&ttl)?,
+                        replace,
+                        attachment,
+                        agent: cli.agent,
+                        format,
+                    },
+                ),
                 SessionsCommands::Detach {
                     session,
                     attachment,
-                } => cli::sessions::detach(session, attachment, format),
+                } => cli::sessions::detach(env, session, attachment, format),
                 SessionsCommands::Renew { attachment, ttl } => {
-                    cli::sessions::renew(&attachment, cli::statuses::parse_ttl(&ttl)?, format)
+                    cli::sessions::renew(env, &attachment, cli::statuses::parse_ttl(&ttl)?, format)
                 }
                 SessionsCommands::List { name, all } => {
-                    cli::sessions::list(name, all, cli.agent.as_deref(), format)
+                    cli::sessions::list(env, name, all, cli.agent.as_deref(), format)
                 }
             }
         }
@@ -617,7 +632,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             channel,
             id,
             no_hooks,
-        } => cli::post::run_effects(&channel, &id, no_hooks),
+        } => cli::post::run_effects(env, &channel, &id, no_hooks),
 
         Commands::Messages { command } => {
             use cli::MessagesCommands;

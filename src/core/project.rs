@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -108,118 +108,216 @@ pub fn ensure_cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Ensure the data directory and subdirectories exist.
+/// Every path rite derives from its data directory, computed from one root.
 ///
-/// Creates:
-/// - Data directory (with restricted permissions: 0700 on Unix)
-/// - Channels subdirectory
+/// The CLI builds this once (see `crate::env::Env`) from `RITE_DATA_DIR` or
+/// the XDG default, and code that takes a `&Paths` never reads the
+/// environment again. That is what lets a test point real command code at a
+/// temporary directory without `set_var`, and so without `#[serial]`.
 ///
-/// # Security
-/// The data directory is created with restrictive permissions (owner-only)
-/// to protect message history and agent state from other users.
-pub fn ensure_data_dir() -> Result<PathBuf> {
-    let dir = data_dir();
-    let created = !dir.exists();
+/// The free functions below ([`data_dir`], [`claims_path`], ...) are thin
+/// wrappers over [`Paths::from_env`] for code that has not been handed a
+/// `Paths` yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    data_dir: PathBuf,
+}
 
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create data dir: {}", dir.display()))?;
-
-    // Set restrictive permissions on the data directory (Unix only)
-    #[cfg(unix)]
-    if created {
-        // 0700 = rwx------ (owner only)
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(&dir, permissions)
-            .with_context(|| format!("Failed to set permissions on: {}", dir.display()))?;
+impl Paths {
+    /// Paths rooted at `data_dir`.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
     }
 
-    fs::create_dir_all(channels_dir()).with_context(|| {
-        format!(
-            "Failed to create channels dir: {}",
-            channels_dir().display()
-        )
-    })?;
-    Ok(dir)
+    /// Paths rooted at the process's data directory (see [`data_dir`]).
+    pub fn from_env() -> Self {
+        Self::new(data_dir())
+    }
+
+    /// The data directory itself.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Ensure the data directory and subdirectories exist.
+    ///
+    /// Creates:
+    /// - Data directory (with restricted permissions: 0700 on Unix)
+    /// - Channels subdirectory
+    ///
+    /// # Security
+    /// The data directory is created with restrictive permissions (owner-only)
+    /// to protect message history and agent state from other users.
+    pub fn ensure_data_dir(&self) -> Result<PathBuf> {
+        let dir = self.data_dir.clone();
+        let created = !dir.exists();
+
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create data dir: {}", dir.display()))?;
+
+        // Set restrictive permissions on the data directory (Unix only)
+        #[cfg(unix)]
+        if created {
+            // 0700 = rwx------ (owner only)
+            let permissions = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(&dir, permissions)
+                .with_context(|| format!("Failed to set permissions on: {}", dir.display()))?;
+        }
+
+        let channels = self.channels_dir();
+        fs::create_dir_all(&channels)
+            .with_context(|| format!("Failed to create channels dir: {}", channels.display()))?;
+        Ok(dir)
+    }
+
+    /// The channels directory.
+    pub fn channels_dir(&self) -> PathBuf {
+        self.data_dir.join("channels")
+    }
+
+    /// The file for one channel.
+    ///
+    /// # Security
+    /// Validates channel name to prevent path traversal attacks.
+    /// Rejects names containing path separators or parent directory references.
+    pub fn channel_path(&self, channel: &str) -> PathBuf {
+        // Defense-in-depth: reject path traversal attempts even if CLI validated
+        debug_assert!(
+            !channel.contains('/') && !channel.contains('\\') && !channel.contains(".."),
+            "channel_path called with unsafe channel name: {}",
+            channel
+        );
+
+        // Sanitize: remove any path separators (should never happen if CLI validates)
+        let safe_channel = channel.replace(['/', '\\'], "").replace("..", "");
+
+        self.channels_dir().join(format!("{}.jsonl", safe_channel))
+    }
+
+    /// Host-local state that must never sync: a harness session id means
+    /// nothing on another machine. Ignored by `sync init` and excluded from
+    /// `sync push`.
+    pub fn local_dir(&self) -> PathBuf {
+        self.data_dir.join("local")
+    }
+
+    /// Live harness attachments (`rite sessions`), append-only.
+    pub fn sessions_path(&self) -> PathBuf {
+        self.local_dir().join("sessions.jsonl")
+    }
+
+    /// Host-owner-configured push adapters (`rite send` delivery commands),
+    /// keyed by name. Same trust as `hooks.jsonl`: whoever can write the data
+    /// directory decides what runs on this host.
+    pub fn adapters_path(&self) -> PathBuf {
+        self.local_dir().join("adapters.json")
+    }
+
+    /// The claims log.
+    pub fn claims_path(&self) -> PathBuf {
+        self.data_dir.join("claims.jsonl")
+    }
+
+    /// The statuses log.
+    pub fn statuses_path(&self) -> PathBuf {
+        self.data_dir.join("statuses.jsonl")
+    }
+
+    /// The read-state file.
+    pub fn state_path(&self) -> PathBuf {
+        self.data_dir.join("state.json")
+    }
+
+    /// The derived search index.
+    pub fn index_path(&self) -> PathBuf {
+        self.data_dir.join("index.sqlite")
+    }
+
+    /// Hook definitions.
+    pub fn hooks_path(&self) -> PathBuf {
+        self.data_dir.join("hooks.jsonl")
+    }
+
+    /// The hook firing audit log.
+    pub fn hooks_audit_path(&self) -> PathBuf {
+        self.data_dir.join("hooks_audit.jsonl")
+    }
+
+    /// Triggers batched behind a spawn lease.
+    ///
+    /// Additive: a rite that predates spawn leases never opens this file, so
+    /// its presence in a synced data directory is inert for older builds.
+    pub fn hook_queue_path(&self) -> PathBuf {
+        self.data_dir.join("hook_queue.jsonl")
+    }
+}
+
+/// Ensure the process data directory and its subdirectories exist. See
+/// [`Paths::ensure_data_dir`].
+pub fn ensure_data_dir() -> Result<PathBuf> {
+    Paths::from_env().ensure_data_dir()
 }
 
 /// Get the channels directory path.
 pub fn channels_dir() -> PathBuf {
-    data_dir().join("channels")
+    Paths::from_env().channels_dir()
 }
 
-/// Get the path to a specific channel file.
-///
-/// # Security
-/// Validates channel name to prevent path traversal attacks.
-/// Rejects names containing path separators or parent directory references.
+/// Get the path to a specific channel file. See [`Paths::channel_path`].
 pub fn channel_path(channel: &str) -> PathBuf {
-    // Defense-in-depth: reject path traversal attempts even if CLI validated
-    debug_assert!(
-        !channel.contains('/') && !channel.contains('\\') && !channel.contains(".."),
-        "channel_path called with unsafe channel name: {}",
-        channel
-    );
+    Paths::from_env().channel_path(channel)
+}
 
-    // Sanitize: remove any path separators (should never happen if CLI validates)
-    let safe_channel = channel.replace(['/', '\\'], "").replace("..", "");
+/// See [`Paths::local_dir`].
+pub fn local_dir() -> PathBuf {
+    Paths::from_env().local_dir()
+}
 
-    channels_dir().join(format!("{}.jsonl", safe_channel))
+/// See [`Paths::sessions_path`].
+pub fn sessions_path() -> PathBuf {
+    Paths::from_env().sessions_path()
+}
+
+/// See [`Paths::adapters_path`].
+pub fn adapters_path() -> PathBuf {
+    Paths::from_env().adapters_path()
 }
 
 /// Get the claims.jsonl path.
-/// Host-local state that must never sync: a harness session id means nothing
-/// on another machine. Ignored by `sync init` and excluded from `sync push`.
-pub fn local_dir() -> PathBuf {
-    data_dir().join("local")
-}
-
-/// Live harness attachments (`rite sessions`), append-only.
-pub fn sessions_path() -> PathBuf {
-    local_dir().join("sessions.jsonl")
-}
-
-/// Host-owner-configured push adapters (`rite send` delivery commands),
-/// keyed by name. Same trust as `hooks.jsonl`: whoever can write the data
-/// directory decides what runs on this host.
-pub fn adapters_path() -> PathBuf {
-    local_dir().join("adapters.json")
-}
-
 pub fn claims_path() -> PathBuf {
-    data_dir().join("claims.jsonl")
+    Paths::from_env().claims_path()
 }
 
 /// Get the statuses.jsonl path.
 pub fn statuses_path() -> PathBuf {
-    data_dir().join("statuses.jsonl")
+    Paths::from_env().statuses_path()
 }
 
 /// Get the state.json path.
 pub fn state_path() -> PathBuf {
-    data_dir().join("state.json")
+    Paths::from_env().state_path()
 }
 
 /// Get the index.sqlite path.
 pub fn index_path() -> PathBuf {
-    data_dir().join("index.sqlite")
+    Paths::from_env().index_path()
 }
 
 /// Get the hooks.jsonl path (hook definitions).
 pub fn hooks_path() -> PathBuf {
-    data_dir().join("hooks.jsonl")
+    Paths::from_env().hooks_path()
 }
 
 /// Get the hooks_audit.jsonl path (hook firing audit log).
 pub fn hooks_audit_path() -> PathBuf {
-    data_dir().join("hooks_audit.jsonl")
+    Paths::from_env().hooks_audit_path()
 }
 
-/// Get the hook_queue.jsonl path (triggers batched behind a spawn lease).
-///
-/// Additive: a rite that predates spawn leases never opens this file, so its
-/// presence in a synced data directory is inert for older builds.
+/// Get the hook_queue.jsonl path. See [`Paths::hook_queue_path`].
 pub fn hook_queue_path() -> PathBuf {
-    data_dir().join("hook_queue.jsonl")
+    Paths::from_env().hook_queue_path()
 }
 
 /// Get the Telegram config path in the cache directory.

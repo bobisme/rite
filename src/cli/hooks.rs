@@ -18,9 +18,7 @@ use crate::core::hook::{
 };
 use crate::core::message::{Message, MessageMeta, SystemEvent};
 use crate::core::presence::{self, PRESENCE_TTL_SECS};
-use crate::core::project::{
-    channel_path, claims_path, hook_queue_path, hooks_audit_path, hooks_path,
-};
+use crate::env::Env;
 use crate::storage::jsonl::{append_computed, append_record, read_records};
 
 /// Reject a claim pattern a hook would otherwise store unchecked.
@@ -64,6 +62,7 @@ fn parse_cooldown(s: &str) -> Result<u64> {
 /// Add a new hook.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
+    env: &Env,
     channel: Option<String>,
     claim: Option<String>,
     mention: Option<String>,
@@ -163,7 +162,7 @@ pub fn add(
     // list and collide.
     let mut converged_name: Option<String> = None;
     let mut changed: Vec<String> = Vec::new();
-    let hook = append_computed::<Hook, _>(&hooks_path(), |records| {
+    let hook = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
         let active_hooks = build_active_hooks(records);
 
         // A named hook that already exists on this channel is converged, not
@@ -245,7 +244,7 @@ pub fn add(
             cwd,
             cooldown_secs,
             last_fired: None,
-            created_at: Utc::now(),
+            created_at: env.now(),
             created_by: agent.map(|s| s.to_string()),
             claim_release,
             claim_pattern,
@@ -355,8 +354,8 @@ struct HooksOutput {
 }
 
 /// List all active hooks.
-pub fn list(owner: Option<&str>, format: OutputFormat) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+pub fn list(env: &Env, owner: Option<&str>, format: OutputFormat) -> Result<()> {
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     let active = build_active_hooks(&all_hooks);
 
     let mut hooks: Vec<&Hook> = active
@@ -368,7 +367,7 @@ pub fn list(owner: Option<&str>, format: OutputFormat) -> Result<()> {
     // Pending counts make a wedged lease visible: a hook whose queue only
     // grows is a channel that has stopped spawning.
     let mut pending_counts: HashMap<String, usize> = HashMap::new();
-    for entry in pending_triggers() {
+    for entry in pending_triggers(env) {
         *pending_counts.entry(entry.hook_id).or_default() += 1;
     }
 
@@ -687,7 +686,7 @@ fn apply_edit(hook: &mut Hook, edit: &HookEdit) -> Result<Vec<String>> {
 /// a hook's ID is its spawn-lease key (`spawn://<id>/<channel>`), so
 /// remove-then-add hands a running spawn's lease to nobody and lets the
 /// replacement spawn a second agent alongside it.
-pub fn set(hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()> {
+pub fn set(env: &Env, hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()> {
     if edit.is_empty() {
         bail!(
             "Nothing to change. Pass at least one field, e.g.:\n  rite hooks set {hook_id} --cwd /path/to/project"
@@ -700,7 +699,7 @@ pub fn set(hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()>
     // would otherwise be silently overwritten by this stale copy. See
     // `bump_last_fired` for the same shape on the firing path.
     let mut changed: Vec<String> = Vec::new();
-    let updated = append_computed::<Hook, _>(&hooks_path(), |records| {
+    let updated = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         let Some(hook) = active.get(&hook_id) else {
             return Ok(None);
@@ -735,13 +734,13 @@ pub fn set(hook_id: String, edit: &HookEdit, format: OutputFormat) -> Result<()>
 }
 
 /// Remove (deactivate) a hook by ID.
-pub fn remove(hook_id: String, format: OutputFormat) -> Result<()> {
+pub fn remove(env: &Env, hook_id: String, format: OutputFormat) -> Result<()> {
     // Fold to `hook_id`'s latest record under the file lock rather than
     // reading it here and appending a deactivated clone afterward: a `hooks
     // set` landing on `hook_id` in between would otherwise be reverted by
     // this stale copy. See `bump_last_fired` for the same shape on the
     // firing path.
-    append_computed::<Hook, _>(&hooks_path(), |records| {
+    append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         Ok(active.get(&hook_id).map(|hook| {
             let mut deactivated = hook.clone();
@@ -757,14 +756,15 @@ pub fn remove(hook_id: String, format: OutputFormat) -> Result<()> {
     // now gone. Retire the entries here rather than leave a queue that only
     // grows. `hooks set` exists so that changing a hook does not reach this
     // path at all.
-    let stranded = pending_triggers()
+    let stranded = pending_triggers(env)
         .into_iter()
         .filter(|entry| entry.hook_id == hook_id)
         .collect::<Vec<_>>();
     if !stranded.is_empty() {
-        mark_delivered(&stranded);
+        mark_delivered(env, &stranded);
         for entry in &stranded {
             record_firing(
+                env,
                 &hook_id,
                 &entry.channel,
                 &entry.message_id,
@@ -806,13 +806,14 @@ pub fn remove(hook_id: String, format: OutputFormat) -> Result<()> {
 /// talking to rite. This is the escape hatch for when nothing is: a person who
 /// does not want to wait, and a test that cannot.
 pub fn drain(
+    env: &Env,
     hook_id: Option<String>,
     dry_run: bool,
     discard: bool,
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     let active = build_active_hooks(&all_hooks);
 
     // A discarded queue cannot be recovered from `hook_queue.jsonl`, so
@@ -835,6 +836,7 @@ pub fn drain(
     }
 
     let swept = sweep_stranded_queues(
+        env,
         &active,
         &SweepOptions {
             only_hook: hook_id,
@@ -881,8 +883,8 @@ pub fn drain(
 
 /// Rename a channel in all hooks that reference it.
 /// Returns the count of hooks that were updated.
-pub fn rename_channel_in_hooks(old_name: &str, new_name: &str) -> Result<usize> {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+pub fn rename_channel_in_hooks(env: &Env, old_name: &str, new_name: &str) -> Result<usize> {
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
 
     // Candidate IDs only — which hooks currently reference `old_name`. The
     // rename of each one is decided again below, under the lock, against
@@ -898,7 +900,7 @@ pub fn rename_channel_in_hooks(old_name: &str, new_name: &str) -> Result<usize> 
 
     let mut update_count = 0;
     for id in candidate_ids {
-        let appended = append_computed::<Hook, _>(&hooks_path(), |records| {
+        let appended = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
             let active = build_active_hooks(records);
             Ok(active.get(&id).filter(|h| h.channel == old_name).map(|h| {
                 let mut updated = h.clone();
@@ -916,15 +918,15 @@ pub fn rename_channel_in_hooks(old_name: &str, new_name: &str) -> Result<usize> 
 }
 
 /// Dry-run test of a hook — evaluate condition without executing.
-pub fn test(hook_id: String, format: OutputFormat) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+pub fn test(env: &Env, hook_id: String, format: OutputFormat) -> Result<()> {
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     let active = build_active_hooks(&all_hooks);
 
     let hook = active
         .get(&hook_id)
         .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
 
-    let now = Utc::now();
+    let now = env.now();
 
     // Cooldown only gates hooks without a lease.
     let cooldown_ok = if hook.uses_lease() {
@@ -941,16 +943,16 @@ pub fn test(hook_id: String, format: OutputFormat) -> Result<()> {
     let (lease_pattern, lease_free, pending) = if hook.uses_lease() {
         let pattern = hook.lease_pattern(&hook.channel);
         // Reporting a lease free is a decision: a damaged log is an error.
-        let claims = claimset::read_for_decision(&claims_path())?;
-        let free = lease_available(&pattern, &claims, now);
-        let pending = pending_for(&hook.id, &hook.channel).len();
+        let claims = claimset::read_for_decision(&env.paths.claims_path())?;
+        let free = lease_available(env, &pattern, &claims, now);
+        let pending = pending_for(env, &hook.id, &hook.channel).len();
         (Some(pattern), Some(free), pending)
     } else {
         (None, None, 0)
     };
 
     // Evaluate condition (MentionReceived hooks will always return false in test mode)
-    let condition_result = evaluate_condition(&hook.condition, &[])?;
+    let condition_result = evaluate_condition(env, &hook.condition, &[])?;
 
     let would_execute = cooldown_ok && condition_result && lease_free.unwrap_or(true);
 
@@ -1135,8 +1137,8 @@ pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
 /// Errors are swallowed on purpose, matching every other call site that
 /// stamps `last_fired`: a failed bump must not fail the firing that already
 /// happened, and the next evaluation's cooldown/lease check is the backstop.
-fn bump_last_fired(hook_id: &str, now: DateTime<Utc>) {
-    let result = append_computed::<Hook, _>(&hooks_path(), |records| {
+fn bump_last_fired(env: &Env, hook_id: &str, now: DateTime<Utc>) {
+    let result = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         Ok(active.get(hook_id).map(|latest| {
             let mut updated = latest.clone();
@@ -1158,17 +1160,17 @@ fn is_pattern_held(pattern: &str, claims: &ClaimSet, now: DateTime<Utc>) -> bool
 
 /// Check if a claim pattern has NO active holder.
 /// Returns true if the pattern is available (no one holds it).
-fn is_claim_available(pattern: &str) -> Result<bool> {
+fn is_claim_available(env: &Env, pattern: &str) -> Result<bool> {
     // An `agent://` identity is also busy while `rite sessions attach` is
     // between reserving it and staking this claim, and while its session log
     // cannot be read. See `crate::core::session::agent_is_reserved`. A
     // reservation that lapsed unbound is reconciled first, so its claim
     // does not block admission for the claim's whole TTL.
     if let Some(agent) = pattern.strip_prefix("agent://") {
-        if crate::core::session::has_abandoned(agent) {
-            crate::cli::sessions::reconcile_best_effort(agent);
+        if crate::core::session::has_abandoned(&env.paths, agent, env.now()) {
+            crate::cli::sessions::reconcile_best_effort(env, agent);
         }
-        if crate::core::session::agent_is_reserved(agent) {
+        if crate::core::session::agent_is_reserved(&env.paths, agent, env.now()) {
             return Ok(false);
         }
     }
@@ -1176,8 +1178,8 @@ fn is_claim_available(pattern: &str) -> Result<bool> {
     // release strategy, is the *only* check -- nothing else stakes a claim
     // afterwards). Neither an I/O or lock error nor a damaged record may
     // read as "nobody holds it".
-    let claims = claimset::read_for_decision(&claims_path())?;
-    Ok(!is_pattern_held(pattern, &claims, Utc::now()))
+    let claims = claimset::read_for_decision(&env.paths.claims_path())?;
+    Ok(!is_pattern_held(pattern, &claims, env.now()))
 }
 
 /// Hard cap on queued-but-undelivered triggers per (hook, channel).
@@ -1222,7 +1224,7 @@ const MAX_PENDING_PER_KEY: usize = 500;
 /// `false` when the holder is provably gone: its heartbeat has lapsed *and*
 /// the lease has been held long enough that a live holder would have checked
 /// in at least once.
-fn lease_blocks(claim: &FileClaim, now: DateTime<Utc>) -> bool {
+fn lease_blocks(env: &Env, claim: &FileClaim, now: DateTime<Utc>) -> bool {
     let age_secs = now.signed_duration_since(claim.ts).num_seconds();
     if age_secs < PRESENCE_TTL_SECS {
         // Too young to judge — a freshly spawned agent may not have run a
@@ -1230,12 +1232,12 @@ fn lease_blocks(claim: &FileClaim, now: DateTime<Utc>) -> bool {
         // previous life.
         return true;
     }
-    !presence::agent_presence(&claim.agent).is_stale()
+    !presence::agent_presence(&env.paths, &claim.agent, env.now()).is_stale()
 }
 
 /// Whether `pattern` is free for a new spawn lease.
-fn lease_available(pattern: &str, claims: &ClaimSet, now: DateTime<Utc>) -> bool {
-    lease_available_by(pattern, claims, now, |claim| lease_blocks(claim, now))
+fn lease_available(env: &Env, pattern: &str, claims: &ClaimSet, now: DateTime<Utc>) -> bool {
+    lease_available_by(pattern, claims, now, |claim| lease_blocks(env, claim, now))
 }
 
 /// [`lease_available`] with the presence judgement as a parameter, so the
@@ -1250,17 +1252,18 @@ fn lease_available_by(
 }
 
 /// Atomically take the spawn lease for a (hook, channel), or report it held.
-fn acquire_lease(pattern: &str, owner: &str, ttl_secs: u64) -> Option<FileClaim> {
+fn acquire_lease(env: &Env, pattern: &str, owner: &str, ttl_secs: u64) -> Option<FileClaim> {
     let claim = FileClaim::with_message(
         owner,
         vec![pattern.to_string()],
         ttl_secs,
         Some("hook spawn lease".to_string()),
+        env.now(),
     );
     // An I/O error or a damaged log refuses the lease: the spawn does not
     // happen, and the storage layer has already warned about the damage.
-    let acquired = claimset::append_if(&claims_path(), &claim, |claims| {
-        lease_available(pattern, claims, Utc::now())
+    let acquired = claimset::append_if(&env.paths.claims_path(), &claim, |claims| {
+        lease_available(env, pattern, claims, env.now())
     })
     .unwrap_or(false);
 
@@ -1268,33 +1271,33 @@ fn acquire_lease(pattern: &str, owner: &str, ttl_secs: u64) -> Option<FileClaim>
 }
 
 /// Release a claim this evaluation staked itself.
-fn release_own_claim(claim: Option<&FileClaim>) {
+fn release_own_claim(env: &Env, claim: Option<&FileClaim>) {
     if let Some(claim) = claim {
-        let _ = append_record(&claims_path(), &claim.release());
+        let _ = append_record(&env.paths.claims_path(), &claim.release(env.now()));
     }
 }
 
 /// Stake a hook's own claim, atomically, exactly as before leases existed.
-fn stake_hook_claim(pattern: &str, agent: &str, ttl_secs: u64) -> Option<FileClaim> {
+fn stake_hook_claim(env: &Env, pattern: &str, agent: &str, ttl_secs: u64) -> Option<FileClaim> {
     if let Some(name) = pattern.strip_prefix("agent://")
-        && crate::core::session::has_abandoned(name)
+        && crate::core::session::has_abandoned(&env.paths, name, env.now())
     {
-        crate::cli::sessions::reconcile_best_effort(name);
+        crate::cli::sessions::reconcile_best_effort(env, name);
     }
-    let claim = FileClaim::new(agent, vec![pattern.to_string()], ttl_secs);
+    let claim = FileClaim::new(agent, vec![pattern.to_string()], ttl_secs, env.now());
     // An I/O error or a damaged log refuses the stake, as for leases.
-    let acquired = claimset::append_if(&claims_path(), &claim, |claims| {
+    let acquired = claimset::append_if(&env.paths.claims_path(), &claim, |claims| {
         // Read the session reservation *inside* the claims lock. `rite
         // sessions` reserves the identity first and then occupies it under
         // this same lock, so a reservation made before we took the lock is
         // seen here, and one made after it will see our claim when it tries
         // to occupy. Neither side can spawn beside the other.
         if let Some(name) = pattern.strip_prefix("agent://")
-            && crate::core::session::agent_is_reserved(name)
+            && crate::core::session::agent_is_reserved(&env.paths, name, env.now())
         {
             return false;
         }
-        !is_pattern_held(pattern, claims, Utc::now())
+        !is_pattern_held(pattern, claims, env.now())
     })
     .unwrap_or(false);
 
@@ -1314,8 +1317,8 @@ fn dedup_key(agent: &str, body: &str) -> String {
 }
 
 /// Read every queued-but-undelivered trigger, latest record per entry ID.
-fn pending_triggers() -> Vec<QueuedTrigger> {
-    let all: Vec<QueuedTrigger> = read_records(&hook_queue_path()).unwrap_or_default();
+fn pending_triggers(env: &Env) -> Vec<QueuedTrigger> {
+    let all: Vec<QueuedTrigger> = read_records(&env.paths.hook_queue_path()).unwrap_or_default();
     let mut latest: HashMap<ulid::Ulid, QueuedTrigger> = HashMap::new();
     for entry in all {
         latest.insert(entry.id, entry);
@@ -1326,8 +1329,8 @@ fn pending_triggers() -> Vec<QueuedTrigger> {
 }
 
 /// Queued-but-undelivered triggers for one (hook, channel), oldest first.
-fn pending_for(hook_id: &str, channel: &str) -> Vec<QueuedTrigger> {
-    pending_triggers()
+fn pending_for(env: &Env, hook_id: &str, channel: &str) -> Vec<QueuedTrigger> {
+    pending_triggers(env)
         .into_iter()
         .filter(|e| e.hook_id == hook_id && e.channel == channel)
         .collect()
@@ -1336,7 +1339,9 @@ fn pending_for(hook_id: &str, channel: &str) -> Vec<QueuedTrigger> {
 /// Remember a trigger that arrived while the lease was held.
 ///
 /// Returns the reason it was *not* queued, if it was not.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_trigger(
+    env: &Env,
     hook: &Hook,
     channel: &str,
     message_id: &str,
@@ -1367,7 +1372,7 @@ fn enqueue_trigger(
         return Some("not addressed");
     }
 
-    let pending = pending_for(&hook.id, channel);
+    let pending = pending_for(env, &hook.id, channel);
     if pending.len() >= MAX_PENDING_PER_KEY {
         return Some("queue full");
     }
@@ -1379,8 +1384,8 @@ fn enqueue_trigger(
         return Some("duplicate");
     }
 
-    let entry = QueuedTrigger::new(&hook.id, channel, message_id, sender, key);
-    match append_record(&hook_queue_path(), &entry) {
+    let entry = QueuedTrigger::new(&hook.id, channel, message_id, sender, key, env.now());
+    match append_record(&env.paths.hook_queue_path(), &entry) {
         Ok(()) => None,
         Err(error) => {
             warn!(%error, hook_id = %hook.id, "failed to queue hook trigger");
@@ -1393,7 +1398,7 @@ fn enqueue_trigger(
 ///
 /// Deduplicates against the triggering message and against each other, and
 /// caps the batch — anything over the cap stays queued for the spawn after.
-fn drain_batch(hook: &Hook, channel: &str, trigger_key: &str) -> Vec<QueuedTrigger> {
+fn drain_batch(env: &Env, hook: &Hook, channel: &str, trigger_key: &str) -> Vec<QueuedTrigger> {
     let cap = hook.lease_max_batch().saturating_sub(1);
     if cap == 0 {
         return Vec::new();
@@ -1403,7 +1408,7 @@ fn drain_batch(hook: &Hook, channel: &str, trigger_key: &str) -> Vec<QueuedTrigg
         std::collections::HashSet::from([trigger_key.to_string()]);
     let mut batch = Vec::new();
 
-    for entry in pending_for(&hook.id, channel) {
+    for entry in pending_for(env, &hook.id, channel) {
         if !seen.insert(entry.dedup_key.clone()) {
             continue;
         }
@@ -1418,9 +1423,9 @@ fn drain_batch(hook: &Hook, channel: &str, trigger_key: &str) -> Vec<QueuedTrigg
 
 /// Mark queued triggers as handed to a spawn. Only ever called after the
 /// spawn actually started, so a failed spawn leaves them queued.
-fn mark_delivered(batch: &[QueuedTrigger]) {
+fn mark_delivered(env: &Env, batch: &[QueuedTrigger]) {
     for entry in batch {
-        let _ = append_record(&hook_queue_path(), &entry.delivered());
+        let _ = append_record(&env.paths.hook_queue_path(), &entry.delivered(env.now()));
     }
 }
 
@@ -1438,6 +1443,7 @@ fn mark_delivered(batch: &[QueuedTrigger]) {
 /// delivery.
 #[allow(clippy::too_many_arguments)]
 fn spawn_hook(
+    env: &Env,
     hook: &Hook,
     channel: &str,
     message_id: &str,
@@ -1448,8 +1454,8 @@ fn spawn_hook(
     wait_for_exit: bool,
 ) -> bool {
     if hook.command.is_empty() {
-        release_own_claim(claim);
-        release_own_claim(lease);
+        release_own_claim(env, claim);
+        release_own_claim(env, lease);
         return false;
     }
 
@@ -1482,14 +1488,14 @@ fn spawn_hook(
 
     match command.spawn() {
         Ok(mut child) => {
-            mark_delivered(batch);
+            mark_delivered(env, batch);
             if wait_for_exit {
                 // Block until command exits, then release claim and
                 // lease — the next message drains whatever queued up
                 // while this spawn was running.
                 let _ = child.wait();
-                release_own_claim(claim);
-                release_own_claim(lease);
+                release_own_claim(env, claim);
+                release_own_claim(env, lease);
             } else {
                 // Reap child in background to prevent zombie processes
                 std::thread::spawn(move || {
@@ -1499,8 +1505,8 @@ fn spawn_hook(
             true
         }
         Err(_) => {
-            release_own_claim(claim);
-            release_own_claim(lease);
+            release_own_claim(env, claim);
+            release_own_claim(env, lease);
             false
         }
     }
@@ -1615,14 +1621,15 @@ pub(crate) struct SweepOptions {
 /// Deliver — or, with [`SweepOptions::discard`], retire — triggers stranded
 /// behind a lease that is no longer held.
 pub(crate) fn sweep_stranded_queues(
+    env: &Env,
     hooks: &HashMap<String, Hook>,
     opts: &SweepOptions,
 ) -> Vec<SweptQueue> {
-    let now = Utc::now();
+    let now = env.now();
     let only_hook = opts.only_hook.as_deref();
 
     if opts.discard {
-        return discard_stranded_queues(only_hook, opts.dry_run);
+        return discard_stranded_queues(env, only_hook, opts.dry_run);
     }
 
     let candidates = sweep_candidates(hooks, only_hook, opts.force, now);
@@ -1630,7 +1637,7 @@ pub(crate) fn sweep_stranded_queues(
         return Vec::new();
     }
 
-    let pending = pending_triggers();
+    let pending = pending_triggers(env);
     if pending.is_empty() {
         return Vec::new();
     }
@@ -1661,15 +1668,23 @@ pub(crate) fn sweep_stranded_queues(
                 outcome: "retired (hook removed)".to_string(),
             });
             if !dry_run {
-                mark_delivered(&batch);
-                record_firing(&hook_id, &channel, "", false, false, Some("queue orphaned"));
+                mark_delivered(env, &batch);
+                record_firing(
+                    env,
+                    &hook_id,
+                    &channel,
+                    "",
+                    false,
+                    false,
+                    Some("queue orphaned"),
+                );
             }
         }
     }
 
     for hook in candidates {
         for channel in queued_channels(&pending, &hook.id) {
-            let queue = pending_for(&hook.id, &channel);
+            let queue = pending_for(env, &hook.id, &channel);
             if queue.is_empty() {
                 continue;
             }
@@ -1694,16 +1709,19 @@ pub(crate) fn sweep_stranded_queues(
                 // "would spawn" says the lease is free, so it is decided as
                 // the real sweep decides it: an unreadable or damaged log
                 // never reports a spawn.
-                swept.push(report(match claimset::read_for_decision(&claims_path()) {
-                    Ok(claims) if lease_available(&pattern, &claims, now) => "would spawn",
-                    Ok(_) => "lease held",
-                    Err(_) => "claims log unreadable",
-                }));
+                swept.push(report(
+                    match claimset::read_for_decision(&env.paths.claims_path()) {
+                        Ok(claims) if lease_available(env, &pattern, &claims, now) => "would spawn",
+                        Ok(_) => "lease held",
+                        Err(_) => "claims log unreadable",
+                    },
+                ));
                 continue;
             }
 
             let command_agent = hook_command_agent(hook, &anchor.agent).to_string();
-            let Some(lease) = acquire_lease(&pattern, &command_agent, hook.lease_ttl_secs()) else {
+            let Some(lease) = acquire_lease(env, &pattern, &command_agent, hook.lease_ttl_secs())
+            else {
                 // A spawn is live. It is not stranded, and the trigger it is
                 // waiting behind will be drained when that spawn ends.
                 swept.push(report("lease held"));
@@ -1713,20 +1731,22 @@ pub(crate) fn sweep_stranded_queues(
             // The condition still has to hold *now*. A channel hook gated on
             // `agent://x` must not spawn a second agent just because an old
             // trigger is waiting.
-            let (claim, _, _) = match evaluate_gate(hook, &anchor.agent, &implied_mentions(hook)) {
-                HookGate::Ready {
-                    claim,
-                    claim_ttl,
-                    claim_pattern,
-                } => (claim, claim_ttl, claim_pattern),
-                HookGate::ConditionFailed | HookGate::Busy { .. } => {
-                    release_own_claim(Some(&lease));
-                    swept.push(report("condition not met"));
-                    continue;
-                }
-            };
+            let (claim, _, _) =
+                match evaluate_gate(env, hook, &anchor.agent, &implied_mentions(hook)) {
+                    HookGate::Ready {
+                        claim,
+                        claim_ttl,
+                        claim_pattern,
+                    } => (claim, claim_ttl, claim_pattern),
+                    HookGate::ConditionFailed | HookGate::Busy { .. } => {
+                        release_own_claim(env, Some(&lease));
+                        swept.push(report("condition not met"));
+                        continue;
+                    }
+                };
 
             let executed = spawn_hook(
+                env,
                 hook,
                 &channel,
                 &anchor.message_id,
@@ -1740,12 +1760,13 @@ pub(crate) fn sweep_stranded_queues(
             if executed {
                 // The anchor is only delivered once its spawn exists, exactly
                 // like the batch behind it.
-                mark_delivered(std::slice::from_ref(&anchor));
+                mark_delivered(env, std::slice::from_ref(&anchor));
                 info!(hook_id = %hook.id, channel, "swept stranded hook queue");
                 let sys_msg = Message::new(
                     "system",
                     &channel,
                     format!("Hook {} fired: {}", hook.id, shell_display(&hook.command)),
+                    env.now(),
                 )
                 .with_meta(MessageMeta::System {
                     event: SystemEvent::HookFired {
@@ -1753,7 +1774,7 @@ pub(crate) fn sweep_stranded_queues(
                         command: hook.command.clone(),
                     },
                 });
-                let _ = append_record(&channel_path(&channel), &sys_msg);
+                let _ = append_record(&env.paths.channel_path(&channel), &sys_msg);
             }
 
             // Stamped on every attempt, not only the ones that started a
@@ -1765,9 +1786,10 @@ pub(crate) fn sweep_stranded_queues(
             // Folds to the hook's latest record under the lock rather than
             // re-appending `hook` (read before the sweep started, and this
             // sweep runs behind every command): see `bump_last_fired`.
-            bump_last_fired(&hook.id, now);
+            bump_last_fired(env, &hook.id, now);
 
             record_firing(
+                env,
                 &hook.id,
                 &channel,
                 &anchor.message_id,
@@ -1796,8 +1818,8 @@ pub(crate) fn sweep_stranded_queues(
 /// second, weaker copy of something the channel already holds durably —
 /// discarding it loses the wake-up, never the content. A reader can still find
 /// every one of these messages with `rite history`.
-fn discard_stranded_queues(only_hook: Option<&str>, dry_run: bool) -> Vec<SweptQueue> {
-    let pending: Vec<QueuedTrigger> = pending_triggers()
+fn discard_stranded_queues(env: &Env, only_hook: Option<&str>, dry_run: bool) -> Vec<SweptQueue> {
+    let pending: Vec<QueuedTrigger> = pending_triggers(env)
         .into_iter()
         .filter(|entry| only_hook.is_none_or(|id| entry.hook_id == id))
         .collect();
@@ -1830,9 +1852,10 @@ fn discard_stranded_queues(only_hook: Option<&str>, dry_run: bool) -> Vec<SweptQ
         });
 
         if !dry_run {
-            mark_delivered(&batch);
+            mark_delivered(env, &batch);
             for entry in &batch {
                 record_firing(
+                    env,
                     &hook_id,
                     &channel,
                     &entry.message_id,
@@ -1873,6 +1896,7 @@ fn queued_channels(pending: &[QueuedTrigger], hook_id: &str) -> Vec<String> {
 /// told apart from one that was never triggered, so a sweep writes to it on
 /// every outcome, not only the interesting ones.
 fn record_firing(
+    env: &Env,
     hook_id: &str,
     channel: &str,
     message_id: &str,
@@ -1881,7 +1905,7 @@ fn record_firing(
     reason: Option<&str>,
 ) {
     let firing = HookFiring {
-        ts: Utc::now(),
+        ts: env.now(),
         hook_id: hook_id.to_string(),
         channel: channel.to_string(),
         message_id: message_id.to_string(),
@@ -1889,7 +1913,7 @@ fn record_firing(
         executed,
         reason: reason.map(str::to_string),
     };
-    let _ = append_record(&hooks_audit_path(), &firing);
+    let _ = append_record(&env.paths.hooks_audit_path(), &firing);
 }
 
 /// Outcome of a hook's condition and claim acquisition.
@@ -1919,7 +1943,7 @@ enum HookGate {
 /// Evaluate a hook's condition and take its claim, unchanged from the
 /// pre-lease behaviour — the same atomic check-and-stake, the same audit
 /// reasons. Only the *classification* of the outcome is new.
-fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
+fn evaluate_gate(env: &Env, hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
     match &hook.condition {
         HookCondition::ClaimAvailable { pattern } => {
             // Use claim_owner if specified, otherwise use message sender
@@ -1927,7 +1951,7 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
 
             match &hook.claim_release {
                 Some(ClaimRelease::Ttl { secs }) => {
-                    match stake_hook_claim(pattern, claim_agent, *secs) {
+                    match stake_hook_claim(env, pattern, claim_agent, *secs) {
                         Some(claim) => HookGate::Ready {
                             claim: Some(claim),
                             claim_ttl: Some(*secs),
@@ -1945,7 +1969,7 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
                 // `ClaimRelease::Unknown`'s docs.
                 Some(ClaimRelease::OnExit) | Some(ClaimRelease::Unknown(_)) => {
                     // Large sentinel TTL; released explicitly after the command exits
-                    match stake_hook_claim(pattern, claim_agent, 86400) {
+                    match stake_hook_claim(env, pattern, claim_agent, 86400) {
                         Some(claim) => HookGate::Ready {
                             claim: Some(claim),
                             claim_ttl: None,
@@ -1959,7 +1983,7 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
                 }
                 None => {
                     // No claim release strategy - just check availability without claiming
-                    if is_claim_available(pattern).unwrap_or(false) {
+                    if is_claim_available(env, pattern).unwrap_or(false) {
                         HookGate::Ready {
                             claim: None,
                             claim_ttl: None,
@@ -1999,7 +2023,7 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
                 ClaimRelease::OnExit | ClaimRelease::Unknown(_) => (86400, None),
             };
 
-            match stake_hook_claim(pattern, claim_agent, ttl) {
+            match stake_hook_claim(env, pattern, claim_agent, ttl) {
                 Some(claim) => HookGate::Ready {
                     claim: Some(claim),
                     claim_ttl: reported_ttl,
@@ -2020,9 +2044,9 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
 }
 
 /// Evaluate a hook condition.
-fn evaluate_condition(condition: &HookCondition, mentions: &[String]) -> Result<bool> {
+fn evaluate_condition(env: &Env, condition: &HookCondition, mentions: &[String]) -> Result<bool> {
     match condition {
-        HookCondition::ClaimAvailable { pattern } => is_claim_available(pattern),
+        HookCondition::ClaimAvailable { pattern } => is_claim_available(env, pattern),
         HookCondition::MentionReceived { agent } => Ok(mentions.iter().any(|m| m == agent)),
         // Never satisfied — see `evaluate_gate`'s `HookCondition::Unknown` arm.
         HookCondition::Unknown(_) => Ok(false),
@@ -2044,6 +2068,7 @@ pub struct HookFireResult {
 /// Returns info about hooks that fired (for caller to display).
 #[instrument(skip(meta, mentions, body), fields(channel = channel, message_id = message_id, agent = agent))]
 pub fn evaluate_hooks(
+    env: &Env,
     channel: &str,
     message_id: &str,
     body: &str,
@@ -2052,6 +2077,7 @@ pub fn evaluate_hooks(
     mentions: &[String],
 ) -> Vec<HookFireResult> {
     evaluate_hooks_with_flags(
+        env,
         channel,
         message_id,
         body,
@@ -2068,7 +2094,9 @@ pub fn evaluate_hooks(
 /// `body` is the message text; it is only used to recognise duplicate
 /// triggers when batching behind a spawn lease.
 #[instrument(skip(meta, mentions, flags, body), fields(channel = channel, message_id = message_id, agent = agent))]
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_hooks_with_flags(
+    env: &Env,
     channel: &str,
     message_id: &str,
     body: &str,
@@ -2077,7 +2105,7 @@ pub fn evaluate_hooks_with_flags(
     mentions: &[String],
     flags: &HookFlags,
 ) -> Vec<HookFireResult> {
-    match evaluate_hooks_inner(channel, message_id, body, meta, agent, mentions, flags) {
+    match evaluate_hooks_inner(env, channel, message_id, body, meta, agent, mentions, flags) {
         Ok(results) => results,
         Err(error) => {
             warn!(%error, "hook evaluation failed");
@@ -2086,7 +2114,9 @@ pub fn evaluate_hooks_with_flags(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_hooks_inner(
+    env: &Env,
     channel: &str,
     message_id: &str,
     body: &str,
@@ -2100,13 +2130,13 @@ fn evaluate_hooks_inner(
         return Ok(vec![]);
     }
 
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     if all_hooks.is_empty() {
         return Ok(vec![]);
     }
 
     let active = build_active_hooks(&all_hooks);
-    let now = Utc::now();
+    let now = env.now();
     let mut results = Vec::new();
 
     // Collect hooks into a vector and sort by priority (lower priority runs first)
@@ -2165,7 +2195,7 @@ fn evaluate_hooks_inner(
                     executed: false,
                     reason: Some("cooldown active".to_string()),
                 };
-                let _ = append_record(&hooks_audit_path(), &firing);
+                let _ = append_record(&env.paths.hooks_audit_path(), &firing);
                 continue;
             }
         }
@@ -2175,10 +2205,11 @@ fn evaluate_hooks_inner(
         // for that spawn's successor rather than dropping or duplicating it.
         let lease = if hook.uses_lease() {
             let pattern = hook.lease_pattern(channel);
-            match acquire_lease(&pattern, &command_agent, hook.lease_ttl_secs()) {
+            match acquire_lease(env, &pattern, &command_agent, hook.lease_ttl_secs()) {
                 Some(claim) => Some(claim),
                 None => {
                     let not_queued = enqueue_trigger(
+                        env,
                         hook,
                         channel,
                         message_id,
@@ -2200,7 +2231,7 @@ fn evaluate_hooks_inner(
                         executed: false,
                         reason: Some(reason),
                     };
-                    let _ = append_record(&hooks_audit_path(), &firing);
+                    let _ = append_record(&env.paths.hooks_audit_path(), &firing);
                     continue;
                 }
             }
@@ -2210,14 +2241,14 @@ fn evaluate_hooks_inner(
 
         // Condition + the hook's own claim. Unchanged semantics; the lease
         // above is what decides whether a *spawn* may start at all.
-        let (claim, claim_ttl, claim_pattern) = match evaluate_gate(hook, agent, mentions) {
+        let (claim, claim_ttl, claim_pattern) = match evaluate_gate(env, hook, agent, mentions) {
             HookGate::Ready {
                 claim,
                 claim_ttl,
                 claim_pattern,
             } => (claim, claim_ttl, claim_pattern),
             HookGate::ConditionFailed => {
-                release_own_claim(lease.as_ref());
+                release_own_claim(env, lease.as_ref());
                 let firing = HookFiring {
                     ts: now,
                     hook_id: hook.id.clone(),
@@ -2227,7 +2258,7 @@ fn evaluate_hooks_inner(
                     executed: false,
                     reason: Some("condition not met".to_string()),
                 };
-                let _ = append_record(&hooks_audit_path(), &firing);
+                let _ = append_record(&env.paths.hooks_audit_path(), &firing);
                 continue;
             }
             HookGate::Busy {
@@ -2238,9 +2269,10 @@ fn evaluate_hooks_inner(
                 // straight back — it is the *claim* that is busy — and, for a
                 // lease-enabled hook, keep the trigger for the next spawn
                 // instead of dropping it the way a cooldown would.
-                release_own_claim(lease.as_ref());
+                release_own_claim(env, lease.as_ref());
                 let reason = if hook.uses_lease() {
                     match enqueue_trigger(
+                        env,
                         hook,
                         channel,
                         message_id,
@@ -2264,7 +2296,7 @@ fn evaluate_hooks_inner(
                     executed: false,
                     reason: Some(reason),
                 };
-                let _ = append_record(&hooks_audit_path(), &firing);
+                let _ = append_record(&env.paths.hooks_audit_path(), &firing);
                 continue;
             }
         };
@@ -2276,13 +2308,14 @@ fn evaluate_hooks_inner(
         // one, deduplicated against itself and against the message that
         // triggered it. Marked delivered only if the spawn actually starts.
         let batch = if hook.uses_lease() {
-            drain_batch(hook, channel, &dedup_key(agent, body))
+            drain_batch(env, hook, channel, &dedup_key(agent, body))
         } else {
             Vec::new()
         };
 
         // Spawn the command
         let executed = spawn_hook(
+            env,
             hook,
             channel,
             message_id,
@@ -2300,6 +2333,7 @@ fn evaluate_hooks_inner(
                 "system",
                 channel,
                 format!("Hook {} fired: {}", hook.id, cmd_display),
+                env.now(),
             )
             .with_meta(MessageMeta::System {
                 event: SystemEvent::HookFired {
@@ -2307,7 +2341,7 @@ fn evaluate_hooks_inner(
                     command: hook.command.clone(),
                 },
             });
-            let _ = append_record(&channel_path(channel), &sys_msg);
+            let _ = append_record(&env.paths.channel_path(channel), &sys_msg);
 
             results.push(HookFireResult {
                 hook_id: hook.id.clone(),
@@ -2323,7 +2357,7 @@ fn evaluate_hooks_inner(
         // evaluation, before every gate above — including a blocking
         // `ClaimRelease::OnExit` spawn — had a chance to run): see
         // `bump_last_fired`.
-        bump_last_fired(&hook.id, now);
+        bump_last_fired(env, &hook.id, now);
 
         // Audit log
         let firing = HookFiring {
@@ -2339,13 +2373,13 @@ fn evaluate_hooks_inner(
                 Some("spawn failed".to_string())
             },
         };
-        let _ = append_record(&hooks_audit_path(), &firing);
+        let _ = append_record(&env.paths.hooks_audit_path(), &firing);
     }
 
     // Ride this invocation to deliver anything stranded behind a lease that
     // has since lapsed — in any channel, not only this one. Nothing here
     // depends on the message that got us this far.
-    sweep_stranded_queues(&active, &SweepOptions::default());
+    sweep_stranded_queues(env, &active, &SweepOptions::default());
 
     Ok(results)
 }
@@ -2357,6 +2391,15 @@ fn hook_command_agent<'a>(hook: &'a Hook, triggering_agent: &'a str) -> &'a str 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh data directory and an [`Env`] over it. Nothing touches the
+    /// process environment, so tests using it run in parallel without
+    /// `#[serial]`. Keep the `TempDir` alive for the test's duration.
+    fn test_env() -> (tempfile::TempDir, Env) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let env = Env::new(crate::env::Clock::System, temp.path());
+        (temp, env)
+    }
 
     #[test]
     fn test_parse_cooldown() {
@@ -2480,11 +2523,9 @@ mod tests {
 
     #[test]
     fn test_is_claim_available_no_claims() {
-        // With no claims file, everything is available
-        // This test relies on the default data dir not having claims,
-        // but since read_records returns empty on missing file, it works.
-        // We'll test this more thoroughly in integration tests.
-        let result = is_claim_available("agent://nonexistent-test-pattern-12345");
+        // With no claims file, everything is available.
+        let (_temp, env) = test_env();
+        let result = is_claim_available(&env, "agent://nonexistent-test-pattern-12345");
         assert!(result.is_ok());
         assert!(result.unwrap());
     }
@@ -2495,11 +2536,12 @@ mod tests {
     /// conservative direction is "still held". See `HookCondition`'s docs.
     #[test]
     fn test_unknown_condition_never_satisfied() {
+        let (_temp, env) = test_env();
         let unknown = HookCondition::Unknown(serde_json::json!({"type": "time_of_day"}));
-        assert!(!evaluate_condition(&unknown, &[]).unwrap());
+        assert!(!evaluate_condition(&env, &unknown, &[]).unwrap());
 
         // True regardless of what the mentions list contains.
-        assert!(!evaluate_condition(&unknown, &["anyone".to_string()]).unwrap());
+        assert!(!evaluate_condition(&env, &unknown, &["anyone".to_string()]).unwrap());
     }
 
     #[test]
@@ -2568,27 +2610,31 @@ mod tests {
     /// double-spawn every single time.
     #[test]
     fn test_young_lease_blocks_regardless_of_presence() {
+        let (_temp, env) = test_env();
         let mut claim = FileClaim::new(
             "agent-that-never-heartbeat",
             vec!["spawn://hk-abc/rite".to_string()],
             600,
+            Utc::now(),
         );
         claim.ts = Utc::now() - chrono::Duration::seconds(PRESENCE_TTL_SECS / 2);
-        assert!(lease_blocks(&claim, Utc::now()));
+        assert!(lease_blocks(&env, &claim, Utc::now()));
     }
 
     /// Unknown presence is not evidence of a dead agent (bn-12i6), so it must
     /// not supersede a lease; the lease TTL is the backstop for that case.
     #[test]
     fn test_old_lease_with_unknown_presence_still_blocks() {
+        let (_temp, env) = test_env();
         let mut claim = FileClaim::new(
             "agent-with-no-heartbeat-history-at-all",
             vec!["spawn://hk-abc/rite".to_string()],
             600,
+            Utc::now(),
         );
         claim.ts = Utc::now() - chrono::Duration::seconds(PRESENCE_TTL_SECS * 10);
         assert!(
-            lease_blocks(&claim, Utc::now()),
+            lease_blocks(&env, &claim, Utc::now()),
             "unknown presence must never be read as 'holder is gone'"
         );
     }
@@ -2599,7 +2645,7 @@ mod tests {
     fn test_is_pattern_held_uses_overlap() {
         let now = Utc::now();
         let held = |existing: &str, pattern: &str| {
-            let claim = FileClaim::new("holder", vec![existing.to_string()], 600);
+            let claim = FileClaim::new("holder", vec![existing.to_string()], 600, Utc::now());
             is_pattern_held(pattern, &ClaimSet::fold(std::slice::from_ref(&claim)), now)
         };
         assert!(held("bone://p/bn-1", "bone://p/*"));
@@ -2612,13 +2658,15 @@ mod tests {
 
     #[test]
     fn test_lease_available_ignores_expired_and_released_leases() {
+        let (_temp, env) = test_env();
         let pattern = "spawn://hk-abc/rite";
         let now = Utc::now();
 
-        let mut expired = FileClaim::new("holder", vec![pattern.to_string()], 600);
+        let mut expired = FileClaim::new("holder", vec![pattern.to_string()], 600, Utc::now());
         expired.expires_at = now - chrono::Duration::seconds(1);
         assert!(
             lease_available(
+                &env,
                 pattern,
                 &ClaimSet::fold(std::slice::from_ref(&expired)),
                 now
@@ -2626,8 +2674,9 @@ mod tests {
             "an expired lease is the TTL backstop doing its job"
         );
 
-        let live = FileClaim::new("holder", vec![pattern.to_string()], 600);
+        let live = FileClaim::new("holder", vec![pattern.to_string()], 600, Utc::now());
         assert!(!lease_available(
+            &env,
             pattern,
             &ClaimSet::fold(std::slice::from_ref(&live)),
             now
@@ -2635,13 +2684,15 @@ mod tests {
 
         // Latest record per ID wins, so a release frees the pattern.
         assert!(lease_available(
+            &env,
             pattern,
-            &ClaimSet::fold(&[live.clone(), live.release()]),
+            &ClaimSet::fold(&[live.clone(), live.release(Utc::now())]),
             now
         ));
 
         // A lease on another channel is a different pattern entirely.
         assert!(lease_available(
+            &env,
             "spawn://hk-abc/other",
             &ClaimSet::fold(std::slice::from_ref(&live)),
             now
@@ -2763,7 +2814,7 @@ mod tests {
     // its old shape —
     //   let mut updated = hook.clone();
     //   updated.last_fired = Some(now);
-    //   let _ = append_record(&hooks_path(), &updated);
+    //   let _ = append_record(&env.paths.hooks_path(), &updated);
     // — turns `test_last_fired_bump_does_not_resurrect_a_removed_hook` red:
     // the stale `active: true` clone resurrects the removed hook.
 
@@ -2795,55 +2846,29 @@ mod tests {
         }
     }
 
-    /// Points `RITE_DATA_DIR` at a fresh temp dir for the life of the guard.
-    struct DataDirGuard {
-        _temp: tempfile::TempDir,
-    }
-
-    impl DataDirGuard {
-        fn new() -> Self {
-            let temp = tempfile::TempDir::new().unwrap();
-            unsafe {
-                std::env::set_var(
-                    crate::core::project::DATA_DIR_ENV_VAR,
-                    temp.path().to_str().unwrap(),
-                );
-            }
-            Self { _temp: temp }
-        }
-    }
-
-    impl Drop for DataDirGuard {
-        fn drop(&mut self) {
-            unsafe {
-                std::env::remove_var(crate::core::project::DATA_DIR_ENV_VAR);
-            }
-        }
-    }
-
     #[test]
-    #[serial_test::serial]
     fn test_last_fired_bump_does_not_resurrect_a_removed_hook() {
-        let _guard = DataDirGuard::new();
+        let (_temp, env) = test_env();
+        let env = &env;
         let hook_id = "hk-tyx4-a".to_string();
-        append_record(&hooks_path(), &hook_fixture(&hook_id)).unwrap();
+        append_record(&env.paths.hooks_path(), &hook_fixture(&hook_id)).unwrap();
 
         // Stand-in for the record `evaluate_hooks_inner` read at the start of
         // a (possibly slow) evaluation.
-        let read_at_start = build_active_hooks(&read_records(&hooks_path()).unwrap())
+        let read_at_start = build_active_hooks(&read_records(&env.paths.hooks_path()).unwrap())
             .get(&hook_id)
             .cloned()
             .expect("fixture hook must be active");
         assert!(read_at_start.active);
 
         // A `hooks remove` lands while that evaluation is still running.
-        remove(hook_id.clone(), OutputFormat::Text).unwrap();
+        remove(env, hook_id.clone(), OutputFormat::Text).unwrap();
 
         // The evaluation that started with the stale read now bumps
         // last_fired.
-        bump_last_fired(&hook_id, Utc::now());
+        bump_last_fired(env, &hook_id, Utc::now());
 
-        let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+        let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
         assert!(
             !build_active_hooks(&all_hooks).contains_key(&hook_id),
             "a firing must never resurrect a hook removed while it ran"
@@ -2865,23 +2890,23 @@ mod tests {
     /// concurrent edit and the new timestamp — never option (b), skip the
     /// write whenever anything else changed.
     #[test]
-    #[serial_test::serial]
     fn test_last_fired_bump_survives_a_concurrent_unrelated_edit() {
-        let _guard = DataDirGuard::new();
+        let (_temp, env) = test_env();
+        let env = &env;
         let hook_id = "hk-tyx4-b".to_string();
-        append_record(&hooks_path(), &hook_fixture(&hook_id)).unwrap();
+        append_record(&env.paths.hooks_path(), &hook_fixture(&hook_id)).unwrap();
 
         // A `hooks set` changes an unrelated field while evaluation runs.
         let edit = HookEdit {
             priority: Some(7),
             ..Default::default()
         };
-        set(hook_id.clone(), &edit, OutputFormat::Text).unwrap();
+        set(env, hook_id.clone(), &edit, OutputFormat::Text).unwrap();
 
         let now = Utc::now();
-        bump_last_fired(&hook_id, now);
+        bump_last_fired(env, &hook_id, now);
 
-        let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+        let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
         let latest = build_active_hooks(&all_hooks)
             .get(&hook_id)
             .cloned()
@@ -2923,9 +2948,9 @@ mod tests {
     /// commits second has to see the first's write and fold onto it rather
     /// than forking a duplicate.
     #[test]
-    #[serial_test::serial]
     fn test_concurrent_add_name_converge_does_not_duplicate() {
-        let _guard = DataDirGuard::new();
+        let (_temp, env) = test_env();
+        let env = &env;
         let cwd = std::env::temp_dir();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
 
@@ -2937,9 +2962,11 @@ mod tests {
             let (cwd1, cwd2) = (cwd.clone(), cwd.clone());
             let (channel1, channel2) = (channel.clone(), channel.clone());
 
+            let (env1, env2) = (env.clone(), env.clone());
             let t1 = std::thread::spawn(move || {
                 b1.wait();
                 add(
+                    &env1,
                     Some(channel1),
                     None,
                     Some("worker".to_string()),
@@ -2964,6 +2991,7 @@ mod tests {
             let t2 = std::thread::spawn(move || {
                 b2.wait();
                 add(
+                    &env2,
                     Some(channel2),
                     None,
                     Some("worker".to_string()),
@@ -2988,7 +3016,7 @@ mod tests {
             t1.join().unwrap().unwrap();
             t2.join().unwrap().unwrap();
 
-            let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+            let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
             let active = build_active_hooks(&all_hooks);
             let matches: Vec<&Hook> = active
                 .values()
@@ -3008,9 +3036,9 @@ mod tests {
     /// already-existing hook, must not let one clobber the other's field —
     /// the same lost-update shape bn-tyx4 fixed for two concurrent `set`s.
     #[test]
-    #[serial_test::serial]
     fn test_concurrent_add_name_converge_survives_a_concurrent_set() {
-        let _guard = DataDirGuard::new();
+        let (_temp, env) = test_env();
+        let env = &env;
         let cwd = std::env::temp_dir();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
 
@@ -3020,16 +3048,18 @@ mod tests {
             let mut fixture = hook_fixture(&hook_id);
             fixture.channel = channel.clone();
             fixture.name = Some("racer".to_string());
-            append_record(&hooks_path(), &fixture).unwrap();
+            append_record(&env.paths.hooks_path(), &fixture).unwrap();
 
             let (b1, b2) = (barrier.clone(), barrier.clone());
             let cwd1 = cwd.clone();
             let channel1 = channel.clone();
             let hook_id2 = hook_id.clone();
 
+            let (env1, env2) = (env.clone(), env.clone());
             let t1 = std::thread::spawn(move || {
                 b1.wait();
                 add(
+                    &env1,
                     Some(channel1),
                     None,
                     Some("worker".to_string()),
@@ -3057,13 +3087,13 @@ mod tests {
                     description: Some("touched".to_string()),
                     ..Default::default()
                 };
-                set(hook_id2, &edit, OutputFormat::Text)
+                set(&env2, hook_id2, &edit, OutputFormat::Text)
             });
 
             t1.join().unwrap().unwrap();
             t2.join().unwrap().unwrap();
 
-            let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+            let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
             let latest = build_active_hooks(&all_hooks)
                 .get(&hook_id)
                 .cloned()

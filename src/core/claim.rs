@@ -55,8 +55,13 @@ pub struct FileClaim {
 
 impl FileClaim {
     /// Create a new file claim with the given TTL in seconds.
-    pub fn new(agent: impl Into<String>, patterns: Vec<String>, ttl_secs: u64) -> Self {
-        Self::with_message(agent, patterns, ttl_secs, None)
+    pub fn new(
+        agent: impl Into<String>,
+        patterns: Vec<String>,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self::with_message(agent, patterns, ttl_secs, None, now)
     }
 
     /// Create a new file claim with an optional message.
@@ -65,8 +70,8 @@ impl FileClaim {
         patterns: Vec<String>,
         ttl_secs: u64,
         message: Option<String>,
+        now: DateTime<Utc>,
     ) -> Self {
-        let now = Utc::now();
         Self {
             ts: now,
             id: Ulid::new(),
@@ -100,9 +105,9 @@ impl FileClaim {
     }
 
     /// Create a release event for this claim.
-    pub fn release(&self) -> Self {
+    pub fn release(&self, now: DateTime<Utc>) -> Self {
         Self {
-            ts: self.next_ts(Utc::now()),
+            ts: self.next_ts(now),
             id: self.id,
             agent: self.agent.clone(),
             patterns: self.patterns.clone(),
@@ -116,9 +121,9 @@ impl FileClaim {
     }
 
     /// Create an expiration event for this claim.
-    pub fn expire(&self) -> Self {
+    pub fn expire(&self, now: DateTime<Utc>) -> Self {
         Self {
-            ts: self.next_ts(Utc::now()),
+            ts: self.next_ts(now),
             id: self.id,
             agent: self.agent.clone(),
             patterns: self.patterns.clone(),
@@ -131,9 +136,8 @@ impl FileClaim {
         }
     }
 
-    /// Extend this claim's TTL by the given number of seconds from now.
-    pub fn extend(&self, ttl_secs: u64) -> Self {
-        let now = Utc::now();
+    /// Extend this claim's TTL by the given number of seconds from `now`.
+    pub fn extend(&self, ttl_secs: u64, now: DateTime<Utc>) -> Self {
         Self {
             ts: self.next_ts(now),
             id: self.id,
@@ -220,7 +224,7 @@ mod tests {
 
     #[test]
     fn test_claim_roundtrip() {
-        let claim = FileClaim::new("Agent1", vec!["src/**/*.rs".to_string()], 3600);
+        let claim = FileClaim::new("Agent1", vec!["src/**/*.rs".to_string()], 3600, Utc::now());
 
         let json = serde_json::to_string(&claim).unwrap();
         let parsed: FileClaim = serde_json::from_str(&json).unwrap();
@@ -236,10 +240,10 @@ mod tests {
     fn test_claim_validity() {
         use crate::core::claims::is_active;
         let now = Utc::now();
-        let claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 3600);
+        let claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 3600, Utc::now());
         assert!(is_active(&claim, now));
 
-        let released = claim.release();
+        let released = claim.release(Utc::now());
         assert!(!is_active(&released, now));
         assert_eq!(released.event, ClaimEvent::Released);
     }
@@ -248,7 +252,7 @@ mod tests {
     fn test_claim_expiration() {
         use crate::core::claims::{is_active, is_expired};
         let now = Utc::now();
-        let mut claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 0);
+        let mut claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 0, Utc::now());
         claim.expires_at = now - Duration::seconds(1);
 
         assert!(is_expired(&claim, now));
@@ -260,17 +264,21 @@ mod tests {
     /// never lose the fold to the extend it releases.
     #[test]
     fn test_derived_records_are_stamped_after_their_source() {
-        let mut ahead = FileClaim::new("a", vec!["x".to_string()], 60);
+        let mut ahead = FileClaim::new("a", vec!["x".to_string()], 60, Utc::now());
         ahead.ts = Utc::now() + Duration::hours(1);
-        for derived in [ahead.release(), ahead.expire(), ahead.extend(60)] {
+        for derived in [
+            ahead.release(Utc::now()),
+            ahead.expire(Utc::now()),
+            ahead.extend(60, Utc::now()),
+        ] {
             assert!(derived.ts > ahead.ts, "{:?} <= {:?}", derived.ts, ahead.ts);
         }
-        let set = crate::core::claims::ClaimSet::fold(&[ahead.clone(), ahead.release()]);
+        let set = crate::core::claims::ClaimSet::fold(&[ahead.clone(), ahead.release(Utc::now())]);
         assert_eq!(set.get(ahead.id).unwrap().event, ClaimEvent::Released);
         // A source in the past leaves the real clock alone.
-        let past = FileClaim::new("a", vec!["x".to_string()], 60);
+        let past = FileClaim::new("a", vec!["x".to_string()], 60, Utc::now());
         let before = Utc::now();
-        assert!(past.release().ts >= before);
+        assert!(past.release(Utc::now()).ts >= before);
     }
 
     /// A field this build has never heard of must survive `release`,
@@ -284,7 +292,11 @@ mod tests {
             serde_json::from_str(json).expect("unknown field must not fail the parse");
         assert_eq!(claim.extra.get("priority").unwrap(), "high");
 
-        for rewritten in [claim.release(), claim.expire(), claim.extend(60)] {
+        for rewritten in [
+            claim.release(Utc::now()),
+            claim.expire(Utc::now()),
+            claim.extend(60, Utc::now()),
+        ] {
             let value: Value = serde_json::to_value(&rewritten).unwrap();
             assert_eq!(
                 value["priority"], "high",

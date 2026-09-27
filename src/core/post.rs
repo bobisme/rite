@@ -15,6 +15,7 @@
 //! directly by their owners.
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use ulid::Ulid;
 
 use super::channel::{dm_channel_name, is_valid_channel_name};
@@ -93,8 +94,8 @@ pub fn resolve_target(sender: &str, target: &str) -> Result<String> {
     Ok(target.to_string())
 }
 
-/// Build the record for `draft` and the effects it implies.
-pub fn prepare(draft: Draft) -> Result<Planned> {
+/// Build the record for `draft`, stamped `now`, and the effects it implies.
+pub fn prepare(draft: Draft, now: DateTime<Utc>) -> Result<Planned> {
     let Draft {
         agent,
         channel,
@@ -106,7 +107,7 @@ pub fn prepare(draft: Draft) -> Result<Planned> {
         no_hooks,
     } = draft;
 
-    let mut record = Message::new(&agent, &channel, &body);
+    let mut record = Message::new(&agent, &channel, &body, now);
     if let Some(id) = id {
         record.id = id;
     }
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_plain_post_implies_every_effect_in_order() {
-        let planned = prepare(draft("hello")).unwrap();
+        let planned = prepare(draft("hello"), Utc::now()).unwrap();
         assert_eq!(
             kinds(&planned.effects),
             ["append", "commit", "hooks", "push"]
@@ -204,19 +205,22 @@ mod tests {
 
     #[test]
     fn nohooks_suppresses_hooks_and_push_but_not_commit() {
-        let by_flag = prepare(draft("quiet !nohooks")).unwrap();
+        let by_flag = prepare(draft("quiet !nohooks"), Utc::now()).unwrap();
         assert_eq!(kinds(&by_flag.effects), ["append", "commit"]);
-        let by_switch = prepare(Draft {
-            no_hooks: true,
-            ..draft("quiet")
-        })
+        let by_switch = prepare(
+            Draft {
+                no_hooks: true,
+                ..draft("quiet")
+            },
+            Utc::now(),
+        )
         .unwrap();
         assert_eq!(kinds(&by_switch.effects), ["append", "commit"]);
     }
 
     #[test]
     fn partial_flags_reach_the_hook_effect() {
-        let planned = prepare(draft("@bob look !noathooks !dev")).unwrap();
+        let planned = prepare(draft("@bob look !noathooks !dev"), Utc::now()).unwrap();
         let Effect::Hooks { flags } = &planned.effects[2] else {
             panic!("{:?}", planned.effects);
         };
@@ -228,10 +232,13 @@ mod tests {
     #[test]
     fn a_supplied_id_is_fenced_and_kept() {
         let id = Ulid::new();
-        let planned = prepare(Draft {
-            id: Some(id),
-            ..draft("x")
-        })
+        let planned = prepare(
+            Draft {
+                id: Some(id),
+                ..draft("x")
+            },
+            Utc::now(),
+        )
         .unwrap();
         assert_eq!(planned.record.id, id);
         assert_eq!(planned.effects[0], Effect::Append { fenced: true });
@@ -240,21 +247,25 @@ mod tests {
     #[test]
     fn a_self_reply_is_refused() {
         let id = Ulid::new();
-        let err = prepare(Draft {
-            id: Some(id),
-            reply_to: Some(id),
-            ..draft("x")
-        })
+        let err = prepare(
+            Draft {
+                id: Some(id),
+                reply_to: Some(id),
+                ..draft("x")
+            },
+            Utc::now(),
+        )
         .unwrap_err();
         assert!(err.to_string().contains("reply to itself"));
     }
 
     #[test]
     fn system_records_only_commit() {
-        let record =
-            Message::new("system", "general", "Hook hk-1 fired").with_meta(MessageMeta::System {
+        let record = Message::new("system", "general", "Hook hk-1 fired", Utc::now()).with_meta(
+            MessageMeta::System {
                 event: SystemEvent::AgentRegistered,
-            });
+            },
+        );
         assert_eq!(kinds(&follow_on_effects(&record, false)), ["commit"]);
     }
 

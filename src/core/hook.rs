@@ -142,9 +142,10 @@ impl QueuedTrigger {
         message_id: impl Into<String>,
         agent: impl Into<String>,
         dedup_key: impl Into<String>,
+        now: DateTime<Utc>,
     ) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             id: Ulid::new(),
             hook_id: hook_id.into(),
             channel: channel.into(),
@@ -157,10 +158,10 @@ impl QueuedTrigger {
     }
 
     /// The record that marks this entry as handed to a spawn.
-    pub fn delivered(&self) -> Self {
+    pub fn delivered(&self, now: DateTime<Utc>) -> Self {
         Self {
             delivered: true,
-            ts: Utc::now(),
+            ts: now,
             ..self.clone()
         }
     }
@@ -882,14 +883,15 @@ mod tests {
         let json = r#"{"ts":"2025-01-01T00:00:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","hook_id":"hk-abc","channel":"rite","message_id":"01ABC","agent":"sender","dedup_key":"deadbeef","priority":7}"#;
         let entry: QueuedTrigger = serde_json::from_str(json).unwrap();
         let out: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&entry.delivered()).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(&entry.delivered(Utc::now())).unwrap())
+                .unwrap();
         assert_eq!(out["priority"], 7);
         assert_eq!(out["delivered"], true);
     }
 
     #[test]
     fn test_queued_trigger_roundtrip_and_delivery() {
-        let entry = QueuedTrigger::new("hk-abc", "rite", "01ABC", "sender", "deadbeef");
+        let entry = QueuedTrigger::new("hk-abc", "rite", "01ABC", "sender", "deadbeef", Utc::now());
         assert!(!entry.delivered);
 
         let json = serde_json::to_string(&entry).unwrap();
@@ -900,7 +902,7 @@ mod tests {
 
         // The delivery record keeps the same entry ID so latest-wins
         // collapses the pair into one delivered entry.
-        let delivered = entry.delivered();
+        let delivered = entry.delivered(Utc::now());
         assert_eq!(delivered.id, entry.id);
         assert!(delivered.delivered);
     }

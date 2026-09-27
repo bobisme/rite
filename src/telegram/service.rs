@@ -1057,7 +1057,7 @@ mod tests {
     #[serial]
     fn baseline_followers_start_existing_channels_at_end() {
         let _env = TestEnv::new();
-        let message = Message::new("alice", "general", "already relayed");
+        let message = Message::new("alice", "general", "already relayed", chrono::Utc::now());
         crate::storage::jsonl::append_record(&channel_path("general"), &message).unwrap();
 
         let mut followers = baseline_existing_channel_followers().unwrap();
@@ -1070,7 +1070,7 @@ mod tests {
                 .is_empty()
         );
 
-        let next = Message::new("bob", "general", "new");
+        let next = Message::new("bob", "general", "new", chrono::Utc::now());
         crate::storage::jsonl::append_record(&channel_path("general"), &next).unwrap();
         let polled = general.poll(&channel_path("general")).unwrap();
         assert_eq!(polled.messages.len(), 1);

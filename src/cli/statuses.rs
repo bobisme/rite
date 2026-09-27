@@ -54,7 +54,7 @@ pub fn set(message: &str, ttl: &str, agent: Option<&str>, _format: OutputFormat)
     let message = truncate_status_message(message);
 
     let ttl_secs = parse_ttl(ttl)?;
-    let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs);
+    let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, Utc::now());
     append_record(&statuses_path(), &entry)?;
 
     println!(
@@ -100,7 +100,7 @@ mod tests {
 pub fn clear(agent: Option<&str>, _format: OutputFormat) -> Result<()> {
     let agent_name = require_agent(agent)?;
 
-    let entry = AgentStatusEntry::clear(&agent_name);
+    let entry = AgentStatusEntry::clear(&agent_name, Utc::now());
     append_record(&statuses_path(), &entry)?;
 
     println!("{} Status cleared", "Success:".green());
@@ -123,7 +123,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
     // Filter to active or recently expired statuses
     let mut statuses: Vec<_> = latest
         .into_values()
-        .filter(|e| e.is_valid() || e.is_recently_expired())
+        .filter(|e| e.is_valid(Utc::now()) || e.is_recently_expired(Utc::now()))
         .collect();
 
     statuses.sort_by_key(|status| std::cmp::Reverse(status.ts));
@@ -148,7 +148,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
         .map(|s| StatusInfo {
             agent: s.agent.clone(),
             message: s.message.clone(),
-            active: s.is_valid(),
+            active: s.is_valid(Utc::now()),
             expires_in_secs: (s.expires_at - now).num_seconds(),
         })
         .collect();
@@ -166,7 +166,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
                 println!("No active statuses.");
             } else {
                 for s in &statuses {
-                    let indicator = if s.is_valid() {
+                    let indicator = if s.is_valid(Utc::now()) {
                         "●".green()
                     } else {
                         "●".dimmed()

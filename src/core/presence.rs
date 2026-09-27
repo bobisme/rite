@@ -23,7 +23,7 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::core::project::data_dir;
+use crate::core::project::Paths;
 use crate::storage::agent_state::AgentStateManager;
 
 /// Expected interval between heartbeats, in seconds.
@@ -80,8 +80,8 @@ impl Presence {
 
 /// Derive presence from a last-heartbeat timestamp, relative to `now`.
 ///
-/// Split out from [`presence_for`] so tests can pin `now` and check the
-/// exact TTL boundary without racing the wall clock.
+/// Core never reads the clock: callers pass `now`, so tests can pin it and
+/// check the exact TTL boundary without racing the wall clock.
 pub fn presence_for_at(last_heartbeat: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Presence {
     match last_heartbeat {
         None => Presence::Unknown,
@@ -96,27 +96,26 @@ pub fn presence_for_at(last_heartbeat: Option<DateTime<Utc>>, now: DateTime<Utc>
     }
 }
 
-/// Derive presence from a last-heartbeat timestamp, as of now.
-pub fn presence_for(last_heartbeat: Option<DateTime<Utc>>) -> Presence {
-    presence_for_at(last_heartbeat, Utc::now())
-}
-
-/// Record a heartbeat for `agent`, marking it present as of now.
+/// Record a heartbeat for `agent`, marking it present as of `now`.
 ///
 /// Best-effort by design: callers (currently `main.rs`, on every command
 /// that resolves an identity) should not fail the underlying command if
 /// recording a heartbeat fails, since presence is an auxiliary signal, not
 /// the primitive being coordinated.
-pub fn record_heartbeat(agent: &str) -> anyhow::Result<DateTime<Utc>> {
-    AgentStateManager::new(&data_dir(), agent).record_heartbeat()
+pub fn record_heartbeat(
+    paths: &Paths,
+    agent: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<DateTime<Utc>> {
+    AgentStateManager::new(paths.data_dir(), agent).record_heartbeat_at(now)
 }
 
 /// Derive current presence for `agent` from its last recorded heartbeat.
-pub fn agent_presence(agent: &str) -> Presence {
-    let last_heartbeat = AgentStateManager::new(&data_dir(), agent)
+pub fn agent_presence(paths: &Paths, agent: &str, now: DateTime<Utc>) -> Presence {
+    let last_heartbeat = AgentStateManager::new(paths.data_dir(), agent)
         .get_last_heartbeat()
         .unwrap_or(None);
-    presence_for(last_heartbeat)
+    presence_for_at(last_heartbeat, now)
 }
 
 #[cfg(test)]

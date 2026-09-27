@@ -205,7 +205,12 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         match attachment.and_then(|id| id.parse::<ulid::Ulid>().ok()) {
-            Some(id) => super::sessions::with_owned_occupancy(&self.agent, id, action),
+            Some(id) => super::sessions::with_owned_occupancy(
+                &crate::env::Env::from_process(),
+                &self.agent,
+                id,
+                action,
+            ),
             None => Some(action()),
         }
     }

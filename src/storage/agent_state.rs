@@ -285,7 +285,11 @@ impl AgentStateManager {
     /// Returns the timestamp that was recorded, so callers can reuse it
     /// (e.g. for logging) without a second clock read.
     pub fn record_heartbeat(&self) -> Result<DateTime<Utc>> {
-        let now = Utc::now();
+        self.record_heartbeat_at(Utc::now())
+    }
+
+    /// Record a heartbeat for this agent at `now`.
+    pub fn record_heartbeat_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
         self.update(|s| {
             s.last_heartbeat = Some(now);
         })?;

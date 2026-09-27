@@ -742,13 +742,13 @@ impl App {
                     Some(entry.message.clone())
                 };
 
-                if entry.is_valid() {
+                if entry.is_valid(Utc::now()) {
                     // Active status: ensure agent is shown as Online with message
                     agent_map
                         .entry(entry.agent)
                         .and_modify(|(_, m)| *m = msg.clone())
                         .or_insert((AgentStatus::Online, msg));
-                } else if entry.is_recently_expired() {
+                } else if entry.is_recently_expired(Utc::now()) {
                     // Recently expired status: add message if agent already in map
                     agent_map.entry(entry.agent).and_modify(|(_, m)| {
                         if m.is_none() {
@@ -884,13 +884,16 @@ impl App {
         // The same post pipeline as `rite send`. The append happens here; the
         // hooks, pushes and auto-commit run in a detached child, so they
         // neither freeze the event loop nor die when the UI exits.
-        crate::cli::post::post_detached(Draft {
-            agent: agent_name,
-            channel,
-            body: text,
-            labels: vec!["human".to_string()],
-            ..Draft::default()
-        })?;
+        crate::cli::post::post_detached(
+            &crate::env::Env::from_process(),
+            Draft {
+                agent: agent_name,
+                channel,
+                body: text,
+                labels: vec!["human".to_string()],
+                ..Draft::default()
+            },
+        )?;
 
         // Clear input after sending
         self.input = TextArea::default();
@@ -1147,7 +1150,7 @@ mod claim_presence_tests {
     fn lapsed_claims_mark_afk_for_one_day_and_never_subagents() {
         let now = Utc::now();
         let lapsed = |agent: &str, pattern: &str, age_secs: i64| {
-            let mut c = FileClaim::new(agent, vec![pattern.to_string()], 60);
+            let mut c = FileClaim::new(agent, vec![pattern.to_string()], 60, Utc::now());
             c.ts = now - Duration::seconds(age_secs);
             c.expires_at = now - Duration::seconds(1);
             c

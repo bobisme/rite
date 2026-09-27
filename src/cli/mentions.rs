@@ -616,7 +616,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn msg(agent: &str, channel: &str, body: &str) -> Message {
-        Message::new(agent, channel, body)
+        Message::new(agent, channel, body, chrono::Utc::now())
     }
 
     #[test]

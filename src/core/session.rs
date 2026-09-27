@@ -27,6 +27,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use crate::core::hook::UnknownFields;
+use crate::core::project::Paths;
 use crate::core::wire::{self, ForwardCompatible};
 
 /// How long an `attaching` record may stay uncommitted before any session
@@ -202,9 +203,10 @@ impl SessionRecord {
         session: impl Into<String>,
         kind: SessionKind,
         claim_id: Ulid,
+        now: DateTime<Utc>,
     ) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             attachment_id: Ulid::new(),
             agent: agent.into(),
             harness: harness.into(),
@@ -266,10 +268,10 @@ impl SessionRecord {
 
     /// The commit record for a reservation made before the session id was
     /// known (`rite sessions reserve`), binding it now.
-    pub fn committed_with_session(&self, session: impl Into<String>) -> Self {
+    pub fn committed_with_session(&self, session: impl Into<String>, now: DateTime<Utc>) -> Self {
         Self {
             session: session.into(),
-            ..self.committed()
+            ..self.committed(now)
         }
     }
 
@@ -287,9 +289,10 @@ impl SessionRecord {
         session: impl Into<String>,
         kind: SessionKind,
         claim_id: Option<Ulid>,
+        now: DateTime<Utc>,
     ) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             attachment_id: Ulid::new(),
             agent: agent.into(),
             harness: harness.into(),
@@ -307,9 +310,9 @@ impl SessionRecord {
     }
 
     /// The commit record for a pending attach.
-    pub fn committed(&self) -> Self {
+    pub fn committed(&self, now: DateTime<Utc>) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             event: SessionEvent::Attached,
             note: None,
             ..self.clone()
@@ -344,20 +347,20 @@ impl SessionRecord {
 
     /// A pending record older than [`PENDING_TTL_SECS`]: its attach crashed
     /// between the two appends.
-    pub fn is_abandoned(&self) -> bool {
+    pub fn is_abandoned(&self, now: DateTime<Utc>) -> bool {
         if !self.is_pending() {
             return false;
         }
         let until = self
             .pending_until
             .unwrap_or_else(|| self.ts + chrono::Duration::seconds(PENDING_TTL_SECS));
-        Utc::now() > until
+        now > until
     }
 
     /// The detach record for this attachment.
-    pub fn detached(&self, note: Option<String>) -> Self {
+    pub fn detached(&self, note: Option<String>, now: DateTime<Utc>) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: now,
             event: SessionEvent::Detached,
             note,
             ..self.clone()
@@ -488,17 +491,16 @@ impl<'de> Deserialize<'de> for SessionEvent {
 /// record still owns an `agent://` claim with a much longer TTL; hook
 /// admission reconciles it before deciding, so a crashed launcher does not
 /// block a responder for hours.
-pub fn has_abandoned(agent: &str) -> bool {
-    use crate::core::project::sessions_path;
+pub fn has_abandoned(paths: &Paths, agent: &str, now: DateTime<Utc>) -> bool {
     use crate::storage::jsonl::read_records_reporting;
-    let path = sessions_path();
+    let path = paths.sessions_path();
     if !path.exists() {
         return false;
     }
     match read_records_reporting::<SessionRecord>(&path) {
         Ok((records, issues)) if issues.is_empty() => fold(&records)
             .iter()
-            .any(|r| r.agent.eq_ignore_ascii_case(agent) && r.is_abandoned()),
+            .any(|r| r.agent.eq_ignore_ascii_case(agent) && r.is_abandoned(now)),
         _ => false,
     }
 }
@@ -509,16 +511,15 @@ pub fn has_abandoned(agent: &str) -> bool {
 /// session that is between its reservation and its claim. Fails closed: a
 /// session log this build cannot read cleanly counts as reserved, because
 /// spawning beside a possibly live session is the worse error.
-pub fn agent_is_reserved(agent: &str) -> bool {
-    use crate::core::project::sessions_path;
+pub fn agent_is_reserved(paths: &Paths, agent: &str, now: DateTime<Utc>) -> bool {
     use crate::storage::jsonl::read_records_reporting;
-    let path = sessions_path();
+    let path = paths.sessions_path();
     if !path.exists() {
         return false;
     }
     match read_records_reporting::<SessionRecord>(&path) {
         Ok((records, issues)) if issues.is_empty() => {
-            !reserved_for_agent(&fold(&records), agent, Utc::now()).is_empty()
+            !reserved_for_agent(&fold(&records), agent, now).is_empty()
         }
         _ => true,
     }
@@ -562,7 +563,9 @@ pub fn reserved_for_agent<'a>(
         .iter()
         .filter(|r| r.agent.eq_ignore_ascii_case(agent))
         .filter(|r| {
-            r.is_attached() || r.is_unknown_and_live(now) || (r.is_pending() && !r.is_abandoned())
+            r.is_attached()
+                || r.is_unknown_and_live(now)
+                || (r.is_pending() && !r.is_abandoned(now))
         })
         .collect()
 }
@@ -594,7 +597,7 @@ pub fn reserved_for_session<'a>(
         r.session == session
             && (r.is_attached()
                 || r.is_unknown_and_live(now)
-                || (r.is_pending() && !r.is_abandoned()))
+                || (r.is_pending() && !r.is_abandoned(now)))
     })
 }
 
@@ -621,7 +624,14 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let r = SessionRecord::attached("rite-dev", "codex", "01a0a711", SessionKind::Push, None);
+        let r = SessionRecord::attached(
+            "rite-dev",
+            "codex",
+            "01a0a711",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+        );
         let json = serde_json::to_string(&r).unwrap();
         let back: SessionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back.attachment_id, r.attachment_id);
@@ -648,9 +658,10 @@ mod tests {
 
     #[test]
     fn fold_keeps_latest_per_attachment_in_first_seen_order() {
-        let a = SessionRecord::attached("a", "codex", "s-a", SessionKind::Push, None);
-        let b = SessionRecord::attached("b", "claude", "s-b", SessionKind::Stream, None);
-        let a_done = a.detached(None);
+        let a = SessionRecord::attached("a", "codex", "s-a", SessionKind::Push, None, Utc::now());
+        let b =
+            SessionRecord::attached("b", "claude", "s-b", SessionKind::Stream, None, Utc::now());
+        let a_done = a.detached(None, Utc::now());
         let state = fold(&[a.clone(), b.clone(), a_done]);
         assert_eq!(state.len(), 2);
         assert_eq!(state[0].attachment_id, a.attachment_id);
@@ -664,18 +675,25 @@ mod tests {
 
     #[test]
     fn pending_reserves_but_is_not_live_until_committed() {
-        let p = SessionRecord::attaching("a", "codex", "s", SessionKind::Push, Ulid::new());
+        let p = SessionRecord::attaching(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Push,
+            Ulid::new(),
+            Utc::now(),
+        );
         let now = Utc::now();
-        assert!(p.is_pending() && p.is_reserved(now) && !p.is_attached() && !p.is_abandoned());
+        assert!(p.is_pending() && p.is_reserved(now) && !p.is_attached() && !p.is_abandoned(now));
         let state = fold(&[p.clone()]);
         assert!(active_for_agent(&state, "a").is_none());
         assert_eq!(reserved_for_agent(&state, "a", now).len(), 1);
         assert!(reserved_for_session(&state, "s", now).is_some());
-        let state = fold(&[p.clone(), p.committed()]);
+        let state = fold(&[p.clone(), p.committed(Utc::now())]);
         assert!(active_for_agent(&state, "a").is_some());
         let mut old = p.clone();
         old.ts = now - chrono::Duration::seconds(PENDING_TTL_SECS + 1);
-        assert!(old.is_abandoned());
+        assert!(old.is_abandoned(now));
         assert!(reserved_for_agent(&fold(&[old]), "a", now).is_empty());
     }
 
@@ -684,7 +702,7 @@ mod tests {
     /// `is_reserved` treats as "may still be live" — see its docs.
     #[test]
     fn an_unknown_latest_event_reserves_the_identity_within_its_window() {
-        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None);
+        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
         let now = Utc::now();
         let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS - 5);
         let json = format!(
@@ -710,7 +728,7 @@ mod tests {
     /// makes this test fail.
     #[test]
     fn an_unknown_latest_event_stops_reserving_after_its_window() {
-        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None);
+        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
         let now = Utc::now();
         let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS + 5);
         let json = format!(
@@ -732,17 +750,19 @@ mod tests {
     #[test]
     fn push_command_resolves_names_on_the_sending_host() {
         let none = AdapterTable::new();
-        let codex = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None);
+        let codex = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
         assert_eq!(codex.push_command(&none).unwrap()[0], "codex");
-        let named = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None)
+        let named = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now())
             .with_adapter(Some("mine".into()));
         assert!(named.push_command(&none).is_none(), "unknown on this host");
         let mut table = AdapterTable::new();
         table.insert("mine".into(), vec!["my-push".into(), "{rendered}".into()]);
         assert_eq!(named.push_command(&table).unwrap()[0], "my-push");
-        let unknown = SessionRecord::attached("a", "tmux", "s", SessionKind::Push, None);
+        let unknown =
+            SessionRecord::attached("a", "tmux", "s", SessionKind::Push, None, Utc::now());
         assert!(unknown.push_command(&none).is_none());
-        let stream = SessionRecord::attached("a", "codex", "s", SessionKind::Stream, None);
+        let stream =
+            SessionRecord::attached("a", "codex", "s", SessionKind::Stream, None, Utc::now());
         assert!(stream.push_command(&table).is_none());
         let json = serde_json::to_string(&named).unwrap();
         assert!(!json.contains("my-push"), "records never carry a command");
@@ -764,7 +784,7 @@ mod tests {
         // arriving with an empty `session` either (a mangled adapter, a
         // future field default). The guard in `reserved_for_session` and
         // `active_for_session` must hold regardless.
-        let r = SessionRecord::attached("a", "codex", "", SessionKind::Push, None);
+        let r = SessionRecord::attached("a", "codex", "", SessionKind::Push, None, Utc::now());
         let state = fold(&[r]);
         assert!(reserved_for_session(&state, "", Utc::now()).is_none());
         assert!(active_for_session(&state, "").is_none());
@@ -786,7 +806,10 @@ mod tests {
             "unknown field must be captured"
         );
 
-        for rewritten in [pending.committed(), pending.detached(None)] {
+        for rewritten in [
+            pending.committed(Utc::now()),
+            pending.detached(None, Utc::now()),
+        ] {
             let value = serde_json::to_value(&rewritten).unwrap();
             assert_eq!(
                 value["steer_mode"], "inject",
@@ -1024,7 +1047,7 @@ mod proptests {
 
             let want = state.iter().find(|r| {
                 r.session == session
-                    && (r.is_attached() || r.is_unknown_and_live(now) || (r.is_pending() && !r.is_abandoned()))
+                    && (r.is_attached() || r.is_unknown_and_live(now) || (r.is_pending() && !r.is_abandoned(now)))
             });
             let got = reserved_for_session(&state, &session, now);
             prop_assert_eq!(

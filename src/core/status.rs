@@ -21,8 +21,12 @@ pub struct AgentStatusEntry {
 }
 
 impl AgentStatusEntry {
-    pub fn new(agent: impl Into<String>, message: impl Into<String>, ttl_secs: u64) -> Self {
-        let now = Utc::now();
+    pub fn new(
+        agent: impl Into<String>,
+        message: impl Into<String>,
+        ttl_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
             ts: now,
             agent: agent.into(),
@@ -32,8 +36,7 @@ impl AgentStatusEntry {
         }
     }
 
-    pub fn clear(agent: impl Into<String>) -> Self {
-        let now = Utc::now();
+    pub fn clear(agent: impl Into<String>, now: DateTime<Utc>) -> Self {
         Self {
             ts: now,
             agent: agent.into(),
@@ -43,12 +46,11 @@ impl AgentStatusEntry {
         }
     }
 
-    pub fn is_valid(&self) -> bool {
-        self.active && Utc::now() < self.expires_at
+    pub fn is_valid(&self, now: DateTime<Utc>) -> bool {
+        self.active && now < self.expires_at
     }
 
-    pub fn is_recently_expired(&self) -> bool {
-        let now = Utc::now();
+    pub fn is_recently_expired(&self, now: DateTime<Utc>) -> bool {
         self.active && now >= self.expires_at && (now - self.expires_at).num_seconds() < 86400
     }
 }

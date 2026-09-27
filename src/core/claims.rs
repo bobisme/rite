@@ -628,7 +628,9 @@ where
         return Err(refuse(path, d));
     }
     if appended {
-        maybe_rotate(path);
+        // The record was just stamped by the caller: its `ts` is "now"
+        // without core reading the clock.
+        maybe_rotate(path, record.ts);
     }
     Ok(appended)
 }
@@ -914,7 +916,7 @@ pub fn sync_anchor(data_dir: &Path) -> Result<Option<Vec<u8>>> {
 /// Rotate once `path` has outgrown [`rotate_bytes`], if the fence is free
 /// right now. Best effort: the append that called this already succeeded,
 /// and a rotation that does not happen now happens on a later append.
-fn maybe_rotate(path: &Path) {
+fn maybe_rotate(path: &Path, now: DateTime<Utc>) {
     let limit = rotate_bytes();
     if limit == 0 || std::fs::metadata(path).map_or(true, |m| m.len() < limit) {
         return;
@@ -931,7 +933,7 @@ fn maybe_rotate(path: &Path) {
     // holder usually comes soon, while waiting outright could deadlock.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     let outcome = loop {
-        match rotate(path, Wait::Try, Utc::now(), || sync_anchor(data_dir)) {
+        match rotate(path, Wait::Try, now, || sync_anchor(data_dir)) {
             Ok(Rotated::Busy) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }

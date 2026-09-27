@@ -544,7 +544,11 @@ pub fn rename(old_name: &str, new_name: &str) -> Result<()> {
     }
 
     // 4. Update hooks that reference this channel
-    let updated_hooks = super::hooks::rename_channel_in_hooks(old_name, new_name)?;
+    let updated_hooks = super::hooks::rename_channel_in_hooks(
+        &crate::env::Env::from_process(),
+        old_name,
+        new_name,
+    )?;
     if updated_hooks > 0 {
         eprintln!("✓ Updated {} hook(s)", updated_hooks);
     }
@@ -721,8 +725,18 @@ mod tests {
         let _env = TestEnv::new();
         let mut index = SearchIndex::open(&index_path()).unwrap();
         let messages = vec![
-            Message::new("test-agent", "delete-me", "delete this indexed message"),
-            Message::new("test-agent", "keep-me", "keep this indexed message"),
+            Message::new(
+                "test-agent",
+                "delete-me",
+                "delete this indexed message",
+                Utc::now(),
+            ),
+            Message::new(
+                "test-agent",
+                "keep-me",
+                "keep this indexed message",
+                Utc::now(),
+            ),
         ];
         index.index_messages(&messages).unwrap();
         index.set_sync_offset("delete-me", 123).unwrap();

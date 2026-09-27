@@ -248,12 +248,14 @@ mod tests {
     fn rebuild_reproduces_the_reply_edges_incremental_sync_built() {
         let _env = TestEnv::new();
 
-        let question = Message::new("alice", "general", "who owns review 42?");
-        let first = Message::new("bob", "general", "I do").with_reply_to(question.id);
-        let second = Message::new("carol", "general", "so do I").with_reply_to(question.id);
-        let nested = Message::new("dave", "general", "thanks").with_reply_to(first.id);
-        let unrelated = Message::new("erin", "general", "different topic");
-        let elsewhere = Message::new("frank", "backend", "deploying").with_reply_to(question.id);
+        let question = Message::new("alice", "general", "who owns review 42?", Utc::now());
+        let first = Message::new("bob", "general", "I do", Utc::now()).with_reply_to(question.id);
+        let second =
+            Message::new("carol", "general", "so do I", Utc::now()).with_reply_to(question.id);
+        let nested = Message::new("dave", "general", "thanks", Utc::now()).with_reply_to(first.id);
+        let unrelated = Message::new("erin", "general", "different topic", Utc::now());
+        let elsewhere =
+            Message::new("frank", "backend", "deploying", Utc::now()).with_reply_to(question.id);
 
         for msg in [&question, &first, &second, &nested, &unrelated] {
             write("general", msg);
@@ -316,9 +318,11 @@ mod tests {
     fn rebuild_drops_edges_for_deleted_messages() {
         let _env = TestEnv::new();
 
-        let question = Message::new("alice", "general", "question");
-        let answer = Message::new("bob", "general", "answer").with_reply_to(question.id);
-        let nested = Message::new("carol", "general", "follow-up").with_reply_to(answer.id);
+        let question = Message::new("alice", "general", "question", Utc::now());
+        let answer =
+            Message::new("bob", "general", "answer", Utc::now()).with_reply_to(question.id);
+        let nested =
+            Message::new("carol", "general", "follow-up", Utc::now()).with_reply_to(answer.id);
         for msg in [&question, &answer, &nested] {
             write("general", msg);
         }
@@ -328,8 +332,8 @@ mod tests {
         assert_eq!(syncer.index().reply_edge_count().unwrap(), 2);
 
         // Tombstone the middle message.
-        let tombstone =
-            Message::new("alice", "general", "[message deleted]").with_meta(MessageMeta::Deleted {
+        let tombstone = Message::new("alice", "general", "[message deleted]", Utc::now())
+            .with_meta(MessageMeta::Deleted {
                 target_id: answer.id,
                 deleted_by: "alice".to_string(),
                 deleted_at: Utc::now(),
@@ -371,7 +375,10 @@ mod tests {
         let _env = TestEnv::new();
 
         for body in ["one", "two", "three"] {
-            write("general", &Message::new("alice", "general", body));
+            write(
+                "general",
+                &Message::new("alice", "general", body, Utc::now()),
+            );
         }
 
         let mut syncer = IndexSyncer::new().unwrap();
@@ -562,7 +569,7 @@ mod tests {
                 } => {
                     let ch = CHANNELS[channel % CHANNELS.len()];
                     let ag = AGENTS[agent % AGENTS.len()];
-                    let mut msg = Message::new(ag, ch, body.clone());
+                    let mut msg = Message::new(ag, ch, body.clone(), Utc::now());
 
                     match reply {
                         ReplyChoice::None => {}
@@ -590,13 +597,12 @@ mod tests {
                     }
                     let ag = AGENTS[agent % AGENTS.len()];
                     let (target_id, ch) = created[target % created.len()].clone();
-                    let tombstone = Message::new(ag, ch.as_str(), "[message deleted]").with_meta(
-                        MessageMeta::Deleted {
+                    let tombstone = Message::new(ag, ch.as_str(), "[message deleted]", Utc::now())
+                        .with_meta(MessageMeta::Deleted {
                             target_id,
                             deleted_by: ag.to_string(),
                             deleted_at: Utc::now(),
-                        },
-                    );
+                        });
                     append_record(&channel_path(&ch), &tombstone).map_err(to_tc)?;
                     created.push((tombstone.id, ch));
                 }

@@ -105,15 +105,18 @@ pub fn run_with_attachments(
 ) -> Result<()> {
     let agent_name = require_agent(agent)?;
     let channel = resolve_target(&agent_name, &target)?;
-    post::post(Draft {
-        agent: agent_name,
-        channel,
-        body: message,
-        labels,
-        attachments,
-        no_hooks,
-        ..Draft::default()
-    })?;
+    post::post(
+        &crate::env::Env::from_process(),
+        Draft {
+            agent: agent_name,
+            channel,
+            body: message,
+            labels,
+            attachments,
+            no_hooks,
+            ..Draft::default()
+        },
+    )?;
     Ok(())
 }
 
@@ -182,16 +185,19 @@ pub fn run(options: SendOptions, agent: Option<&str>) -> Result<()> {
     };
 
     // Store original body — flags are meaningful to downstream consumers
-    let (msg, applied) = post::post(Draft {
-        agent: agent_name.clone(),
-        channel: channel.clone(),
-        body: message,
-        labels: labels.clone(),
-        attachments: parsed_attachments,
-        reply_to: parent,
-        id,
-        no_hooks,
-    })?;
+    let (msg, applied) = post::post(
+        &crate::env::Env::from_process(),
+        Draft {
+            agent: agent_name.clone(),
+            channel: channel.clone(),
+            body: message,
+            labels: labels.clone(),
+            attachments: parsed_attachments,
+            reply_to: parent,
+            id,
+            no_hooks,
+        },
+    )?;
     let post::Applied {
         hooks: hook_results,
         deliveries,

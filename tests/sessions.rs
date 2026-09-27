@@ -2234,6 +2234,7 @@ mod model_counterexamples {
             vec![format!("agent://{agent}")],
             ttl_secs,
             Some("live harness session".to_string()),
+            chrono::Utc::now(),
         )
         .with_owner(owner.to_string());
         c.id = claim_id;
@@ -2303,16 +2304,29 @@ mod model_counterexamples {
         // An older `attach --replace P` that crashed after reserving: it only
         // gives reconcile a reason to touch the claims log before it reaches
         // S, which is where this test parks it.
-        let mut decoy =
-            SessionRecord::attaching("alpha", "codex", "sid-d", SessionKind::Push, Ulid::new())
-                .replacing(p);
+        let mut decoy = SessionRecord::attaching(
+            "alpha",
+            "codex",
+            "sid-d",
+            SessionKind::Push,
+            Ulid::new(),
+            chrono::Utc::now(),
+        )
+        .replacing(p);
         decoy.ts = chrono::Utc::now() - chrono::Duration::seconds(120);
         append_record(&sessions_file(&project), &decoy).unwrap();
 
         // S: reserved (window 2s) and holding the re-tagged claim.
-        let s = SessionRecord::attaching("alpha", "codex", "sid-s", SessionKind::Push, claim)
-            .replacing(p)
-            .with_pending_window(2);
+        let s = SessionRecord::attaching(
+            "alpha",
+            "codex",
+            "sid-s",
+            SessionKind::Push,
+            claim,
+            chrono::Utc::now(),
+        )
+        .replacing(p)
+        .with_pending_window(2);
         append_record(&sessions_file(&project), &s).unwrap();
         append_record(
             &claims_file(&project),
@@ -2324,7 +2338,7 @@ mod model_counterexamples {
         let child = spawn_renew(&project, p);
         wait_until_parked_on_lock(&child);
         // S commits, fenced by the claims lock this test holds.
-        append_record(&sessions_file(&project), &s.committed()).unwrap();
+        append_record(&sessions_file(&project), &s.committed(chrono::Utc::now())).unwrap();
         std::thread::sleep(Duration::from_millis(2600));
         drop(lock);
         let _ = child.wait_with_output().unwrap();
@@ -2368,12 +2382,23 @@ mod model_counterexamples {
 
         // S replaces P while renew is parked: exactly what `attach --replace`
         // writes, with a claim TTL that lapses before renew resumes.
-        let s = SessionRecord::attaching("alpha", "codex", "sid-s", SessionKind::Push, claim)
-            .replacing(p);
+        let s = SessionRecord::attaching(
+            "alpha",
+            "codex",
+            "sid-s",
+            SessionKind::Push,
+            claim,
+            chrono::Utc::now(),
+        )
+        .replacing(p);
         append_record(&sessions_file(&project), &s).unwrap();
         append_locked(&mut lock, &retag("alpha", claim, s.attachment_id, 1));
-        append_record(&sessions_file(&project), &s.committed()).unwrap();
-        append_record(&sessions_file(&project), &p_record.detached(None)).unwrap();
+        append_record(&sessions_file(&project), &s.committed(chrono::Utc::now())).unwrap();
+        append_record(
+            &sessions_file(&project),
+            &p_record.detached(None, chrono::Utc::now()),
+        )
+        .unwrap();
         // Records from here on are what renew writes. (A plain read would
         // take the shared lock this test holds.)
         let marker = std::fs::read_to_string(claims_file(&project))

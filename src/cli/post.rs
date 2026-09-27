@@ -19,7 +19,7 @@ use ulid::Ulid;
 
 use crate::core::message::Message;
 use crate::core::post::{Draft, Effect, Planned, follow_on_effects, prepare};
-use crate::core::project::{channel_path, data_dir};
+use crate::env::Env;
 use crate::storage::jsonl::{append_if, append_record, read_records};
 use crate::sync::auto_commit::auto_commit_after_send;
 
@@ -36,23 +36,24 @@ pub struct Applied {
 }
 
 /// Prepare `draft` and apply every effect it implies, in order.
-pub fn post(draft: Draft) -> Result<(Message, Applied)> {
-    let Planned { record, effects } = prepare(draft)?;
-    let applied = execute(&record, &effects)?;
+pub fn post(env: &Env, draft: Draft) -> Result<(Message, Applied)> {
+    let Planned { record, effects } = prepare(draft, env.now())?;
+    let applied = execute(env, &record, &effects)?;
     Ok((record, applied))
 }
 
 /// Apply `effects` for `record`, in order. Only the append can fail the
 /// post; everything after it is best-effort and reports instead.
 #[instrument(skip_all, fields(channel = %record.channel, id = %record.id))]
-pub fn execute(record: &Message, effects: &[Effect]) -> Result<Applied> {
+pub fn execute(env: &Env, record: &Message, effects: &[Effect]) -> Result<Applied> {
     let mut applied = Applied::default();
     for effect in effects {
         match effect {
-            Effect::Append { fenced } => append(record, *fenced)?,
-            Effect::Commit => auto_commit_after_send(&data_dir(), &record.channel),
+            Effect::Append { fenced } => append(env, record, *fenced)?,
+            Effect::Commit => auto_commit_after_send(env.paths.data_dir(), &record.channel),
             Effect::Hooks { flags } => {
                 applied.hooks = super::hooks::evaluate_hooks_with_flags(
+                    env,
                     &record.channel,
                     &record.id.to_string(),
                     &record.body,
@@ -64,7 +65,7 @@ pub fn execute(record: &Message, effects: &[Effect]) -> Result<Applied> {
             }
             Effect::Push => {
                 applied.deliveries =
-                    super::sessions::push_deliveries(record, &record.channel, &record.agent);
+                    super::sessions::push_deliveries(env, record, &record.channel, &record.agent);
             }
         }
     }
@@ -73,11 +74,11 @@ pub fn execute(record: &Message, effects: &[Effect]) -> Result<Applied> {
 
 /// Append `draft` now and apply the rest of its effects in a detached child
 /// that outlives the caller. Returns once the record is on disk.
-pub fn post_detached(draft: Draft) -> Result<Message> {
+pub fn post_detached(env: &Env, draft: Draft) -> Result<Message> {
     let no_hooks = draft.no_hooks;
-    let Planned { record, effects } = prepare(draft)?;
+    let Planned { record, effects } = prepare(draft, env.now())?;
     let (append, rest) = effects.split_at(1);
-    execute(&record, append)?;
+    execute(env, &record, append)?;
     if rest.is_empty() {
         return Ok(record);
     }
@@ -87,8 +88,9 @@ pub fn post_detached(draft: Draft) -> Result<Message> {
         warn!(%error, "could not hand post effects to a child; running them in-process");
         let rest = rest.to_vec();
         let record = record.clone();
+        let env = env.clone();
         std::thread::spawn(move || {
-            let _ = execute(&record, &rest);
+            let _ = execute(&env, &record, &rest);
         });
     }
     Ok(record)
@@ -129,22 +131,22 @@ fn spawn_effects_child(record: &Message, no_hooks: bool) -> Result<()> {
 /// already on disk. The effects are re-derived from the stored record by the
 /// same rule [`prepare`] used, so the child does what an in-process post
 /// would have done.
-pub fn run_effects(channel: &str, id: &str, no_hooks: bool) -> Result<()> {
+pub fn run_effects(env: &Env, channel: &str, id: &str, no_hooks: bool) -> Result<()> {
     let id: Ulid = id
         .trim()
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid --id: '{}' is not a ULID", id))?;
-    let records: Vec<Message> = read_records(&channel_path(channel))?;
+    let records: Vec<Message> = read_records(&env.paths.channel_path(channel))?;
     let Some(record) = records.into_iter().rev().find(|m| m.id == id) else {
         bail!("Message {} is not in #{}", id, channel);
     };
-    execute(&record, &follow_on_effects(&record, no_hooks))?;
+    execute(env, &record, &follow_on_effects(&record, no_hooks))?;
     Ok(())
 }
 
-fn append(record: &Message, fenced: bool) -> Result<()> {
+fn append(env: &Env, record: &Message, fenced: bool) -> Result<()> {
     let channel = &record.channel;
-    let path = channel_path(channel);
+    let path = env.paths.channel_path(channel);
     if !fenced {
         return append_record(&path, record)
             .with_context(|| format!("Failed to send message to #{}", channel));
@@ -156,9 +158,9 @@ fn append(record: &Message, fenced: bool) -> Result<()> {
     // destination's lock, and checked against every other channel first.
     // Lock order: the data-directory fence, then the id fence, then the
     // channel file (see storage::fence).
-    let _data_fence = crate::storage::fence::shared()?;
-    let _fence = id_fence()?;
-    refuse_known_id(channel, record.id)?;
+    let _data_fence = crate::storage::fence::shared_in(env.paths.data_dir())?;
+    let _fence = id_fence(env)?;
+    refuse_known_id(env, channel, record.id)?;
     let appended = append_if(&path, record, |existing: &[Message]| {
         !existing.iter().any(|m| m.id == record.id)
     })
@@ -177,9 +179,9 @@ fn append(record: &Message, fenced: bool) -> Result<()> {
 /// sweeps the channels and appends, so two of them cannot both pass the
 /// sweep with the same id and land it in two channels. Held until the
 /// append is done. Sends that mint their own id never take it.
-fn id_fence() -> Result<std::fs::File> {
+fn id_fence(env: &Env) -> Result<std::fs::File> {
     use fs2::FileExt;
-    let dir = crate::core::project::local_dir();
+    let dir = env.paths.local_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     let path = dir.join("send-id.lock");
     let file = std::fs::OpenOptions::new()
@@ -196,10 +198,10 @@ fn id_fence() -> Result<std::fs::File> {
 /// destination itself is checked under its append lock by the caller, and
 /// the caller holds [`id_fence`] across both, so the sweep and the append
 /// are one step against every other `--id` send.
-fn refuse_known_id(channel: &str, id: Ulid) -> Result<()> {
+fn refuse_known_id(env: &Env, channel: &str, id: Ulid) -> Result<()> {
     use crate::core::message::offset_after_message_id;
-    use crate::core::project::channels_dir;
-    let dir = channels_dir();
+
+    let dir = env.paths.channels_dir();
     if !dir.exists() {
         return Ok(());
     }

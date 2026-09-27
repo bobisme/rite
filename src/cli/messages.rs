@@ -249,12 +249,13 @@ pub fn delete(id: &str, skip_confirm: bool, explicit_agent: Option<&str>) -> Res
     }
 
     // Append tombstone
-    let tombstone =
-        Message::new(&agent, &msg.channel, "[message deleted]").with_meta(MessageMeta::Deleted {
+    let tombstone = Message::new(&agent, &msg.channel, "[message deleted]", Utc::now()).with_meta(
+        MessageMeta::Deleted {
             target_id: target_ulid,
             deleted_by: agent.clone(),
             deleted_at: Utc::now(),
-        });
+        },
+    );
 
     append_record(&channel_file, &tombstone)?;
 
@@ -388,7 +389,12 @@ mod tests {
         let _env = TestEnv::new();
 
         // Create a message directly
-        let msg = Message::new("test-agent", "test-messages", "Test message body");
+        let msg = Message::new(
+            "test-agent",
+            "test-messages",
+            "Test message body",
+            Utc::now(),
+        );
         let msg_id = msg.id.to_string();
         let path = channel_path("test-messages");
         append_record(&path, &msg).unwrap();

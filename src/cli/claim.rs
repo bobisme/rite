@@ -14,7 +14,7 @@ use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
-use crate::core::project::{channel_path, claims_path, data_dir};
+use crate::env::Env;
 use crate::storage::jsonl::{append_record, read_records_reporting};
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
@@ -265,7 +265,7 @@ impl CommandOutput for ReleaseOutput {
 
 /// Claim files for editing.
 #[instrument(skip(options), fields(pattern_count = options.patterns.len(), ttl = options.ttl, extend = options.extend.is_some()))]
-pub fn claim(options: ClaimOptions) -> Result<()> {
+pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
     let agent_name = require_agent(options.agent.as_deref())?;
 
     // Handle --extend option: extend TTL on existing claims
@@ -281,7 +281,7 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
             .iter()
             .map(|p| expand_valid_pattern(p))
             .collect::<Result<_>>()?;
-        return extend_claims(&expanded, options.ttl, &agent_name, options.format);
+        return extend_claims(env, &expanded, options.ttl, &agent_name, options.format);
     }
 
     // Expand patterns to absolute paths
@@ -297,21 +297,22 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
         expanded_patterns.clone(),
         options.ttl,
         options.message.clone(),
+        env.now(),
     );
 
     // Atomic check-and-stake: fail if ANY active claim (including our own) holds overlapping patterns
     // This prevents double-firing hooks and ensures claim semantics are strict
     // A damaged log refuses the stake: the unreadable line could be the
     // claim it would collide with.
-    let acquired = claimset::append_if(&claims_path(), &claim, |set| {
-        stake_conflicts(set, &expanded_patterns, Utc::now()).is_empty()
+    let acquired = claimset::append_if(&env.paths.claims_path(), &claim, |set| {
+        stake_conflicts(set, &expanded_patterns, env.now()).is_empty()
     })
     .with_context(|| "Failed to stake claim")?;
 
     if !acquired {
         // Re-read claims to provide helpful error message
-        let now = Utc::now();
-        let set = claimset::read_for_display(&claims_path())?;
+        let now = env.now();
+        let set = claimset::read_for_display(&env.paths.claims_path())?;
         let conflicts = stake_conflicts(&set, &expanded_patterns, now);
         let holders: Vec<ConflictHolder> = set
             .conflicts(&expanded_patterns, None, now)
@@ -407,13 +408,14 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
         format!("Claimed {}", display_patterns.join(", "))
     };
 
-    let claim_msg = Message::new(&agent_name, "claims", &body).with_meta(MessageMeta::Claim {
-        patterns: display_patterns.clone(),
-        ttl_secs: options.ttl,
-    });
+    let claim_msg =
+        Message::new(&agent_name, "claims", &body, env.now()).with_meta(MessageMeta::Claim {
+            patterns: display_patterns.clone(),
+            ttl_secs: options.ttl,
+        });
 
-    append_record(&channel_path("claims"), &claim_msg)?;
-    auto_commit_after_claim(&data_dir(), &display_patterns);
+    append_record(&env.paths.channel_path("claims"), &claim_msg)?;
+    auto_commit_after_claim(env.paths.data_dir(), &display_patterns);
 
     // Output (use absolute patterns for clarity)
     let output = StakeOutput {
@@ -434,14 +436,15 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
 
 /// Extend TTL on existing claims matching the given pattern.
 fn extend_claims(
+    env: &Env,
     patterns: &[String],
     ttl: u64,
     agent_name: &str,
     format: OutputFormat,
 ) -> Result<()> {
     // Extending grants time, so a damaged log refuses it.
-    let set = claimset::read_for_decision(&claims_path())?;
-    let now = Utc::now();
+    let set = claimset::read_for_decision(&env.paths.claims_path())?;
+    let now = env.now();
 
     let selection = select_own(&set, agent_name, now, |claim| {
         claim
@@ -464,8 +467,8 @@ fn extend_claims(
 
     for claim in selection.chosen {
         // Create extended claim (new record with same ID but new expiry)
-        let extended = claim.extend(ttl);
-        append_record(&claims_path(), &extended)?;
+        let extended = claim.extend(ttl, env.now());
+        append_record(&env.paths.claims_path(), &extended)?;
         output.extended.push(ClaimRef {
             expires_at: Some(extended.expires_at),
             ..ClaimRef::of(claim)
@@ -481,11 +484,13 @@ fn extend_claims(
             agent_name,
             format_duration(ttl)
         );
-        let msg = Message::new(agent_name, "claims", &body).with_meta(MessageMeta::ClaimExtended {
-            patterns: display_patterns,
-            ttl_secs: ttl,
-        });
-        append_record(&channel_path("claims"), &msg)?;
+        let msg = Message::new(agent_name, "claims", &body, env.now()).with_meta(
+            MessageMeta::ClaimExtended {
+                patterns: display_patterns,
+                ttl_secs: ttl,
+            },
+        );
+        append_record(&env.paths.channel_path("claims"), &msg)?;
     }
 
     output::emit(&output, format)
@@ -521,7 +526,7 @@ pub struct ClaimInfo {
 /// Supports:
 /// - Relative: "2h", "30m", "1d", "2h ago"
 /// - Absolute: "2026-01-28", "2026-01-28T12:00:00Z", "2026-01-28 12:00:00"
-fn parse_time_spec(s: &str) -> Result<DateTime<Utc>> {
+fn parse_time_spec(env: &Env, s: &str) -> Result<DateTime<Utc>> {
     // Remove " ago" suffix if present
     let s = s.trim().strip_suffix(" ago").unwrap_or(s).trim();
 
@@ -540,7 +545,7 @@ fn parse_time_spec(s: &str) -> Result<DateTime<Utc>> {
             };
 
             if let Some(dur) = duration {
-                return Ok(Utc::now() - dur);
+                return Ok(env.now() - dur);
             }
         }
     }
@@ -566,6 +571,7 @@ fn parse_time_spec(s: &str) -> Result<DateTime<Utc>> {
 
 /// List active file claims.
 pub fn claims(
+    env: &Env,
     format: OutputFormat,
     show_all: bool,
     mine_only: bool,
@@ -579,19 +585,19 @@ pub fn claims(
     // any unreadable line) rather than refusing. `--all` shows history, and
     // claims that ended long ago are only in the sealed segments.
     let set = if show_all {
-        claimset::read_history_for_display(&claims_path())?
+        claimset::read_history_for_display(&env.paths.claims_path())?
     } else {
-        claimset::read_for_display(&claims_path())?
+        claimset::read_for_display(&env.paths.claims_path())?
     };
 
     // Parse --since time if provided
     let since_time = if let Some(ref since_str) = since {
-        Some(parse_time_spec(since_str)?)
+        Some(parse_time_spec(env, since_str)?)
     } else {
         None
     };
 
-    let now = Utc::now();
+    let now = env.now();
     let claims_list = list_claims(
         &set,
         &ListFilter {
@@ -614,7 +620,7 @@ pub fn claims(
         .map(|c| {
             let presence = *presence_cache
                 .entry(c.agent.clone())
-                .or_insert_with(|| presence::agent_presence(&c.agent));
+                .or_insert_with(|| presence::agent_presence(&env.paths, &c.agent, env.now()));
             ClaimInfo {
                 agent: c.agent.clone(),
                 patterns: c.patterns.clone(),
@@ -693,11 +699,12 @@ pub fn claims(
 
                 // Presence is reported, never used to change lock behavior -
                 // a stale claim still shows its normal expiry status above.
-                let stale_marker = if presence::agent_presence(&claim.agent).is_stale() {
-                    " [STALE - holder unreachable]".red().to_string()
-                } else {
-                    String::new()
-                };
+                let stale_marker =
+                    if presence::agent_presence(&env.paths, &claim.agent, env.now()).is_stale() {
+                        " [STALE - holder unreachable]".red().to_string()
+                    } else {
+                        String::new()
+                    };
 
                 println!(
                     "  {:<16} {:<30} {}{}",
@@ -741,7 +748,8 @@ pub fn claims(
                 let display_patterns: Vec<String> =
                     claim.patterns.iter().map(|p| display_pattern(p)).collect();
                 let remaining_mins = (claim.expires_at - now).num_minutes().max(0);
-                let stale = presence::agent_presence(&claim.agent).is_stale();
+                let stale =
+                    presence::agent_presence(&env.paths, &claim.agent, env.now()).is_stale();
                 let reason = claim
                     .message
                     .as_ref()
@@ -766,6 +774,7 @@ pub fn claims(
 /// Release file claims.
 #[instrument(skip(patterns, agent), fields(pattern_count = patterns.len(), release_all))]
 pub fn release(
+    env: &Env,
     patterns: Vec<String>,
     release_all: bool,
     agent: Option<&str>,
@@ -779,9 +788,9 @@ pub fn release(
     // Releasing acts on what the log says we own. A damaged log refuses:
     // the unreadable line could be the re-tag that bound a claim to a
     // session attachment.
-    let set = claimset::read_for_decision(&claims_path())?;
+    let set = claimset::read_for_decision(&env.paths.claims_path())?;
 
-    let now = Utc::now();
+    let now = env.now();
 
     // Matching is exact modulo one trailing `/`, not overlap: a directory is
     // stored with a trailing `/` only once it exists (see `expand_pattern`),
@@ -811,8 +820,8 @@ pub fn release(
     };
 
     for claim in selection.chosen {
-        let release_record = claim.release();
-        append_record(&claims_path(), &release_record)?;
+        let release_record = claim.release(env.now());
+        append_record(&env.paths.claims_path(), &release_record)?;
         output.released.push(ClaimRef::of(claim));
         output.count += 1;
 
@@ -823,15 +832,16 @@ pub fn release(
             &agent_name,
             "claims",
             format!("Released {}", display_patterns.join(", ")),
+            env.now(),
         )
         .with_meta(MessageMeta::Release {
             patterns: display_patterns,
         });
-        append_record(&channel_path("claims"), &msg)?;
+        append_record(&env.paths.channel_path("claims"), &msg)?;
     }
 
     if output.count > 0 {
-        auto_commit_after_release(&data_dir(), "claims");
+        auto_commit_after_release(env.paths.data_dir(), "claims");
     }
     output::emit(&output, format)
 }
@@ -941,9 +951,14 @@ fn unreadable_claims_log(
 /// and with [`EXIT_READ_ERROR`] if the claims log cannot be read cleanly --
 /// this is a safety gate, so it fails closed rather than reporting "safe" on
 /// an I/O or lock error or a damaged record.
-pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> Result<bool> {
+pub fn check_claim(
+    env: &Env,
+    path: String,
+    format: OutputFormat,
+    agent: Option<&str>,
+) -> Result<bool> {
     let current_agent = resolve_agent(agent).unwrap_or_default();
-    let now = Utc::now();
+    let now = env.now();
 
     // Expand path to absolute for matching against stored claims
     let expanded_path = expand_valid_pattern(&path)?;
@@ -954,18 +969,21 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     // below exit directly rather than propagating an `Err`, since `main`'s
     // generic handling of a propagated `Err` would exit `1` -- the same
     // code as [`EXIT_CONFLICT`].
-    let set = match read_records_reporting::<FileClaim>(&claims_path()) {
+    let set = match read_records_reporting::<FileClaim>(&env.paths.claims_path()) {
         Ok((records, issues)) => match ClaimSet::from_log(&records, &issues) {
             Ok(set) => set,
             Err(damage) => unreadable_claims_log(
-                &format!("{} has {damage}", claims_path().display()),
+                &format!("{} has {damage}", env.paths.claims_path().display()),
                 ErrorKind::DamagedLog,
                 &path,
                 format,
             ),
         },
         Err(e) => unreadable_claims_log(
-            &format!("Failed to read {}: {e:#}", claims_path().display()),
+            &format!(
+                "Failed to read {}: {e:#}",
+                env.paths.claims_path().display()
+            ),
             ErrorKind::Io,
             &path,
             format,
@@ -984,7 +1002,7 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
             pattern: display_pattern(c.held),
             expires_at: c.claim.expires_at,
             expires_in_secs: (c.claim.expires_at - now).num_seconds(),
-            stale: presence::agent_presence(&c.claim.agent).is_stale(),
+            stale: presence::agent_presence(&env.paths, &c.claim.agent, env.now()).is_stale(),
         })
         .collect();
 
@@ -1504,11 +1522,14 @@ struct CompactOutput {
 
 /// `rite claims compact`: rotate the claims log now (see `core::claims`,
 /// "Rotation"), waiting for the data directory if it is busy.
-pub fn compact(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
-    let rotated = claimset::rotate(&claims_path(), claimset::Wait::Block, Utc::now(), || {
-        claimset::sync_anchor(&dir)
-    })?;
+pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
+    let rotated = claimset::rotate(
+        &env.paths.claims_path(),
+        claimset::Wait::Block,
+        env.now(),
+        || claimset::sync_anchor(&dir),
+    )?;
     let output = match &rotated {
         claimset::Rotated::Done(r) => {
             crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);

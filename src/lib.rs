@@ -1,6 +1,7 @@
 pub mod attachments;
 pub mod cli;
 pub mod core;
+pub mod env;
 pub mod index;
 pub mod storage;
 pub mod sync;

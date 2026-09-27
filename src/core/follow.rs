@@ -199,7 +199,7 @@ mod tests {
     use std::io::Write;
 
     fn msg(body: &str) -> Message {
-        Message::new("alice", "general", body)
+        Message::new("alice", "general", body, chrono::Utc::now())
     }
 
     fn line(m: &Message) -> String {

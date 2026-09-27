@@ -46,7 +46,7 @@ pub fn run(name: Option<String>, description: Option<String>, project_root: &Pat
     };
 
     // Create the agent record
-    let mut agent = Agent::new(&agent_name);
+    let mut agent = Agent::new(&agent_name, Utc::now());
     if let Some(desc) = description {
         agent = agent.with_description(desc);
     }
@@ -59,7 +59,7 @@ pub fn run(name: Option<String>, description: Option<String>, project_root: &Pat
     let join_msg = Message::new(
         &agent_name,
         "general",
-        format!("{} has joined the project", agent_name),
+        format!("{} has joined the project", agent_name), Utc::now(),
     )
     .with_meta(MessageMeta::System {
         event: SystemEvent::AgentRegistered,

@@ -41,21 +41,22 @@ pub struct AgentsOutput {
 pub fn run(format: OutputFormat, _active_only: bool) -> Result<()> {
     let agent_stats = get_agent_stats();
     let now = Utc::now();
-    let mut sessions: HashMap<String, AgentSession> = super::sessions::live_sessions()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| {
-            (
-                s.agent.to_lowercase(),
-                AgentSession {
-                    harness: s.harness,
-                    kind: s.kind,
-                    session: s.session,
-                    occupancy: s.occupancy,
-                },
-            )
-        })
-        .collect();
+    let mut sessions: HashMap<String, AgentSession> =
+        super::sessions::live_sessions(&crate::env::Env::from_process())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                (
+                    s.agent.to_lowercase(),
+                    AgentSession {
+                        harness: s.harness,
+                        kind: s.kind,
+                        session: s.session,
+                        occupancy: s.occupancy,
+                    },
+                )
+            })
+            .collect();
 
     let mut agent_infos: Vec<AgentInfo> = agent_stats
         .into_iter()

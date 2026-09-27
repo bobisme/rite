@@ -157,12 +157,12 @@ Many commands provide next-step suggestions:
 # inbox suggests how to mark as read
 Tip: Run 'rite inbox --mark-read' to mark all as read
 
-# check-claim tells you who to contact
+# claims check tells you who to contact
 Error: File claimed by other-agent until 2026-01-30T15:30:00Z
 Tip: Send message with 'rite send @other-agent "..."'
 
 # claims shows expiration context
-Claim expires in 45m - consider extending with 'rite claim --extend <pattern>'
+Claim expires in 45m - consider extending with 'rite claims refresh <pattern>'
 ```
 
 **For agents**: Look for these suggestions when you need to know what to do next.
@@ -175,7 +175,7 @@ Commands handle empty results gracefully:
 $ rite inbox
 ✓ No unread messages
 
-$ rite claims --mine
+$ rite claims list --mine
 # (no output - no claims found)
 ```
 
@@ -202,7 +202,7 @@ Commands that accept time use flexible formats:
 
 **Examples**:
 ```bash
-rite claims --since 2h          # Claims from last 2 hours
+rite claims list --since 2h     # Claims from last 2 hours
 rite history --since "1d ago"   # Messages from last day
 rite history --before 2026-01-30 # Before specific date
 ```
@@ -215,11 +215,11 @@ When using `--limit` or `-n` flags:
 - Check if result count equals limit - there may be more
 
 ```bash
-$ rite claims --limit 5
+$ rite claims list --limit 5
 # Shows 5 claims
 
 # If you see exactly 5, there might be more:
-$ rite claims --limit 100  # Get more results
+$ rite claims list --limit 100  # Get more results
 ```
 
 ## Channel Names in Output
@@ -243,7 +243,7 @@ active: true
 ```
 
 **Before editing files**:
-1. Run `rite check-claim <path>`
+1. Run `rite claims check <path>`
 2. If claimed by another agent, coordinate via DM
 3. If unclaimed, claim it before editing
 4. Release when done

@@ -91,6 +91,21 @@ All notable changes to this project are documented here. This project adheres to
     from the same read they follow from, and `watch` now reports an
     unreadable channel file at startup instead of starting without context.
 
+- **`rite hooks add` no longer loses a concurrent edit or hands out a
+  colliding id (bn-295r).** Its `--name` converge check read the active
+  hooks unlocked, then unconditionally appended the edited clone once it
+  found a match — the same lost-update shape bn-tyx4 fixed for `hooks set`
+  and `hooks remove`: a `hooks set` (or another `add --name`) landing in
+  that window was silently reverted by the stale append, and two concurrent
+  `add --name` calls creating the same not-yet-existing hook could each
+  miss the other and fork into two records instead of converging onto one.
+  Plain `add`'s new id was also generated from an existing-ids list read
+  the same unlocked way, so two concurrent adds could in principle hand out
+  the same id. Both the converge decision and the new id are now decided
+  from one snapshot of `hooks.jsonl` read under the file lock, appended in
+  the same locked operation — the pattern `set`/`remove`/rename already
+  use. The on-disk format is unchanged.
+
 - **`rite inbox --mentions` no longer silently drops unread @mentions after
   a plain `mark-read`/`--offset` reset (bn-r9as).** Once a channel's read
   cursor had no stored `last_id` (e.g. after `rite mark-read <channel>

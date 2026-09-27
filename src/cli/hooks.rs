@@ -152,57 +152,124 @@ pub fn add(
         None => 30,
     };
 
-    // Load existing hooks to check for ID collisions
-    let existing_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
-    let active_hooks = build_active_hooks(&existing_hooks);
-    let existing_ids: Vec<String> = active_hooks.values().map(|h| h.id.clone()).collect();
+    // Converge-vs-create and (for create) the new id are decided together,
+    // from one locked snapshot of hooks.jsonl, exactly like `set`/`remove`
+    // fold to the latest record under the lock. Reading the active set and
+    // the id-collision candidates unlocked (as before bn-295r) let a
+    // concurrent `add` land in the gap between the read and the append: a
+    // `--name` converge could miss a hook added by another process a moment
+    // earlier and append a duplicate instead of folding onto it, and two
+    // plain adds could generate their id from the same stale existing-ids
+    // list and collide.
+    let mut converged_name: Option<String> = None;
+    let mut changed: Vec<String> = Vec::new();
+    let hook = append_computed::<Hook, _>(&hooks_path(), |records| {
+        let active_hooks = build_active_hooks(records);
 
-    // A named hook that already exists on this channel is converged, not
-    // duplicated. Preserving the record — and therefore the ID — is the whole
-    // point: the ID is the spawn-lease key, so remove-and-add leaves a
-    // running spawn holding a lease nobody checks any more.
-    if let Some(ref hook_name) = name
-        && let Some(existing) = active_hooks
-            .values()
-            .find(|h| h.name.as_deref() == Some(hook_name.as_str()) && h.channel == hook_channel)
-    {
-        let mut updated = (*existing).clone();
-        let edit = HookEdit {
-            channel: None,
-            claim: claim.clone(),
-            mention: mention.clone(),
-            cwd: Some(cwd),
-            cooldown,
-            command,
-            ttl,
-            release_on_exit,
-            claim_owner,
-            // `--priority` carries a clap default, so it cannot say "leave it
-            // alone". Treat the default as unspecified on the converge path.
-            priority: (priority != 0).then_some(priority),
-            require_flag,
-            description,
-            // Absent `--lease` means "this caller said nothing about
-            // leasing", never "turn leasing off". A converge that silently
-            // dropped the lease is exactly the bn-20eh failure. Use
-            // `hooks set --no-lease` to turn one off deliberately.
-            lease,
-            no_lease: false,
-            lease_ttl,
-            max_batch,
-            name: None,
-            owner,
+        // A named hook that already exists on this channel is converged, not
+        // duplicated. Preserving the record — and therefore the ID — is the
+        // whole point: the ID is the spawn-lease key, so remove-and-add
+        // leaves a running spawn holding a lease nobody checks any more.
+        if let Some(ref hook_name) = name
+            && let Some(existing) = active_hooks.values().find(|h| {
+                h.name.as_deref() == Some(hook_name.as_str()) && h.channel == hook_channel
+            })
+        {
+            let mut updated = existing.clone();
+            let edit = HookEdit {
+                channel: None,
+                claim: claim.clone(),
+                mention: mention.clone(),
+                cwd: Some(cwd),
+                cooldown,
+                command,
+                ttl,
+                release_on_exit,
+                claim_owner,
+                // `--priority` carries a clap default, so it cannot say
+                // "leave it alone". Treat the default as unspecified on the
+                // converge path.
+                priority: (priority != 0).then_some(priority),
+                require_flag,
+                description,
+                // Absent `--lease` means "this caller said nothing about
+                // leasing", never "turn leasing off". A converge that
+                // silently dropped the lease is exactly the bn-20eh failure.
+                // Use `hooks set --no-lease` to turn one off deliberately.
+                lease,
+                no_lease: false,
+                lease_ttl,
+                max_batch,
+                name: None,
+                owner,
+            };
+            changed = apply_edit(&mut updated, &edit)?;
+            converged_name = Some(hook_name.clone());
+            return Ok(Some(updated));
+        }
+
+        // Otherwise create a brand-new hook. The id comes from this locked
+        // snapshot's ids, not a copy read before the lock — see the comment
+        // above this call.
+        let existing_ids: Vec<String> = active_hooks.values().map(|h| h.id.clone()).collect();
+
+        // Set claim_release when --claim is used (required for claim hooks, optional otherwise)
+        let claim_release = if has_claim {
+            if let Some(secs) = ttl {
+                Some(ClaimRelease::Ttl { secs })
+            } else {
+                Some(ClaimRelease::OnExit)
+            }
+        } else {
+            None
         };
-        let changed = apply_edit(&mut updated, &edit)?;
-        append_record(&hooks_path(), &updated).context("Failed to update hook")?;
 
+        // For mention+claim hooks, store the explicit claim pattern
+        let claim_pattern = if matches!(condition, HookCondition::MentionReceived { .. }) {
+            claim
+        } else {
+            None
+        };
+
+        let spawn_lease = lease.then_some(SpawnLease {
+            ttl_secs: lease_ttl,
+            max_batch,
+            extra: Default::default(),
+        });
+
+        Ok(Some(Hook {
+            id: Hook::generate_id(&existing_ids),
+            channel: hook_channel.clone(),
+            condition,
+            command,
+            cwd,
+            cooldown_secs,
+            last_fired: None,
+            created_at: Utc::now(),
+            created_by: agent.map(|s| s.to_string()),
+            claim_release,
+            claim_pattern,
+            claim_owner,
+            priority,
+            require_flag: require_flag.map(|f| f.to_lowercase()),
+            lease: spawn_lease,
+            active: true,
+            description,
+            name,
+            owner,
+            extra: Default::default(),
+        }))
+    })?
+    .expect("the closure above always returns Some — converge or create");
+
+    if let Some(hook_name) = converged_name {
         match format {
-            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&updated)?),
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&hook)?),
             OutputFormat::Pretty | OutputFormat::Text => {
                 println!(
                     "{} Hook {} updated ({})",
                     "Converged:".green(),
-                    updated.id.cyan(),
+                    hook.id.cyan(),
                     hook_name
                 );
                 for line in &changed {
@@ -212,55 +279,6 @@ pub fn add(
         }
         return Ok(());
     }
-
-    // Set claim_release when --claim is used (required for claim hooks, optional otherwise)
-    let claim_release = if has_claim {
-        if let Some(secs) = ttl {
-            Some(ClaimRelease::Ttl { secs })
-        } else {
-            Some(ClaimRelease::OnExit)
-        }
-    } else {
-        None
-    };
-
-    // For mention+claim hooks, store the explicit claim pattern
-    let claim_pattern = if matches!(condition, HookCondition::MentionReceived { .. }) {
-        claim
-    } else {
-        None
-    };
-
-    let lease = lease.then_some(SpawnLease {
-        ttl_secs: lease_ttl,
-        max_batch,
-        extra: Default::default(),
-    });
-
-    let hook = Hook {
-        id: Hook::generate_id(&existing_ids),
-        channel: hook_channel.clone(),
-        condition,
-        command,
-        cwd,
-        cooldown_secs,
-        last_fired: None,
-        created_at: Utc::now(),
-        created_by: agent.map(|s| s.to_string()),
-        claim_release,
-        claim_pattern,
-        claim_owner,
-        priority,
-        require_flag: require_flag.map(|f| f.to_lowercase()),
-        lease,
-        active: true,
-        description,
-        name,
-        owner,
-        extra: Default::default(),
-    };
-
-    append_record(&hooks_path(), &hook).context("Failed to save hook")?;
 
     match format {
         OutputFormat::Json => {
@@ -2763,6 +2781,189 @@ mod tests {
             Some(now),
             "the bump must not be dropped just because an unrelated field changed"
         );
+    }
+
+    // --- bn-295r: `hooks add`'s `--name` converge check and its new-id
+    // generation must decide "does a match already exist" / "which ids are
+    // taken" from a snapshot read *under* the file lock, exactly like
+    // `set`/`remove`/rename (bn-tyx4) — not one read beforehand via a plain
+    // `read_records` and then blindly appended via `append_record`.
+    //
+    // Unlike `bump_last_fired`'s bug, there is no long blocking wait inside
+    // a single `add` call for a sequential test to land a write into
+    // (`bump_last_fired`'s caller could block for a whole spawned child
+    // process; `add` never does). The unsafe window here is only "read,
+    // then append" within one `add` call, so reproducing it needs a
+    // genuinely concurrent second writer — these two tests use a barrier so
+    // both sides start together, and loop so an unlucky schedule on one
+    // iteration doesn't hide the bug. What they assert is an invariant that
+    // `append_computed`'s single locked read-then-append makes true on
+    // *every* run, lucky or not, so the loop never flakes on the fixed
+    // code. Reverting `add`'s converge/create path to the old shape — an
+    // unlocked `read_records`/`build_active_hooks` read, then a separate
+    // `append_record` — turned both red within the first few iterations
+    // when checked locally.
+
+    /// Two `add --name` calls that both race to create the *same*,
+    /// not-yet-existing named hook must converge onto one record: whichever
+    /// commits second has to see the first's write and fold onto it rather
+    /// than forking a duplicate.
+    #[test]
+    #[serial_test::serial]
+    fn test_concurrent_add_name_converge_does_not_duplicate() {
+        let _guard = DataDirGuard::new();
+        let cwd = std::env::temp_dir();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        for i in 0..30 {
+            // A fresh channel per iteration: this loop shares one data dir,
+            // and a match from an earlier iteration must never count.
+            let channel = format!("bn295r-dup-{i}");
+            let (b1, b2) = (barrier.clone(), barrier.clone());
+            let (cwd1, cwd2) = (cwd.clone(), cwd.clone());
+            let (channel1, channel2) = (channel.clone(), channel.clone());
+
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                add(
+                    Some(channel1),
+                    None,
+                    Some("worker".to_string()),
+                    cwd1,
+                    None,
+                    vec!["echo".to_string(), "one".to_string()],
+                    None,
+                    false,
+                    None,
+                    0,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    Some("dup".to_string()),
+                    None,
+                    None,
+                    OutputFormat::Text,
+                )
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                add(
+                    Some(channel2),
+                    None,
+                    Some("worker".to_string()),
+                    cwd2,
+                    None,
+                    vec!["echo".to_string(), "two".to_string()],
+                    None,
+                    false,
+                    None,
+                    0,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    Some("dup".to_string()),
+                    None,
+                    None,
+                    OutputFormat::Text,
+                )
+            });
+            t1.join().unwrap().unwrap();
+            t2.join().unwrap().unwrap();
+
+            let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+            let active = build_active_hooks(&all_hooks);
+            let matches: Vec<&Hook> = active
+                .values()
+                .filter(|h| h.name.as_deref() == Some("dup") && h.channel == channel)
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "two concurrent `add --name` calls creating the same named \
+                 hook must converge onto one record, not fork into two \
+                 (iteration {i}): {matches:?}"
+            );
+        }
+    }
+
+    /// A concurrent `add --name` converge and a `set`, racing on the *same*
+    /// already-existing hook, must not let one clobber the other's field —
+    /// the same lost-update shape bn-tyx4 fixed for two concurrent `set`s.
+    #[test]
+    #[serial_test::serial]
+    fn test_concurrent_add_name_converge_survives_a_concurrent_set() {
+        let _guard = DataDirGuard::new();
+        let cwd = std::env::temp_dir();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        for i in 0..30 {
+            let hook_id = format!("hk-295r-{i}");
+            let channel = format!("bn295r-race-{i}");
+            let mut fixture = hook_fixture(&hook_id);
+            fixture.channel = channel.clone();
+            fixture.name = Some("racer".to_string());
+            append_record(&hooks_path(), &fixture).unwrap();
+
+            let (b1, b2) = (barrier.clone(), barrier.clone());
+            let cwd1 = cwd.clone();
+            let channel1 = channel.clone();
+            let hook_id2 = hook_id.clone();
+
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                add(
+                    Some(channel1),
+                    None,
+                    Some("worker".to_string()),
+                    cwd1,
+                    None,
+                    vec!["echo".to_string()],
+                    None,
+                    false,
+                    None,
+                    9, // --priority: the converge edit under test
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    Some("racer".to_string()),
+                    None,
+                    None,
+                    OutputFormat::Text,
+                )
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                let edit = HookEdit {
+                    description: Some("touched".to_string()),
+                    ..Default::default()
+                };
+                set(hook_id2, &edit, OutputFormat::Text)
+            });
+
+            t1.join().unwrap().unwrap();
+            t2.join().unwrap().unwrap();
+
+            let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap();
+            let latest = build_active_hooks(&all_hooks)
+                .get(&hook_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("hook must still be active after iteration {i}"));
+            assert_eq!(
+                latest.priority, 9,
+                "the concurrent `add --name` converge's edit must not be lost (iteration {i})"
+            );
+            assert_eq!(
+                latest.description.as_deref(),
+                Some("touched"),
+                "the concurrent `set`'s edit must not be lost (iteration {i})"
+            );
+        }
     }
 }
 

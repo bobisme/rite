@@ -891,7 +891,8 @@ pub enum ClaimsCommands {
     },
 
     /// Seal claims.jsonl into claims.<n>.jsonl and keep only the records
-    /// that still decide something (done automatically past 2 MiB)
+    /// that still decide something (automatic past RITE_CLAIMS_ROTATE_BYTES,
+    /// off by default)
     Compact,
 }
 
@@ -930,6 +931,11 @@ pub enum StatusesCommands {
 
     /// List all agent statuses
     List,
+
+    /// Seal statuses.jsonl into statuses.<n>.jsonl and keep only each
+    /// agent's latest status that can still be shown (automatic past
+    /// RITE_STATUSES_ROTATE_BYTES, off by default)
+    Compact,
 }
 
 #[derive(Subcommand)]

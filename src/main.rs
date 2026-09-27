@@ -623,6 +623,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 }
                 StatusesCommands::Clear => cli::statuses::clear(cli.agent.as_deref(), format),
                 StatusesCommands::List => cli::statuses::list(format, cli.agent.as_deref()),
+                StatusesCommands::Compact => cli::statuses::compact(format),
             }
         }
 

@@ -24,6 +24,22 @@ All notable changes to this project are documented here. This project adheres to
   `core::claims`, "Rotation", for why a union merge of two rotations is
   not safe for older rites).
 
+- **The statuses log rotates too** (bn-1pyp). `rite statuses list` and the
+  TUI fold the whole of `statuses.jsonl` (21k records, 3 MB, ~10 ms) to
+  show a handful of statuses. Also **opt-in**: `rite statuses compact`
+  (same output shape as `claims compact`, with `pruned_agents`), or
+  `RITE_STATUSES_ROTATE_BYTES` (suggested 1048576) to rotate on `statuses
+  set|clear` past that size. The whole log is sealed as
+  `statuses.<n>.jsonl` and `statuses.jsonl` keeps each agent's latest
+  record, leaving out agents none of whose statuses can show any more
+  (cleared, or expired over two days ago: the day a listing still shows
+  an expired status, plus a day's grace). `statuses list` and the TUI
+  show exactly what they showed before, in this and older rites. `rite
+  sync` handles it as for claims: `sync pull` now undoes this host's
+  unpushed rotations of every rotatable log the remote rotated too, in one
+  commit (message `undo unpushed rotation of <logs> before merging a
+  remote one`).
+
 - **Structured output for claims commands, and a JSON error envelope**
   (bn-bgb0, bn-1y27). Text output is unchanged.
   - `rite claims stake`, `refresh` and `release` honour `--format json`:

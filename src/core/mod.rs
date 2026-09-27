@@ -14,6 +14,7 @@ pub mod presence;
 pub mod project;
 pub mod session;
 pub mod status;
+pub mod statuses;
 pub mod thread;
 pub mod wire;
 

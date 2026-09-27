@@ -728,12 +728,8 @@ impl App {
 
         // 2) Read statuses.jsonl for status messages (overlay onto claims)
         if let Ok(all_entries) = read_records::<AgentStatusEntry>(&statuses_path()) {
-            // Build latest status per agent
-            let mut latest: std::collections::HashMap<String, AgentStatusEntry> =
-                std::collections::HashMap::new();
-            for entry in all_entries {
-                latest.insert(entry.agent.clone(), entry);
-            }
+            // Latest status per agent
+            let latest = crate::core::statuses::latest_per_agent(all_entries);
 
             for entry in latest.into_values() {
                 let msg = if entry.message.is_empty() {

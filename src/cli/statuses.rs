@@ -4,9 +4,12 @@ use colored::Colorize;
 
 use super::OutputFormat;
 use crate::core::identity::require_agent;
+use crate::core::project::data_dir;
 use crate::core::project::statuses_path;
 use crate::core::status::AgentStatusEntry;
-use crate::storage::jsonl::{append_record, read_records};
+use crate::core::statuses;
+use crate::storage::jsonl::read_records;
+use crate::storage::segments::Rotated;
 
 const MAX_STATUS_MESSAGE_CHARS: usize = 32;
 
@@ -55,7 +58,7 @@ pub fn set(message: &str, ttl: &str, agent: Option<&str>, _format: OutputFormat)
 
     let ttl_secs = parse_ttl(ttl)?;
     let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, Utc::now());
-    append_record(&statuses_path(), &entry)?;
+    statuses::append(&statuses_path(), &entry)?;
 
     println!(
         "{} Status set for {}",
@@ -101,7 +104,7 @@ pub fn clear(agent: Option<&str>, _format: OutputFormat) -> Result<()> {
     let agent_name = require_agent(agent)?;
 
     let entry = AgentStatusEntry::clear(&agent_name, Utc::now());
-    append_record(&statuses_path(), &entry)?;
+    statuses::append(&statuses_path(), &entry)?;
 
     println!("{} Status cleared", "Success:".green());
 
@@ -111,12 +114,8 @@ pub fn clear(agent: Option<&str>, _format: OutputFormat) -> Result<()> {
 pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
     let all_entries: Vec<AgentStatusEntry> = read_records(&statuses_path()).unwrap_or_default();
 
-    // Build latest status per agent
-    let mut latest: std::collections::HashMap<String, AgentStatusEntry> =
-        std::collections::HashMap::new();
-    for entry in all_entries {
-        latest.insert(entry.agent.clone(), entry);
-    }
+    // Latest status per agent
+    let latest = statuses::latest_per_agent(all_entries);
 
     let now = Utc::now();
 
@@ -211,4 +210,80 @@ fn format_time_ago(ts: chrono::DateTime<Utc>) -> String {
     } else {
         format!("{}d ago", duration.num_days())
     }
+}
+
+#[derive(serde::Serialize)]
+struct CompactOutput {
+    rotated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_before: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_after: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pruned_agents: Option<usize>,
+}
+
+/// `rite statuses compact`: rotate the statuses log now (see
+/// `core::statuses`, "Rotation"), waiting for the data directory if it is
+/// busy. Same shape as `rite claims compact`.
+pub fn compact(format: OutputFormat) -> Result<()> {
+    let dir = data_dir();
+    let rotated = statuses::rotate(&statuses_path(), statuses::Wait::Block, Utc::now(), || {
+        statuses::sync_anchor(&dir)
+    })?;
+    let output = match &rotated {
+        Rotated::Done(r) => {
+            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
+            CompactOutput {
+                rotated: true,
+                reason: None,
+                segment: Some(r.segment.display().to_string()),
+                records_before: Some(r.plan.records_before),
+                records_after: Some(r.plan.records_after),
+                bytes_before: Some(r.bytes_before),
+                bytes_after: Some(r.bytes_after),
+                pruned_agents: Some(r.plan.pruned_agents),
+            }
+        }
+        Rotated::Busy | Rotated::Skipped(_) => CompactOutput {
+            rotated: false,
+            reason: Some(match &rotated {
+                Rotated::Skipped(reason) => reason.clone(),
+                _ => "the data directory is busy".to_string(),
+            }),
+            segment: None,
+            records_before: None,
+            records_after: None,
+            bytes_before: None,
+            bytes_after: None,
+            pruned_agents: None,
+        },
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        _ => match &rotated {
+            Rotated::Done(r) => println!(
+                "Sealed {} records ({} bytes) as {}; statuses.jsonl keeps {} records ({} bytes), {} agents with no status to show left out.",
+                r.plan.records_before,
+                r.bytes_before,
+                r.segment.display(),
+                r.plan.records_after,
+                r.bytes_after,
+                r.plan.pruned_agents
+            ),
+            _ => println!(
+                "Not rotated: {}.",
+                output.reason.as_deref().unwrap_or_default()
+            ),
+        },
+    }
+    Ok(())
 }

@@ -330,8 +330,8 @@ use crate::core::claim_pattern;
 use crate::storage::jsonl::{
     ScanIssues, append_if_reporting, read_records, read_records_reporting,
 };
+use crate::storage::segments;
 pub use crate::storage::segments::Wait;
-use crate::storage::segments::{self, Replace};
 
 /// Whether `claim` has run out of time at `now`: `expires_at <= now`.
 pub fn is_expired(claim: &FileClaim, now: DateTime<Utc>) -> bool {
@@ -780,84 +780,35 @@ pub enum Rotated {
     Skipped(String),
 }
 
+/// What a rotation plan keeps: counts for the report.
+struct Counts {
+    records_before: usize,
+    records_after: usize,
+    pruned_claims: usize,
+}
+
 /// The active log a rotation of `content` would leave, or why it will not.
 fn plan(
     content: &[u8],
     prune_before: DateTime<Utc>,
     anchor: Option<&[u8]>,
-) -> std::result::Result<(Vec<u8>, usize, usize, usize), String> {
-    if content.is_empty() {
-        return Err("the log is empty".into());
-    }
-    if content.last() != Some(&b'\n') {
-        return Err(
-            "the log ends in an unterminated line; run `rite doctor` (or let the next append terminate it)"
-                .into(),
-        );
-    }
-    // Every line, blank ones dropped, with its byte range.
-    let mut lines: Vec<&[u8]> = Vec::new();
-    let mut records: Vec<FileClaim> = Vec::new();
-    for (n, line) in content.split_inclusive(|&b| b == b'\n').enumerate() {
-        let body = &line[..line.len() - 1];
-        if body.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        match serde_json::from_slice::<FileClaim>(body) {
-            Ok(record) => {
-                lines.push(line);
-                records.push(record);
-            }
-            Err(e) => {
-                return Err(format!(
-                    "line {} does not parse ({e}); a damaged log is never rotated, see `rite doctor`",
-                    n + 1
-                ));
-            }
-        }
-    }
-    if records.is_empty() {
-        return Err("the log has no records".into());
-    }
-    let mut anchors = Vec::new();
-    if let Some(anchor) = anchor {
-        let anchor = anchor.strip_suffix(b"\n").unwrap_or(anchor);
-        // Every copy: after `undo_rotations` a line can appear twice, and
-        // which one git's diff pairs with the base's is not ours to choose.
-        anchors.extend((0..lines.len()).filter(|&i| &lines[i][..lines[i].len() - 1] == anchor));
-        if anchors.is_empty() {
-            return Err(
-                "the last line of claims.jsonl at the merge base with origin/main is not in the log, so a merge could not be kept safe; sync first"
-                    .into(),
-            );
-        }
-    }
-
+) -> std::result::Result<(Vec<u8>, Counts), String> {
+    let (lines, records) = segments::parse_lines::<FileClaim>(content)?;
+    let anchors = segments::anchor_positions(&lines, anchor, "claims.jsonl")?;
     let keep = retained(&records, &anchors, Some(prune_before));
-    let mut out = Vec::new();
-    let mut kept_ids = std::collections::HashSet::new();
-    let mut all_ids = std::collections::HashSet::new();
-    for ((line, record), &k) in lines.iter().zip(&records).zip(&keep) {
-        all_ids.insert(record.id);
-        if k {
-            out.extend_from_slice(line);
-            kept_ids.insert(record.id);
-        }
-    }
-    if out.len() * 2 > content.len() {
-        return Err(format!(
-            "only {} of {} bytes would go; rotation waits until at least half can",
-            content.len() - out.len(),
-            content.len()
-        ));
-    }
-    let records_after = keep.iter().filter(|&&k| k).count();
-    Ok((
-        out,
-        records.len(),
-        records_after,
-        all_ids.len() - kept_ids.len(),
-    ))
+    let all_ids: std::collections::HashSet<Ulid> = records.iter().map(|r| r.id).collect();
+    let kept_ids: std::collections::HashSet<Ulid> = records
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(r, _)| r.id)
+        .collect();
+    let counts = Counts {
+        records_before: records.len(),
+        records_after: keep.iter().filter(|&&k| k).count(),
+        pruned_claims: all_ids.len() - kept_ids.len(),
+    };
+    Ok((segments::kept_lines(&lines, &keep), counts))
 }
 
 /// Rotate the claims log at `path` (see the module docs, "Rotation"): seal
@@ -869,40 +820,20 @@ pub fn rotate<A>(path: &Path, wait: Wait, now: DateTime<Utc>, anchor: A) -> Resu
 where
     A: FnOnce() -> Result<Option<Vec<u8>>>,
 {
-    let data_dir = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    let mut skipped = None;
-    let outcome = segments::replace(data_dir, path, wait, |content| {
-        let anchor = anchor()?;
-        match plan(content, now - prune_grace(), anchor.as_deref()) {
-            Err(reason) => {
-                skipped = Some(reason);
-                Ok(None)
-            }
-            Ok((kept, records_before, records_after, pruned_claims)) => {
-                let segment = segments::seal(path, content)?;
-                let rotation = Rotation {
-                    segment,
-                    records_before,
-                    records_after,
-                    bytes_before: content.len() as u64,
-                    bytes_after: kept.len() as u64,
-                    pruned_claims,
-                    salvaged_bytes: 0,
-                };
-                Ok(Some((kept, rotation)))
-            }
-        }
+    let outcome = segments::rotate(path, wait, anchor, |content, anchor| {
+        plan(content, now - prune_grace(), anchor)
     })?;
     Ok(match outcome {
-        Replace::Busy => Rotated::Busy,
-        Replace::Declined => Rotated::Skipped(skipped.unwrap_or_else(|| "no claims log".into())),
-        Replace::Done {
-            value, salvaged, ..
-        } => Rotated::Done(Rotation {
-            salvaged_bytes: salvaged,
-            ..value
+        segments::Rotated::Busy => Rotated::Busy,
+        segments::Rotated::Skipped(reason) => Rotated::Skipped(reason),
+        segments::Rotated::Done(sealed) => Rotated::Done(Rotation {
+            segment: sealed.segment,
+            records_before: sealed.plan.records_before,
+            records_after: sealed.plan.records_after,
+            bytes_before: sealed.bytes_before,
+            bytes_after: sealed.bytes_after,
+            pruned_claims: sealed.plan.pruned_claims,
+            salvaged_bytes: sealed.salvaged_bytes,
         }),
     })
 }
@@ -924,21 +855,12 @@ fn maybe_rotate(path: &Path, now: DateTime<Utc>) {
     let Some(data_dir) = path.parent() else {
         return;
     };
-    // The caller holds the fence (and maybe the log's flock) on this thread;
-    // taking it exclusive here would fail or deadlock.
-    if crate::storage::fence::held_mode(data_dir).is_some() {
+    let Some(outcome) = segments::retry_while_busy(
+        data_dir,
+        || rotate(path, Wait::Try, now, || sync_anchor(data_dir)),
+        |r| matches!(r, Rotated::Busy),
+    ) else {
         return;
-    }
-    // Retry briefly: fenced operations are short, so a moment with no
-    // holder usually comes soon, while waiting outright could deadlock.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let outcome = loop {
-        match rotate(path, Wait::Try, now, || sync_anchor(data_dir)) {
-            Ok(Rotated::Busy) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            other => break other,
-        }
     };
     match outcome {
         Ok(Rotated::Done(rotation)) => {
@@ -962,44 +884,10 @@ fn maybe_rotate(path: &Path, now: DateTime<Utc>) {
     }
 }
 
-/// Undo this host's unpushed rotations `segments` (oldest first) before a
-/// merge with a remote that rotated too (module docs, "Git sync"): the log
-/// becomes those segments followed by its current content, which folds the
-/// same for every build, and the segments are deleted. They were never
-/// pushed, so no other host has them.
-pub fn undo_rotations(path: &Path, sealed: &[PathBuf]) -> Result<()> {
-    let data_dir = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    let _fence = crate::storage::fence::exclusive_in(data_dir)?;
-    let outcome = segments::replace(data_dir, path, Wait::Block, |content| {
-        let mut out = Vec::new();
-        for segment in sealed {
-            let bytes = std::fs::read(segment)
-                .with_context(|| format!("Failed to read {}", segment.display()))?;
-            out.extend_from_slice(&bytes);
-            if out.last().is_some_and(|&b| b != b'\n') {
-                out.push(b'\n');
-            }
-        }
-        out.extend_from_slice(content);
-        Ok(Some((out, ())))
-    })?;
-    if matches!(outcome, Replace::Declined) {
-        // No log at all: the segments are the whole history.
-        let mut out = Vec::new();
-        for segment in sealed {
-            out.extend(std::fs::read(segment)?);
-        }
-        std::fs::write(path, out)?;
-    }
-    for segment in sealed {
-        std::fs::remove_file(segment)
-            .with_context(|| format!("Failed to remove {}", segment.display()))?;
-    }
-    crate::storage::locked_json::fsync_parent_dir(path)?;
-    Ok(())
-}
+/// Undo this host's unpushed rotations of the claims log before a merge
+/// with a remote that rotated too (module docs, "Git sync"). Shared by
+/// every rotatable log.
+pub use crate::storage::segments::undo_rotations;
 
 /// Generators shared by the differential proptests in each caller module.
 ///

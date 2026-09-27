@@ -3,7 +3,18 @@
 //! A log `name.jsonl` may have sealed segments `name.<n>.jsonl`, `n` from 1
 //! up. A segment is written once, complete, and never again. What goes into
 //! a segment and what stays in the log is the caller's policy; see
-//! [`crate::core::claims`] ("Rotation") for claims.
+//! [`crate::core::claims`] ("Rotation") for claims and
+//! [`crate::core::statuses`] for statuses. [`ROTATABLE_LOGS`] lists every
+//! log that rotates, for the code that must treat them all alike (`rite
+//! sync pull`, auto-commit).
+//!
+//! [`rotate`] is the shared driver: under [`replace`] it asks the caller's
+//! policy for the active log's new content, seals the whole old log, and
+//! swaps. [`parse_lines`] and [`anchor_positions`] are the parts every
+//! policy needs: a damaged log is never rotated, and the sync anchor (the
+//! log's last line at the merge base with `origin/main`, see
+//! `core::claims`, "Git sync") must stay. [`undo_rotations`] reverses
+//! unpushed rotations before `sync pull` merges a remote that rotated too.
 //!
 //! [`replace`] is the one primitive that rewrites the log itself. Like
 //! [`super::quarantine::repair_log`], it holds the data-directory fence
@@ -28,6 +39,13 @@ use std::time::{Duration, Instant};
 
 use super::fence;
 use super::locked_json::{fsync_parent_dir, unique_tmp_path};
+
+/// Every log that may have sealed segments, by file name in the data
+/// directory. A log listed here must have a rotation policy whose kept
+/// lines satisfy the argument in `core::claims` ("Rotation", "Git sync"):
+/// its fold over the kept lines equals its fold over the whole log, for
+/// every build, and re-appending kept lines changes nothing.
+pub const ROTATABLE_LOGS: &[&str] = &["claims.jsonl", "statuses.jsonl"];
 
 /// How long [`salvage`] leaves the old inode's flock free for a waiting
 /// pre-fence writer to take it, each round.
@@ -310,6 +328,236 @@ fn salvage(old: &mut File, old_len: u64, new: &mut File, log: &Path) -> Result<(
         seen = len;
     }
     Ok((seen - old_len, false))
+}
+
+/// The non-blank lines of `content` (each with its `\n`) and the record each
+/// one parses as, or why a log with this content must not be rotated: it
+/// is empty, ends in an unterminated line, or has a line that does not
+/// parse. Rotation keeps lines verbatim, so a line it cannot read could
+/// only be kept blindly or dropped, and either could change a fold.
+pub fn parse_lines<T: serde::de::DeserializeOwned>(
+    content: &[u8],
+) -> std::result::Result<(Vec<&[u8]>, Vec<T>), String> {
+    if content.is_empty() {
+        return Err("the log is empty".into());
+    }
+    if content.last() != Some(&b'\n') {
+        return Err(
+            "the log ends in an unterminated line; run `rite doctor` (or let the next append terminate it)"
+                .into(),
+        );
+    }
+    let mut lines = Vec::new();
+    let mut records = Vec::new();
+    for (n, line) in content.split_inclusive(|&b| b == b'\n').enumerate() {
+        let body = &line[..line.len() - 1];
+        if body.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<T>(body) {
+            Ok(record) => {
+                lines.push(line);
+                records.push(record);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "line {} does not parse ({e}); a damaged log is never rotated, see `rite doctor`",
+                    n + 1
+                ));
+            }
+        }
+    }
+    if records.is_empty() {
+        return Err("the log has no records".into());
+    }
+    Ok((lines, records))
+}
+
+/// The positions in `lines` (as [`parse_lines`] returns them) of every copy
+/// of `anchor`, the sync anchor of the log named `name`; none when there
+/// is no anchor. An anchor that is not in the log is a refusal: a merge
+/// could not be kept safe.
+pub fn anchor_positions(
+    lines: &[&[u8]],
+    anchor: Option<&[u8]>,
+    name: &str,
+) -> std::result::Result<Vec<usize>, String> {
+    let Some(anchor) = anchor else {
+        return Ok(Vec::new());
+    };
+    let anchor = anchor.strip_suffix(b"\n").unwrap_or(anchor);
+    // Every copy: after `undo_rotations` a line can appear twice, and which
+    // one git's diff pairs with the base's is not ours to choose.
+    let found: Vec<usize> = (0..lines.len())
+        .filter(|&i| &lines[i][..lines[i].len() - 1] == anchor)
+        .collect();
+    if found.is_empty() {
+        return Err(format!(
+            "the last line of {name} at the merge base with origin/main is not in the log, so a merge could not be kept safe; sync first"
+        ));
+    }
+    Ok(found)
+}
+
+/// The lines of `lines` that `keep` marks, concatenated in their order.
+pub fn kept_lines(lines: &[&[u8]], keep: &[bool]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (line, &k) in lines.iter().zip(keep) {
+        if k {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+/// One rotation [`rotate`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sealed<S> {
+    /// The sealed segment now holding the whole pre-rotation log.
+    pub segment: PathBuf,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Bytes a pre-fence rite appended during the swap, carried over.
+    pub salvaged_bytes: u64,
+    /// What the policy reported about its plan.
+    pub plan: S,
+}
+
+/// The result of [`rotate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rotated<S> {
+    Done(Sealed<S>),
+    /// `Wait::Try` was asked for and another rite held the fence or the log.
+    Busy,
+    /// Nothing changed, and why.
+    Skipped(String),
+}
+
+/// Rotate the log at `log`: seal all of it as the next segment and replace
+/// it with what `plan` keeps of it. Runs under [`replace`], so the fence is
+/// held exclusive and the log flocked throughout.
+///
+/// `anchor` is called under the locks and returns the log's sync anchor
+/// (`None` when the data directory does not sync). `plan` gets the log's
+/// content and the anchor and returns the new content and a report, or
+/// why it will not rotate. A rotation that would leave more than half the
+/// bytes is skipped: it would cost a segment and, when synced, a commit,
+/// for little.
+pub fn rotate<S, A, P>(log: &Path, wait: Wait, anchor: A, plan: P) -> Result<Rotated<S>>
+where
+    A: FnOnce() -> Result<Option<Vec<u8>>>,
+    P: FnOnce(&[u8], Option<&[u8]>) -> std::result::Result<(Vec<u8>, S), String>,
+{
+    let data_dir = log
+        .parent()
+        .with_context(|| format!("{} has no parent directory", log.display()))?;
+    let mut skipped = None;
+    let outcome = replace(data_dir, log, wait, |content| {
+        let anchor = anchor()?;
+        let refused = match plan(content, anchor.as_deref()) {
+            Ok((kept, _)) if kept.len() * 2 > content.len() => format!(
+                "only {} of {} bytes would go; rotation waits until at least half can",
+                content.len() - kept.len(),
+                content.len()
+            ),
+            Ok((kept, report)) => {
+                let segment = seal(log, content)?;
+                let sealed = Sealed {
+                    segment,
+                    bytes_before: content.len() as u64,
+                    bytes_after: kept.len() as u64,
+                    salvaged_bytes: 0,
+                    plan: report,
+                };
+                return Ok(Some((kept, sealed)));
+            }
+            Err(reason) => reason,
+        };
+        skipped = Some(refused);
+        Ok(None)
+    })?;
+    Ok(match outcome {
+        Replace::Busy => Rotated::Busy,
+        Replace::Declined => Rotated::Skipped(skipped.unwrap_or_else(|| "no log".into())),
+        Replace::Done {
+            value, salvaged, ..
+        } => Rotated::Done(Sealed {
+            salvaged_bytes: salvaged,
+            ..value
+        }),
+    })
+}
+
+/// Run `attempt` (a rotation under [`Wait::Try`]) again while `busy` says
+/// it found the data directory busy, for up to a quarter second. `None`
+/// when this thread holds the fence of `data_dir`: taking it exclusive
+/// would fail or deadlock.
+///
+/// For rotations an append triggers: that append already succeeded, and
+/// its caller may be a child of a process that holds the fence shared and
+/// waits for it, so waiting outright could deadlock. Fenced operations are
+/// short, so a moment with no holder usually comes soon; otherwise a later
+/// append rotates.
+pub fn retry_while_busy<R>(
+    data_dir: &Path,
+    mut attempt: impl FnMut() -> Result<R>,
+    busy: impl Fn(&R) -> bool,
+) -> Option<Result<R>> {
+    if fence::held_mode(data_dir).is_some() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match attempt() {
+            Ok(r) if busy(&r) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return Some(other),
+        }
+    }
+}
+
+/// Undo this host's unpushed rotations of `log`, `sealed` being their
+/// segments, oldest first, before a merge with a remote that rotated too
+/// (`core::claims`, "Git sync"): the log becomes those segments followed
+/// by its current content, which folds the same for every build (each
+/// segment's kept lines re-appended after the lines they were copied from
+/// change nothing), and the segments are deleted. They were never pushed,
+/// so no other host has them.
+pub fn undo_rotations(log: &Path, sealed: &[PathBuf]) -> Result<()> {
+    let data_dir = log
+        .parent()
+        .with_context(|| format!("{} has no parent directory", log.display()))?;
+    // Held across the rewrite and the removals below (re-entrant: `sync
+    // pull` already holds it).
+    let _fence = fence::exclusive_in(data_dir)?;
+    let outcome = replace(data_dir, log, Wait::Block, |content| {
+        let mut out = Vec::new();
+        for segment in sealed {
+            let bytes = fs::read(segment)
+                .with_context(|| format!("Failed to read {}", segment.display()))?;
+            out.extend_from_slice(&bytes);
+            if out.last().is_some_and(|&b| b != b'\n') {
+                out.push(b'\n');
+            }
+        }
+        out.extend_from_slice(content);
+        Ok(Some((out, ())))
+    })?;
+    if matches!(outcome, Replace::Declined) {
+        // No log at all: the segments are the whole history.
+        let mut out = Vec::new();
+        for segment in sealed {
+            out.extend(fs::read(segment)?);
+        }
+        fs::write(log, out)?;
+    }
+    for segment in sealed {
+        fs::remove_file(segment)
+            .with_context(|| format!("Failed to remove {}", segment.display()))?;
+    }
+    fsync_parent_dir(log)?;
+    Ok(())
 }
 
 #[cfg(test)]

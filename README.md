@@ -491,4 +491,8 @@ rite doctor
 # Machine-readable diagnostics
 rite --format json doctor
 rite --format toon doctor
+
+# Quarantine torn or junk log lines (dry run, then apply)
+rite doctor --repair
+rite doctor --repair --yes
 ```

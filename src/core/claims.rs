@@ -65,6 +65,11 @@
 //!   show what it could read. [`read_for_display`] does that; the storage
 //!   layer has already warned on stderr about every unreadable line.
 //!
+//! A torn fragment that a later append terminated (bn-1lt3) is not exempt.
+//! After the fact it cannot be told apart from a bit-flipped record, and it
+//! may be the stake a decision needs. The way out is `rite doctor --repair`,
+//! which quarantines it (see [`crate::storage::quarantine`]).
+//!
 //! # Compaction
 //!
 //! Log segments and snapshots (bn-2ozh) rely on these, both checked by the
@@ -269,7 +274,7 @@ impl std::error::Error for DamagedLog {}
 
 fn refuse(path: &Path, damage: DamagedLog) -> anyhow::Error {
     anyhow::anyhow!(
-        "{} has {damage}; refusing to decide from a damaged claims log. Inspect with `rite doctor`, repair the file, then retry.",
+        "{} has {damage}; refusing to decide from a damaged claims log. Inspect with `rite doctor`, quarantine torn or junk lines with `rite doctor --repair --yes`, then retry.",
         path.display()
     )
 }

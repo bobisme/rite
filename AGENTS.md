@@ -70,8 +70,8 @@ All commands support `--agent <name>` (or `RITE_AGENT` env var), `--format toon|
 `2` is not `1`: it means rite could not tell, not that someone else has it.
 `claims check` is a safety gate, so it fails closed on a read error rather
 than reporting "safe" — treat a damaged record as a possible holder too, run
-`rite doctor`, repair the file, then retry rather than proceeding as if the
-path were free.
+`rite doctor`, repair the log (see [Repairing a Damaged Log](#repairing-a-damaged-log)),
+then retry rather than proceeding as if the path were free.
 
 #### What a claim covers
 
@@ -149,9 +149,35 @@ genuinely can overlap, so the message claim is what makes the overlap safe.
 | `telegram` | `rite telegram` — run Telegram bridge |
 | `ui` | `rite ui [-c channel]` — terminal UI |
 | `init` | `rite init` — create data directory |
-| `doctor` | `rite doctor` — check environment health |
+| `doctor` | `rite doctor [--repair [--yes] [--log <log>]...]` — check environment health; quarantine damaged log lines |
 | `generate-name` | `rite generate-name` — random kebab-case name |
 | `whoami` | `rite whoami` |
+
+### Repairing a Damaged Log
+
+A crash mid-append leaves a torn line in a log. Every claim and session
+decision refuses to run while `claims.jsonl` or `local/sessions.jsonl` has a
+line it cannot read, so one torn line stops claim coordination until it is
+removed. `rite doctor` lists every damaged line in every log with its byte
+offset, a preview and a class: `torn_fragment`, `junk`, a fragment glued to an
+intact record, or `possibly_newer`.
+
+```bash
+rite doctor --repair                      # dry run: what would be removed
+rite doctor --repair --yes                # apply
+rite doctor --repair --yes --log claims.jsonl
+```
+
+The repair holds the data-directory fence exclusive, moves each torn or junk
+line verbatim to `local/quarantine/<log>.quarantine.jsonl` (with its offset and
+`removed_at`), and rewrites the log without it. Every other line stays byte for
+byte. **This is the only sanctioned non-append rewrite of a log**; never edit a
+log by hand while rite runs. A line that parses as JSON with the record's key
+fields but not as the record may come from a newer rite: it is refused, never
+removed, and the command exits 1. Upgrade rite or inspect it. In a synced store
+the rewritten log is committed like any write; the quarantine stays on this
+host (`local/` never syncs). After repairing a channel, run
+`rite index rebuild`.
 
 ### Attachments
 

@@ -2,6 +2,7 @@ pub mod agent_state;
 pub mod fence;
 pub mod jsonl;
 pub mod locked_json;
+pub mod quarantine;
 pub mod state;
 pub mod watch;
 

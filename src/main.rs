@@ -60,7 +60,7 @@ fn main() -> Result<()> {
     // (init creates it explicitly; generate-name, doctor, and tldr don't require it)
     if !matches!(
         cli.command,
-        Commands::GenerateName | Commands::Init | Commands::Doctor | Commands::Tldr
+        Commands::GenerateName | Commands::Init | Commands::Doctor { .. } | Commands::Tldr
     ) {
         ensure_data_dir()?;
 
@@ -78,7 +78,12 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Init => cli::init::run(),
 
-        Commands::Doctor => cli::doctor::run(format),
+        Commands::Doctor { repair: false, .. } => cli::doctor::run(format),
+        Commands::Doctor {
+            repair: true,
+            yes,
+            logs,
+        } => cli::log_repair::run(format, yes, &logs),
 
         Commands::GenerateName => {
             cli::names::run();

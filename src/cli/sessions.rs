@@ -99,7 +99,7 @@ fn ensure_readable(issues: &ScanIssues) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "{} has {} unreadable record(s) and {} damaged field(s); refusing to change session state. Inspect with rite doctor, repair the file, then retry.",
+        "{} has {} unreadable record(s) and {} damaged field(s); refusing to change session state. Inspect with rite doctor, quarantine torn or junk lines with rite doctor --repair --yes, then retry.",
         sessions_path().display(),
         issues.skipped.len(),
         issues.damaged.len()

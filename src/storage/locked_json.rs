@@ -306,7 +306,7 @@ where
 /// within the same process/nanosecond (an atomic sequence number) — so two
 /// writers that crash mid-write, even under version skew, never collide on
 /// the same temp file.
-fn unique_tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -370,7 +370,7 @@ fn write_atomic<T: Serialize>(path: &Path, value: &T, mode: Option<u32>) -> Resu
 /// Fsync the parent directory of `path` so a preceding rename into it is
 /// durable, not just visible.
 #[cfg(unix)]
-fn fsync_parent_dir(path: &Path) -> Result<()> {
+pub(crate) fn fsync_parent_dir(path: &Path) -> Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     let parent = match parent {
         Some(p) => p,
@@ -387,7 +387,7 @@ fn fsync_parent_dir(path: &Path) -> Result<()> {
 /// rename is still atomic there, it's only the extra durability-of-the-
 /// rename-itself guarantee that's skipped.
 #[cfg(not(unix))]
-fn fsync_parent_dir(_path: &Path) -> Result<()> {
+pub(crate) fn fsync_parent_dir(_path: &Path) -> Result<()> {
     Ok(())
 }
 

@@ -722,7 +722,7 @@ pub const EXIT_READ_ERROR: i32 = 2;
 /// unreadable.
 fn unreadable_claims_log(problem: &str, checked_path: &str, format: OutputFormat) -> ! {
     let human = format!(
-        "{problem}; cannot confirm {checked_path} is unclaimed. Inspect with `rite doctor`, repair the file, then retry."
+        "{problem}; cannot confirm {checked_path} is unclaimed. Inspect with `rite doctor`, quarantine torn or junk lines with `rite doctor --repair --yes`, then retry."
     );
     match format {
         OutputFormat::Json => {

@@ -13,6 +13,7 @@ pub mod hooks;
 pub mod inbox;
 pub mod index;
 pub mod init;
+pub mod log_repair;
 pub mod mark_read;
 pub mod mentions;
 pub mod messages;
@@ -84,7 +85,23 @@ pub enum Commands {
     Init,
 
     /// Check environment health and configuration
-    Doctor,
+    Doctor {
+        /// Quarantine damaged log lines (torn fragments, junk) into
+        /// local/quarantine/ and rewrite each log without them. A dry run
+        /// unless --yes is given. Lines that may come from a newer rite are
+        /// never removed.
+        #[arg(long)]
+        repair: bool,
+
+        /// With --repair: apply the repair instead of printing what it would do
+        #[arg(long, requires = "repair")]
+        yes: bool,
+
+        /// With --repair: only this log, relative to the data directory
+        /// (e.g. claims.jsonl, channels/general.jsonl). Repeatable.
+        #[arg(long = "log", value_name = "LOG", requires = "repair")]
+        logs: Vec<String>,
+    },
 
     /// Generate a random agent name (kebab-case)
     GenerateName,

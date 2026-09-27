@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::OutputFormat;
+use crate::cli::log_repair::{self, DamagedLineReport, LineAction};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern;
 use crate::core::hook::{Hook, HookCondition};
@@ -115,6 +116,10 @@ pub struct DoctorReport {
     /// Details of the dropped field values (all of them, for machine consumers).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub damaged_fields: Vec<DamagedFieldRecord>,
+    /// Every damaged line in every log, classified, with what
+    /// `rite doctor --repair` would do with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub damaged_lines: Vec<DamagedLineReport>,
 }
 
 impl DoctorReport {
@@ -129,6 +134,7 @@ impl DoctorReport {
             skipped_records: Vec::new(),
             damaged_field_count: 0,
             damaged_fields: Vec::new(),
+            damaged_lines: Vec::new(),
         }
     }
 
@@ -176,6 +182,9 @@ pub fn run(format: OutputFormat) -> Result<()> {
 
     // Check 9: JSONL records this build cannot read (mixed-version sync)
     check_record_readability(&mut report);
+
+    // Check 9b: damaged lines per log, and whether --repair can remove them
+    check_damaged_lines(&mut report);
 
     // Check 10: hooks that cannot possibly run (dead cwd, missing command)
     check_hooks_runnable(&mut report);
@@ -569,6 +578,76 @@ fn check_record_readability(report: &mut DoctorReport) {
         name: "record_readability".to_string(),
         status: CheckStatus::Warn,
         message: format!("Across {} file(s): {}", files.len(), parts.join("; and ")),
+        suggestion: Some(suggestion),
+    });
+}
+
+/// Report every damaged line in every log (channels, claims, statuses,
+/// hooks, the hook queue and audit, and host-local sessions) with its byte
+/// offset, a preview and a classification, and say whether
+/// `rite doctor --repair` can remove it.
+///
+/// This matters most for `claims.jsonl` and `local/sessions.jsonl`: every
+/// claim and session decision refuses to run while either has a damaged
+/// line, so one crash mid-append stops claim coordination until the line is
+/// quarantined (see [`crate::storage::quarantine`]).
+fn check_damaged_lines(report: &mut DoctorReport) {
+    let (lines, logs_scanned, errors) = log_repair::scan_all(&data_dir());
+    report.damaged_lines = lines;
+
+    if !errors.is_empty() {
+        report.add(Check {
+            name: "damaged_lines".to_string(),
+            status: CheckStatus::Warn,
+            message: format!("Could not scan some logs: {}", errors.join("; ")),
+            suggestion: Some(format!("Check permissions on {}", data_dir().display())),
+        });
+        return;
+    }
+
+    let lines = &report.damaged_lines;
+    if lines.is_empty() {
+        report.add(Check {
+            name: "damaged_lines".to_string(),
+            status: CheckStatus::Pass,
+            message: format!("No damaged lines across {} log(s)", logs_scanned),
+            suggestion: None,
+        });
+        return;
+    }
+
+    let refused = lines
+        .iter()
+        .filter(|l| l.action == LineAction::Refuse)
+        .count();
+    let removable = lines.len() - refused;
+    let mut suggestion = String::new();
+    if removable > 0 {
+        suggestion.push_str(&format!(
+            "{removable} line(s) are torn fragments or junk: preview with `rite doctor --repair`, \
+             then apply with `rite doctor --repair --yes` (lines are moved to local/quarantine/, \
+             not deleted)."
+        ));
+    }
+    if refused > 0 {
+        if !suggestion.is_empty() {
+            suggestion.push(' ');
+        }
+        suggestion.push_str(&format!(
+            "{refused} line(s) look like records from a newer rite (or real records with a \
+             damaged value) and will not be removed: upgrade this install (cargo install rite), \
+             or inspect them by hand."
+        ));
+    }
+
+    report.add(Check {
+        name: "damaged_lines".to_string(),
+        status: CheckStatus::Warn,
+        message: format!(
+            "{} damaged line(s): {}",
+            lines.len(),
+            detail_of(lines.iter().map(DamagedLineReport::describe), lines.len())
+        ),
         suggestion: Some(suggestion),
     });
 }

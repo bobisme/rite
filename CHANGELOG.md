@@ -5,6 +5,27 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **`rite doctor --repair` removes a damaged log line safely** (bn-1qe6).
+  A decision about claims or sessions refuses to run while the log has a
+  line it cannot read. A crash mid-append leaves such a line, so claim
+  coordination stopped until someone edited `claims.jsonl` by hand. Now:
+  - `rite doctor` lists every damaged line in every log (channels, claims,
+    statuses, hooks, hook queue and audit, sessions) with its byte offset, a
+    preview and a class: torn fragment, junk, fragment glued to a record, or
+    possibly newer format. The JSON report has them in `damaged_lines`.
+  - `rite doctor --repair` prints what it would do. With `--yes` it holds
+    the data-directory fence exclusive, moves each torn or junk line
+    verbatim to `local/quarantine/<log>.quarantine.jsonl`, and rewrites the
+    log without it. Every other line stays byte for byte. A glued fragment
+    is removed and its record stays. `--log <log>` limits the repair.
+  - A line that parses as JSON with the record's key fields may be a record
+    from a newer rite. It is never removed; the command exits 1.
+  - In a synced store the rewritten log is committed. The quarantine is not:
+    `local/` never syncs.
+  - The claims and sessions damage errors now name `rite doctor --repair`.
+
 ### Changed
 
 - **`rite ui` and Telegram messages now have the same effects as

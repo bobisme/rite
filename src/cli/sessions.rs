@@ -228,6 +228,30 @@ fn owned_by(claim: &FileClaim, attachment: Ulid) -> bool {
     claim.owner.as_deref() == Some(attachment.to_string().as_str())
 }
 
+/// The sessions log as it is now, for a decision made under the claims lock
+/// (claims-then-sessions, the established order). `None` when it cannot be
+/// read cleanly: callers fail closed.
+fn sessions_under_claims_lock() -> Option<Vec<SessionRecord>> {
+    match load_state_reporting() {
+        Ok((state, issues)) if issues.is_empty() => Some(state),
+        _ => None,
+    }
+}
+
+/// Whether `attachment` still reserves its agent right now: attached, or
+/// pending inside its window. Read under the claims lock by every write that
+/// grants an attachment occupancy, so a decision made from an earlier
+/// snapshot of the sessions log cannot hand the identity to an attachment
+/// that has since been retired or replaced (bn-1x8x).
+fn still_reserved(attachment: Ulid) -> bool {
+    sessions_under_claims_lock().is_some_and(|state| {
+        state.iter().any(|r| {
+            r.attachment_id == attachment
+                && (r.is_attached() || (r.is_pending() && !r.is_abandoned()))
+        })
+    })
+}
+
 /// Release `claim_id` only if it is still active and still owned by
 /// `attachment`, under the claims lock. Returns whether a release was written.
 fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
@@ -252,9 +276,11 @@ fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
 
 /// Move ownership of `claim_id` from attachment `from` to attachment `to`,
 /// keeping its remaining TTL, only if it is still the sole unexpired holder
-/// of `pattern` and still owned by `from`. Used when a replacement fails or
-/// is abandoned after the claim already changed hands, so the live
-/// predecessor never loses occupancy. Returns whether it was written.
+/// of `pattern` and still owned by `from`, and, in the sessions log read
+/// under the same lock, `to` is attached and `from` is not. Used when a
+/// replacement fails or is abandoned after the claim already changed hands,
+/// so the live predecessor never loses occupancy. Returns whether it was
+/// written.
 fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool> {
     let claims = latest_claims()?;
     let Some(claim) = claims.get(&claim_id) else {
@@ -267,9 +293,22 @@ fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool
         .extend(ttl_remaining(claim))
         .with_owner(to.to_string());
     handback.agent = occupancy_principal(to);
+    // The caller decided from a sessions snapshot that `from` is finished
+    // and `to` is live. Both can have changed since: a successor that looked
+    // abandoned in the snapshot may have committed. Re-check them here,
+    // under the claims lock, so a committed attachment never loses its claim
+    // to the one it replaced.
     let written = append_claim_if(&handback, |latest| {
         holder_of(pattern, latest, Utc::now())
             .is_some_and(|h| h.id == claim_id && owned_by(&h, from))
+            && sessions_under_claims_lock().is_some_and(|state| {
+                let attached = |id: Ulid| {
+                    state
+                        .iter()
+                        .any(|r| r.attachment_id == id && r.is_attached())
+                };
+                attached(to) && !attached(from)
+            })
     })?;
     if written {
         auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
@@ -299,6 +338,12 @@ enum Occupancy {
 /// 2. otherwise stake, only if nobody holds the pattern;
 /// 3. otherwise report the holder as an error: another agent, another
 ///    attachment, or an ownerless claim of the same agent.
+///
+/// Both writes also require `attachment` to be reserved in the sessions log
+/// as read inside the claims lock (`still_reserved`). The caller's own
+/// check is older: without this, `renew` could re-stake a lapsed claim for
+/// an attachment that was replaced and retired after it looked (found by
+/// the model in `tests/session_model.rs`).
 ///
 /// A lapsed claim is never revived over a newer holder, two live claims for
 /// one pattern cannot be created, and an attachment that was replaced can
@@ -336,6 +381,7 @@ fn occupy(
     extended.event = ClaimEvent::Extended;
     if append_claim_if(&extended, |latest| {
         holder_of(pattern, latest, Utc::now()).is_some_and(|h| entitled(&h))
+            && still_reserved(attachment)
     })? {
         auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Extended(extended));
@@ -350,14 +396,23 @@ fn occupy(
     .with_owner(attachment.to_string());
     created.id = claim_id;
     if append_claim_if(&created, |latest| {
-        holder_of(pattern, latest, Utc::now()).is_none()
+        holder_of(pattern, latest, Utc::now()).is_none() && still_reserved(attachment)
     })? {
         auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Staked(created));
     }
 
-    // Neither predicate held: someone holds it. Report who. A holder that
-    // vanishes between the failed appends and this read is a benign retry.
+    // Neither predicate held. The attachment may have been retired or
+    // replaced since the caller last read the sessions log; otherwise
+    // someone holds the pattern. Report which. A holder that vanishes
+    // between the failed appends and this read is a benign retry.
+    if !still_reserved(attachment) {
+        bail!(
+            "attachment {} is no longer reserved (retired, replaced, or its window lapsed); it cannot hold {}",
+            attachment,
+            pattern
+        );
+    }
     match holder_of(pattern, &latest_claims()?, Utc::now()) {
         Some(held) if held.owner.is_some() || held.agent.eq_ignore_ascii_case(agent) => {
             match &held.owner {

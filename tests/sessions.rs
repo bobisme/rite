@@ -2115,3 +2115,243 @@ fn replace_cannot_name_another_agents_attachment() {
         "beta holds nothing: {claims:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Counterexamples from the Stateright model (tests/session_model.rs,
+// bn-1x8x), replayed against the real binary.
+//
+// Each test pauses a real `rite sessions renew` at a chosen step by holding
+// `claims.jsonl`'s exclusive lock from the test process: the child's next
+// read of the claims log takes the shared lock and blocks there. While it is
+// parked, the test plays the other process by appending exactly the records
+// that process would write (`attach --replace`), holding the claims lock as
+// `commit_fenced` does. Then it lets the child go.
+
+// Linux only: a child is known to be parked on the flock by reading
+// `/proc/<pid>/wchan`.
+#[cfg(target_os = "linux")]
+mod model_counterexamples {
+    use super::*;
+    use fs2::FileExt;
+    use rite::core::claim::{ClaimEvent, FileClaim};
+    use rite::core::session::{SessionKind, SessionRecord};
+    use rite::storage::jsonl::{append_record, read_records};
+    use std::io::Write;
+    use ulid::Ulid;
+
+    fn sessions_file(project: &TestProject) -> std::path::PathBuf {
+        project.data_path().join("local").join("sessions.jsonl")
+    }
+
+    fn claims_file(project: &TestProject) -> std::path::PathBuf {
+        project.data_path().join("claims.jsonl")
+    }
+
+    /// Attach `agent` for real; returns (attachment id, claim id).
+    fn attach(project: &mut TestProject, agent: &str, session: &str) -> (Ulid, Ulid) {
+        let out = project.agent(agent).run(&[
+            "sessions",
+            "attach",
+            "--harness",
+            "codex",
+            "--session",
+            session,
+            "--ttl",
+            "600",
+            "--format",
+            "json",
+        ]);
+        out.assert_success();
+        let v = json(&out);
+        (
+            v["attachment_id"].as_str().unwrap().parse().unwrap(),
+            v["claim"]["id"].as_str().unwrap().parse().unwrap(),
+        )
+    }
+
+    /// The exclusive lock on `claims.jsonl`, plus the handle to append
+    /// through while holding it.
+    fn lock_claims(project: &TestProject) -> std::fs::File {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(claims_file(project))
+            .unwrap();
+        f.lock_exclusive().unwrap();
+        f
+    }
+
+    fn append_locked(file: &mut std::fs::File, claim: &FileClaim) {
+        writeln!(file, "{}", serde_json::to_string(claim).unwrap()).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    /// The claim record `occupy` writes when `--replace` re-tags `claim_id`
+    /// to `owner`.
+    fn retag(agent: &str, claim_id: Ulid, owner: Ulid, ttl_secs: u64) -> FileClaim {
+        let mut c = FileClaim::with_message(
+            format!("session:{owner}"),
+            vec![format!("agent://{agent}")],
+            ttl_secs,
+            Some("live harness session".to_string()),
+        )
+        .with_owner(owner.to_string());
+        c.id = claim_id;
+        c.event = ClaimEvent::Extended;
+        c
+    }
+
+    fn spawn_renew(project: &TestProject, attachment: Ulid) -> std::process::Child {
+        std::process::Command::new(common::rite_bin())
+            .args([
+                "sessions",
+                "renew",
+                "--attachment",
+                &attachment.to_string(),
+                "--ttl",
+                "600",
+            ])
+            .env("RITE_DATA_DIR", project.data_path())
+            .env_remove("RITE_AGENT")
+            .current_dir(project.work_dir())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn rite")
+    }
+
+    /// Wait until `child` sleeps in a file-lock wait: it has reached its
+    /// first read of the locked claims log.
+    fn wait_until_parked_on_lock(child: &std::process::Child) {
+        let wchan = format!("/proc/{}/wchan", child.id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&wchan).is_ok_and(|w| w.contains("lock")) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("rite never blocked on the claims lock");
+    }
+
+    /// Latest record per claim id.
+    fn latest_claim(project: &TestProject, id: Ulid) -> FileClaim {
+        let all: Vec<FileClaim> = read_records(&claims_file(project)).unwrap();
+        all.into_iter().rev().find(|c| c.id == id).unwrap()
+    }
+
+    /// Counterexample 1 (model: `HandBackTrustsSnapshot`).
+    ///
+    /// `reconcile` decides that a successor reservation is abandoned from a
+    /// sessions snapshot taken while it was still pending, evaluates the
+    /// deadline later, and hands the claim back to the predecessor with
+    /// `hand_back`, whose predicate checks only the claims log. If the
+    /// successor committed in between, a live, committed attachment loses
+    /// `agent://<name>` to the attachment it replaced.
+    ///
+    /// Trace: P attached | S = `attach --replace P` reserves and re-tags
+    /// the claim to S | a `renew` of P runs `reconcile`, snapshots the
+    /// sessions log (S pending) and parks on the claims lock while retiring
+    /// an older abandoned reservation | S commits | S's pending deadline
+    /// passes | reconcile resumes, sees S "abandoned" in its snapshot, and
+    /// re-tags the claim to P.
+    #[test]
+    fn reconcile_does_not_hand_a_committed_successors_claim_back() {
+        let mut project = TestProject::with_name("sessions-model-cx1");
+        let (p, claim) = attach(&mut project, "alpha", "sid-p");
+
+        // An older `attach --replace P` that crashed after reserving: it only
+        // gives reconcile a reason to touch the claims log before it reaches
+        // S, which is where this test parks it.
+        let mut decoy =
+            SessionRecord::attaching("alpha", "codex", "sid-d", SessionKind::Push, Ulid::new())
+                .replacing(p);
+        decoy.ts = chrono::Utc::now() - chrono::Duration::seconds(120);
+        append_record(&sessions_file(&project), &decoy).unwrap();
+
+        // S: reserved (window 2s) and holding the re-tagged claim.
+        let s = SessionRecord::attaching("alpha", "codex", "sid-s", SessionKind::Push, claim)
+            .replacing(p)
+            .with_pending_window(2);
+        append_record(&sessions_file(&project), &s).unwrap();
+        append_record(
+            &claims_file(&project),
+            &retag("alpha", claim, s.attachment_id, 600),
+        )
+        .unwrap();
+
+        let lock = lock_claims(&project);
+        let child = spawn_renew(&project, p);
+        wait_until_parked_on_lock(&child);
+        // S commits, fenced by the claims lock this test holds.
+        append_record(&sessions_file(&project), &s.committed()).unwrap();
+        std::thread::sleep(Duration::from_millis(2600));
+        drop(lock);
+        let _ = child.wait_with_output().unwrap();
+
+        let c = latest_claim(&project, claim);
+        assert!(
+            c.active
+                && c.expires_at > chrono::Utc::now()
+                && c.owner.as_deref() == Some(s.attachment_id.to_string().as_str()),
+            "the committed successor lost its claim: {c:?}"
+        );
+    }
+
+    /// Counterexample 2 (model: `OccupyTrustsSnapshot`).
+    ///
+    /// `renew` checks that its attachment is attached, then `occupy` re-stakes
+    /// a lapsed claim checking only the claims log. If the attachment was
+    /// replaced and retired in between and the successor's claim lapsed,
+    /// the retired attachment is granted `agent://<name>` again until renew's
+    /// after-check releases it; its channel server can deliver meanwhile.
+    ///
+    /// Trace: P attached | a `renew` of P sees P attached, runs reconcile,
+    /// and parks on the claims lock | S replaces P (re-tag, commit, retire
+    /// P) | S's claim lapses | renew resumes: nobody holds the pattern, so
+    /// it stakes the claim for the retired P.
+    #[test]
+    fn renew_never_grants_occupancy_to_a_retired_attachment() {
+        let mut project = TestProject::with_name("sessions-model-cx2");
+        let (p, claim) = attach(&mut project, "alpha", "sid-p");
+        let p_record = {
+            let all: Vec<SessionRecord> = read_records(&sessions_file(&project)).unwrap();
+            all.into_iter()
+                .rev()
+                .find(|r| r.attachment_id == p)
+                .unwrap()
+        };
+
+        let mut lock = lock_claims(&project);
+        let child = spawn_renew(&project, p);
+        wait_until_parked_on_lock(&child);
+
+        // S replaces P while renew is parked: exactly what `attach --replace`
+        // writes, with a claim TTL that lapses before renew resumes.
+        let s = SessionRecord::attaching("alpha", "codex", "sid-s", SessionKind::Push, claim)
+            .replacing(p);
+        append_record(&sessions_file(&project), &s).unwrap();
+        append_locked(&mut lock, &retag("alpha", claim, s.attachment_id, 1));
+        append_record(&sessions_file(&project), &s.committed()).unwrap();
+        append_record(&sessions_file(&project), &p_record.detached(None)).unwrap();
+        // Records from here on are what renew writes. (A plain read would
+        // take the shared lock this test holds.)
+        let marker = std::fs::read_to_string(claims_file(&project))
+            .unwrap()
+            .lines()
+            .count();
+        std::thread::sleep(Duration::from_millis(1600));
+        drop(lock);
+        let _ = child.wait_with_output().unwrap();
+
+        let after: Vec<FileClaim> = read_records(&claims_file(&project)).unwrap();
+        let granted: Vec<&FileClaim> = after[marker..]
+            .iter()
+            .filter(|c| c.active && c.owner.as_deref() == Some(p.to_string().as_str()))
+            .collect();
+        assert!(
+            granted.is_empty(),
+            "a retired attachment was granted occupancy: {granted:?}"
+        );
+    }
+}

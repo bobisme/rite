@@ -19,13 +19,19 @@
 //! 2. **Steady state.** The existing file-tail loop, with
 //!    `msg.parent_id() == Some(target)` added to the predicate.
 //!
-//! The halves are ordered so they overlap rather than abut. Channel offsets are
-//! snapshotted and the watcher is armed *first*, at instant A; the index query
+//! The halves are ordered so they overlap rather than abut. Each channel's
+//! follower is seeded at its end of file and the watcher is armed *first*, at
+//! instant A; the index query
 //! runs after that, at instant B >= A. The tail loop therefore covers
 //! everything appended after A, the index query covers everything on disk at B,
 //! and A <= B leaves no interval uncovered. Anything written in [A, B] is seen
 //! by both halves, so ids reported by the startup half are recorded in a
 //! `seen` set and skipped by the tail loop: caught once, never twice.
+//!
+//! The tail loop follows each channel with a
+//! [`ChannelFollower`](crate::core::follow::ChannelFollower), not a raw byte
+//! offset, so lines a sync merge inserts before the old end of file are still
+//! seen, and nothing is offered twice (bn-10ov).
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
@@ -37,8 +43,9 @@ use std::time::{Duration, Instant};
 use ulid::Ulid;
 
 use crate::cli::OutputFormat;
+use crate::core::follow::ChannelFollower;
 use crate::core::identity::resolve_agent;
-use crate::core::message::{Message, MessageMeta, read_messages_from_offset};
+use crate::core::message::{Message, MessageMeta};
 use crate::core::project::channels_dir;
 use crate::index::IndexSyncer;
 use crate::storage::jsonl::read_records;
@@ -143,8 +150,8 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
         std::fs::create_dir_all(&channels_path)?;
     }
 
-    // Track current file offsets for all channels we're watching
-    let mut channel_offsets = collect_channel_offsets(&channels_path, watch_channels.as_deref())?;
+    // Start following every channel we're watching at its current end
+    let mut followers = collect_channel_followers(&channels_path, watch_channels.as_deref())?;
 
     // Set up file watcher
     let (_watcher, rx) =
@@ -215,7 +222,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
 
     // --- startup half -------------------------------------------------------
     //
-    // Runs strictly after the offset snapshot and the watcher above, so the two
+    // Runs strictly after the follower snapshot and the watcher above, so the two
     // halves overlap instead of leaving a hole. See the module docs.
     let mut seen: HashSet<Ulid> = HashSet::new();
 
@@ -316,14 +323,14 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
             }
 
             let channel_path = channels_path.join(format!("{}.jsonl", channel_name));
-            let offset = channel_offsets.get(&channel_name).copied().unwrap_or(0);
 
-            // Read new messages
-            let (new_messages, new_offset): (Vec<Message>, u64) =
-                read_messages_from_offset(&channel_path, offset)?;
-
-            // Update offset
-            channel_offsets.insert(channel_name.clone(), new_offset);
+            // Read new messages. A channel that appeared since startup is
+            // read from its start.
+            let new_messages = followers
+                .entry(channel_name.clone())
+                .or_default()
+                .poll(&channel_path)?
+                .messages;
 
             // Check each message
             for msg in new_messages {
@@ -333,7 +340,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
                 }
 
                 // Already offered by the startup half. Only reachable for a
-                // reply written in the overlap window between the offset
+                // reply written in the overlap window between the follower
                 // snapshot and the index query, and only when that reply failed
                 // the filters — but the guard is unconditional so no message can
                 // ever be reported twice.
@@ -573,11 +580,14 @@ fn channel_files(filter: Option<&[&str]>) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-fn collect_channel_offsets(
+/// A follower for every channel to watch: existing ones start at their end,
+/// and a named channel that does not exist yet starts empty, so its first
+/// message is not missed.
+fn collect_channel_followers(
     channels_path: &Path,
     filter_channels: Option<&[&str]>,
-) -> Result<std::collections::HashMap<String, u64>> {
-    let mut offsets = std::collections::HashMap::new();
+) -> Result<std::collections::HashMap<String, ChannelFollower>> {
+    let mut followers = std::collections::HashMap::new();
 
     if let Ok(entries) = std::fs::read_dir(channels_path) {
         for entry in entries.filter_map(|e| e.ok()) {
@@ -592,20 +602,21 @@ fn collect_channel_offsets(
                     continue;
                 }
 
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                offsets.insert(name.to_string(), size);
+                let (follower, _) = ChannelFollower::at_end(&path)
+                    .with_context(|| format!("Failed to read #{name}"))?;
+                followers.insert(name.to_string(), follower);
             }
         }
     }
 
-    // If filtering to channels that don't exist yet, add them with offset 0
+    // If filtering to channels that don't exist yet, follow them from the start
     if let Some(filters) = filter_channels {
         for filter in filters {
-            offsets.entry(filter.to_string()).or_insert(0);
+            followers.entry(filter.to_string()).or_default();
         }
     }
 
-    Ok(offsets)
+    Ok(followers)
 }
 
 fn is_mention_for_agent(msg: &Message, agent: Option<&str>) -> bool {
@@ -701,47 +712,48 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_collect_channel_offsets_filtered() {
-        // This test only tests the offset collection logic, not the full wait
+    fn test_collect_channel_followers_filtered() {
+        // This test only tests the follower collection logic, not the full wait
         let temp = TempDir::new().unwrap();
         std::fs::create_dir_all(temp.path()).unwrap();
         std::fs::write(temp.path().join("general.jsonl"), "{}\n").unwrap();
         std::fs::write(temp.path().join("backend.jsonl"), "{}\n").unwrap();
 
-        let offsets = collect_channel_offsets(temp.path(), Some(&["backend"])).unwrap();
+        let followers = collect_channel_followers(temp.path(), Some(&["backend"])).unwrap();
 
         // Should only have backend
-        assert_eq!(offsets.len(), 1);
-        assert!(offsets.contains_key("backend"));
+        assert_eq!(followers.len(), 1);
+        assert!(followers.contains_key("backend"));
     }
 
     #[test]
-    fn test_collect_channel_offsets_multiple() {
+    fn test_collect_channel_followers_multiple() {
         let temp = TempDir::new().unwrap();
         std::fs::create_dir_all(temp.path()).unwrap();
         std::fs::write(temp.path().join("general.jsonl"), "{}\n").unwrap();
         std::fs::write(temp.path().join("backend.jsonl"), "{}\n").unwrap();
         std::fs::write(temp.path().join("frontend.jsonl"), "{}\n").unwrap();
 
-        let offsets = collect_channel_offsets(temp.path(), Some(&["backend", "frontend"])).unwrap();
+        let followers =
+            collect_channel_followers(temp.path(), Some(&["backend", "frontend"])).unwrap();
 
-        assert_eq!(offsets.len(), 2);
-        assert!(offsets.contains_key("backend"));
-        assert!(offsets.contains_key("frontend"));
+        assert_eq!(followers.len(), 2);
+        assert!(followers.contains_key("backend"));
+        assert!(followers.contains_key("frontend"));
     }
 
     #[test]
-    fn test_collect_channel_offsets_all() {
+    fn test_collect_channel_followers_all() {
         let temp = TempDir::new().unwrap();
         std::fs::create_dir_all(temp.path()).unwrap();
         std::fs::write(temp.path().join("general.jsonl"), "{}\n").unwrap();
         std::fs::write(temp.path().join("backend.jsonl"), "{}\n").unwrap();
 
-        let offsets = collect_channel_offsets(temp.path(), None).unwrap();
+        let followers = collect_channel_followers(temp.path(), None).unwrap();
 
-        assert_eq!(offsets.len(), 2);
-        assert!(offsets.contains_key("general"));
-        assert!(offsets.contains_key("backend"));
+        assert_eq!(followers.len(), 2);
+        assert!(followers.contains_key("general"));
+        assert!(followers.contains_key("backend"));
     }
 
     fn test_message(agent: &str, channel: &str, body: &str) -> Message {

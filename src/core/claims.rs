@@ -12,15 +12,56 @@
 //!
 //! # The fold
 //!
-//! [`ClaimSet::fold`] keeps, for each claim id, its latest record in log
-//! order, with one exception, the owner rule below. Claims are kept in order
-//! of their id's *first* appearance, so every query answers in a
-//! deterministic order (the log order of the stakes) rather than a hash
-//! order.
+//! [`ClaimSet::fold`] keeps, for each claim id, its latest record by the
+//! *ordering key* below, with one exception, the owner rule. Claims are kept
+//! in order of their id, so every query answers in a deterministic order
+//! that is the same on every host, whatever order sync left the lines in.
+//! Claim ids are ULIDs minted when the claim is staked, so this is roughly
+//! stake order.
 //!
 //! The fold does not take `now`: it is a pure function of the records.
 //! Expiry is applied by the queries, each of which takes `now` as a
 //! parameter. Nothing in this module reads the clock.
+//!
+//! # Order: timestamp, then event, then file position
+//!
+//! The data directory is a git repository shared between hosts (`rite
+//! sync`). A merge, fast-forward or not, can put a remote host's *older*
+//! lines after this host's newer ones: host A releases a claim, host B had
+//! extended it a minute earlier, and after A pulls, B's extend is the last
+//! line. Folding by file position would resurrect the claim on A, and A and
+//! B could disagree about it (bn-10ov). So records of one id are ordered by
+//! the key `(ts, event rank, file position)`, and the greatest wins:
+//!
+//! 1. **`ts`.** The record's own timestamp. This trusts host clocks. Between
+//!    hosts with skewed clocks, a record written later in real time can
+//!    carry an earlier `ts` and lose. That is still strictly better than
+//!    file order after a merge, which is arbitrary, and records that are
+//!    causally ordered do not depend on the clocks at all: every record
+//!    derived from a folded record (`FileClaim::release`, `extend`,
+//!    `expire`) is stamped strictly after the record it was derived from,
+//!    even on a host whose clock is behind (see `FileClaim::next_ts`). Only
+//!    concurrent writes on different hosts, neither of which saw the other,
+//!    are decided by comparing clocks.
+//! 2. **Event rank**, for records with the same `ts`: created < extended <
+//!    expired < released < unknown. A claim's life on one host runs in that
+//!    order — it is staked, extended while active, then ended, and nothing
+//!    this build writes extends a claim it read as ended — so on a tie the
+//!    record that can only have come later wins. Releasing beats expiring
+//!    because a release is the holder's explicit act; both are inactive, so
+//!    only the reported event differs. An event this build does not know
+//!    ([`ClaimEvent::Unknown`]) ranks above all: a newer rite wrote it after
+//!    reading the claim, and treating it as the latest is the fail-closed
+//!    choice the "Held" rules below already make for it (held until its
+//!    `expires_at`, never forever). A newer build may rank its new event
+//!    differently; the two can then disagree only on an exact `ts` tie.
+//! 3. **File position**, the last tiebreak: of two records with the same
+//!    `ts` and event, the later line wins, as before. Only here does the
+//!    fold still depend on the order sync left the lines in.
+//!
+//! On a log written by one host with a clock that never steps back, the key
+//! order is the file order and the fold is exactly the old "last record
+//! wins".
 //!
 //! # Held: one expiry boundary, plus one unconditional case
 //!
@@ -49,9 +90,15 @@
 //! # Owner: once bound, only replaced, never erased
 //!
 //! [`FileClaim::owner`] binds release and extension authority to one session
-//! attachment. A later record for the same id that has no `owner` inherits
-//! the owner already folded; a later record that names an owner replaces it
-//! (`rite sessions attach --replace` re-tags a claim this way).
+//! attachment. A claim's owner is the one named by its latest record, by the
+//! ordering key, *that names an owner*. So a later (by the key) record for
+//! the same id that has no `owner` inherits the owner, and a later record
+//! that names an owner replaces it (`rite sessions attach --replace` re-tags
+//! a claim this way). "Later" is the key's order, not the file's: after a
+//! merge, a re-tag that sorts after an ownerless record still names the
+//! owner even if its line comes first, and a stale remote record naming an
+//! earlier owner cannot take the claim back by landing at the end of the
+//! file.
 //!
 //! Why inherit: every record this rite writes for an existing id copies the
 //! owner forward (`FileClaim::release`, `extend`) or sets a new one, so the
@@ -86,26 +133,48 @@
 //! # Compaction
 //!
 //! Log segments and snapshots (bn-2ozh) rely on these, both checked by the
-//! proptests below:
+//! proptests below. A claim's folded state depends on exactly two of its
+//! records: the greatest by the key (the *winner*) and the greatest that
+//! names an owner (the *owner record*; the same record when the winner names
+//! one). [`ClaimSet::compacted`] is those records, as written, in log order.
 //!
 //! 1. **Exact.** For any logs `x` and `y`,
-//!    `fold(x ++ y) == fold(fold(x).latest() ++ y)`: same claims, same
-//!    fields, same order. The owner rule composes because an inherited owner
-//!    is written into the folded record, so it is still there to inherit from
-//!    when `y` is folded on top.
-//! 2. **Pruned.** Dropping a claim `c` from `fold(x).latest()` before
-//!    folding `y` on top leaves the held claims at every `t >= t0` (the
-//!    records `active(t)` and `holders(_, t)` yield, compared as sets)
-//!    unchanged when `c` is not held at `t0` (`!is_active(c, t0)`), and
-//!    `c.owner` is `None` or no record of `c.id` in `y` lacks an owner. The
-//!    owner condition is needed because a later ownerless record for `c.id`
-//!    would otherwise inherit an owner the pruned snapshot no longer has.
-//!    Only the *set* is preserved: a pruned id that reappears in `y` moves
-//!    to the end of the order, so where several claims hold one pattern,
-//!    `holder_of` may name a different one of them. Listings that show
-//!    released and expired claims (`claims list --all`) are not preserved.
+//!    `fold(x ++ y) == fold(fold(x).compacted() ++ y)`: same claims, same
+//!    fields, same order. Each of the two records is a maximum under the
+//!    key, a maximum over `x ++ y` is the maximum of the maxima over `x` and
+//!    over `y`, and the compacted records keep their `ts`, their event and
+//!    their relative position, all before `y` as in `x ++ y`. So a record in
+//!    `y` that sorts before `x`'s winner — the stale remote line a merge
+//!    appends — still loses to it.
+//!
+//!    `fold(x).latest()` is **not** enough. It writes the inherited owner
+//!    into the winner, whose key is later than the owner record's, so an
+//!    owner-naming record in `y` whose key falls between the two would lose
+//!    to the snapshot's copy though it beats the original (the test
+//!    `latest_is_not_a_snapshot_when_the_owner_is_inherited`). Under
+//!    file-order folding that could not happen; under the key order it can.
+//! 2. **Pruned.** Dropping a claim `c`'s records from `fold(x).compacted()`
+//!    before folding `y` on top leaves the held claims at every `t >= t0`
+//!    (the records `active(t)`, `holders(_, t)` and `holder_of(_, t)` yield)
+//!    unchanged when all of these hold:
+//!    - `c` is not held at `t0` (`!is_active(c, t0)`);
+//!    - no record of `c.id` in `y` that sorts before `c`'s winner is held at
+//!      `t0`. Such a record loses to the winner in the full log, but with
+//!      the winner pruned it would win. It is exactly the stale line a sync
+//!      merge appends. Every record carries `expires_at`, so a sufficient
+//!      rule for a snapshot is to prune `c` only once `t0` is past the
+//!      winner's `ts` plus the longest TTL any host writes: a record that
+//!      sorts before the winner has an earlier (or equal) `ts`, so it has
+//!      expired by `t0`;
+//!    - `c.owner` is `None`, or every record of `c.id` in `y` names an
+//!      owner. Otherwise a later ownerless record for `c.id` would inherit
+//!      an owner the pruned snapshot no longer has.
+//!
+//!    Claims are ordered by id, so a pruned id that reappears in `y` takes
+//!    its old place and even `holder_of`'s choice among several holders is
+//!    preserved. Listings that show released and expired claims (`claims
+//!    list --all`) are not preserved.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -133,12 +202,52 @@ pub fn is_active(claim: &FileClaim, now: DateTime<Utc>) -> bool {
     (claim.active || unknown) && !is_expired(claim, now)
 }
 
+/// Where `event` sorts among records of one claim with the same `ts`. See
+/// the module docs' "Order" section for why.
+fn event_rank(event: &ClaimEvent) -> u8 {
+    match event {
+        ClaimEvent::Created => 0,
+        ClaimEvent::Extended => 1,
+        ClaimEvent::Expired => 2,
+        ClaimEvent::Released => 3,
+        ClaimEvent::Unknown(_) => 4,
+    }
+}
+
+/// Whether `later_in_file` sorts at or after `earlier_in_file` by the
+/// ordering key `(ts, event rank, file position)`. Both are records of one
+/// claim, and `later_in_file` comes after `earlier_in_file` in the log, so a
+/// tie on `(ts, rank)` goes to it: that is the file-position tiebreak.
+fn supersedes(later_in_file: &FileClaim, earlier_in_file: &FileClaim) -> bool {
+    (later_in_file.ts, event_rank(&later_in_file.event))
+        >= (earlier_in_file.ts, event_rank(&earlier_in_file.event))
+}
+
 /// The latest state of every claim in a claims log.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClaimSet {
-    /// Latest record per id, in order of the id's first appearance.
+    /// Latest record per id, owner resolved, sorted by id.
     claims: Vec<FileClaim>,
-    index: HashMap<Ulid, usize>,
+    /// Per claim (parallel to `claims`): the records its state depends on,
+    /// as written and in log order. See [`ClaimSet::compacted`].
+    kept: Vec<Kept>,
+}
+
+/// The records one claim's folded state depends on.
+#[derive(Debug, Clone, PartialEq)]
+struct Kept {
+    /// The greatest record by the ordering key.
+    winner: FileClaim,
+    /// The greatest record that names an owner, if it is not `winner`, and
+    /// whether it comes before `winner` in the log.
+    owner_record: Option<(FileClaim, bool)>,
+}
+
+/// One claim while folding: the positions in the log of its winner and of
+/// its owner record.
+struct Pending {
+    winner: usize,
+    owner_record: Option<usize>,
 }
 
 /// One pair of colliding patterns: `requested` (asked about) overlaps
@@ -152,34 +261,53 @@ pub struct Conflict<'a> {
 
 impl ClaimSet {
     /// Fold `records` (in log order) into the latest state per claim id,
-    /// applying the owner rule. See the module docs.
+    /// by the ordering key and the owner rule. See the module docs.
     ///
     /// This does not look at damage. A decision must use
     /// [`ClaimSet::from_log`]; this is for input known to be complete, or
     /// for display.
     pub fn fold(records: &[FileClaim]) -> Self {
+        let mut pending: std::collections::BTreeMap<Ulid, Pending> = Default::default();
+        for (pos, record) in records.iter().enumerate() {
+            let named = record.owner.is_some();
+            let Some(p) = pending.get_mut(&record.id) else {
+                pending.insert(
+                    record.id,
+                    Pending {
+                        winner: pos,
+                        owner_record: named.then_some(pos),
+                    },
+                );
+                continue;
+            };
+            if supersedes(record, &records[p.winner]) {
+                p.winner = pos;
+            }
+            if named
+                && p.owner_record
+                    .is_none_or(|o| supersedes(record, &records[o]))
+            {
+                p.owner_record = Some(pos);
+            }
+        }
+
         let mut set = Self::default();
-        for record in records {
-            set.apply(record);
+        for p in pending.into_values() {
+            let winner = &records[p.winner];
+            let owner = p.owner_record.and_then(|o| records[o].owner.clone());
+            set.claims.push(FileClaim {
+                owner,
+                ..winner.clone()
+            });
+            set.kept.push(Kept {
+                winner: winner.clone(),
+                owner_record: p
+                    .owner_record
+                    .filter(|&o| o != p.winner)
+                    .map(|o| (records[o].clone(), o < p.winner)),
+            });
         }
         set
-    }
-
-    fn apply(&mut self, record: &FileClaim) {
-        match self.index.get(&record.id) {
-            Some(&i) => {
-                let prev = &mut self.claims[i];
-                let owner = record.owner.clone().or_else(|| prev.owner.take());
-                *prev = FileClaim {
-                    owner,
-                    ..record.clone()
-                };
-            }
-            None => {
-                self.index.insert(record.id, self.claims.len());
-                self.claims.push(record.clone());
-            }
-        }
     }
 
     /// The set a decision may act on: `records` folded, or [`DamagedLog`] if
@@ -191,15 +319,36 @@ impl ClaimSet {
         Ok(Self::fold(records))
     }
 
-    /// Every claim's latest record, held or not, in order of first
-    /// appearance.
+    /// Every claim's latest record, held or not, in order of id. The owner
+    /// is resolved (inherited), so this is not a compaction snapshot; see
+    /// [`ClaimSet::compacted`].
     pub fn latest(&self) -> &[FileClaim] {
         &self.claims
     }
 
     /// The latest record of claim `id`.
     pub fn get(&self, id: Ulid) -> Option<&FileClaim> {
-        self.index.get(&id).map(|&i| &self.claims[i])
+        self.claims
+            .binary_search_by_key(&id, |c| c.id)
+            .ok()
+            .map(|i| &self.claims[i])
+    }
+
+    /// The records a compacted log must keep so that folding more records
+    /// on top gives exactly what folding the whole log would: per claim, in
+    /// order of id, its winner and (when that names no owner) its owner
+    /// record, as written and in their log order. Compaction property 1 in
+    /// the module docs.
+    pub fn compacted(&self) -> Vec<FileClaim> {
+        let mut out = Vec::with_capacity(self.kept.len());
+        for k in &self.kept {
+            match &k.owner_record {
+                Some((o, true)) => out.extend([o.clone(), k.winner.clone()]),
+                Some((o, false)) => out.extend([k.winner.clone(), o.clone()]),
+                None => out.push(k.winner.clone()),
+            }
+        }
+        out
     }
 
     /// Claims held at `now`.
@@ -220,16 +369,17 @@ impl ClaimSet {
         })
     }
 
-    /// Who holds `pattern` at `now`: the first holder in log order. Callers
+    /// Who holds `pattern` at `now`: the holder with the least id. Callers
     /// that must not coexist with another holder (session occupancy) rely on
-    /// there being at most one.
+    /// there being at most one. Where a sync merge leaves two, every host
+    /// names the same one: the choice does not depend on file order.
     pub fn holder_of(&self, pattern: &str, now: DateTime<Utc>) -> Option<&FileClaim> {
         self.holders(pattern, now).next()
     }
 
     /// Every collision between `requested` and a pattern of a claim held at
     /// `now`, skipping claims whose `agent` is `exclude_agent`. Ordered by
-    /// claim (log order), then requested pattern, then held pattern.
+    /// claim (id order), then requested pattern, then held pattern.
     pub fn conflicts<'a>(
         &'a self,
         requested: &'a [String],
@@ -338,11 +488,20 @@ where
 /// Generators shared by the differential proptests in each caller module.
 ///
 /// Logs are drawn from small pools so ids, agents, owners and patterns
-/// collide often. Every timestamp is a whole number of seconds from
-/// [`testgen::T0`] plus the record's index in milliseconds, and every `now`
-/// is `T0` plus whole seconds plus 500 ms, so `expires_at == now` never
-/// happens (the differential compares away from the boundary) and no two
-/// records share a `ts`.
+/// collide often. Every `expires_at` is a whole number of seconds from
+/// [`testgen::t0`] and every `now` is `t0` plus whole seconds plus 500 ms,
+/// so `expires_at == now` never happens (the differentials compare away
+/// from the boundary).
+///
+/// [`testgen::arb_log`] and [`testgen::arb_owner_stable_log`] are logs as one
+/// host writes them: every `ts` is a whole number of seconds plus the
+/// record's index in milliseconds, nondecreasing seconds in file order, so
+/// `ts` strictly increases down the file and the key order is the file
+/// order. That is the domain on which the callers' legacy differentials,
+/// which fold by file position, must agree with [`ClaimSet`].
+/// [`testgen::arb_merged_log`] is a log as a sync merge can leave it: `ts`
+/// out of file order, and often equal, so the event rank and file-position
+/// tiebreaks are exercised.
 #[cfg(test)]
 pub(crate) mod testgen {
     use super::*;
@@ -350,6 +509,7 @@ pub(crate) mod testgen {
     use chrono::{Duration, TimeZone};
     use proptest::collection::vec as pvec;
     use proptest::prelude::*;
+    use std::collections::HashMap;
 
     pub const AGENTS: &[&str] = &["alice", "bob", "session:01J0000000000000000000000A"];
     pub const OWNERS: &[&str] = &["01J0000000000000000000000A", "01J0000000000000000000000B"];
@@ -396,7 +556,7 @@ pub(crate) mod testgen {
         message: bool,
     }
 
-    fn arb_raw(ids: u8) -> impl Strategy<Value = Raw> {
+    fn arb_raw(ids: u8, events: u8) -> impl Strategy<Value = Raw> {
         (
             0..ids,
             0..AGENTS.len(),
@@ -404,7 +564,7 @@ pub(crate) mod testgen {
             -10i64..2,
             -5i64..5,
             any::<bool>(),
-            0u8..4,
+            0u8..events,
             proptest::option::of(0..OWNERS.len()),
             any::<bool>(),
         )
@@ -423,7 +583,23 @@ pub(crate) mod testgen {
             )
     }
 
-    fn build(raws: Vec<Raw>, stable_owner: bool) -> Vec<FileClaim> {
+    /// How a generated log's timestamps relate to its file order.
+    #[derive(Clone, Copy)]
+    enum Clock {
+        /// One host: `ts` strictly increases down the file.
+        InOrder,
+        /// A merge: `ts` in any order, whole seconds, so ties are common.
+        Merged,
+    }
+
+    fn build(mut raws: Vec<Raw>, stable_owner: bool, clock: Clock) -> Vec<FileClaim> {
+        if let Clock::InOrder = clock {
+            let mut ts: Vec<i64> = raws.iter().map(|r| r.ts).collect();
+            ts.sort();
+            for (r, t) in raws.iter_mut().zip(ts) {
+                r.ts = t;
+            }
+        }
         let mut owner_of: HashMap<u8, Option<usize>> = HashMap::new();
         raws.into_iter()
             .enumerate()
@@ -433,8 +609,12 @@ pub(crate) mod testgen {
                 } else {
                     r.owner
                 };
+                let jitter = match clock {
+                    Clock::InOrder => Duration::milliseconds(i as i64),
+                    Clock::Merged => Duration::zero(),
+                };
                 FileClaim {
-                    ts: t0() + Duration::seconds(r.ts) + Duration::milliseconds(i as i64),
+                    ts: t0() + Duration::seconds(r.ts) + jitter,
                     id: id(r.id),
                     agent: AGENTS[r.agent].to_string(),
                     patterns: r.patterns,
@@ -444,7 +624,8 @@ pub(crate) mod testgen {
                         0 => ClaimEvent::Created,
                         1 => ClaimEvent::Released,
                         2 => ClaimEvent::Expired,
-                        _ => ClaimEvent::Extended,
+                        3 => ClaimEvent::Extended,
+                        _ => ClaimEvent::Unknown(serde_json::json!("suspended")),
                     },
                     message: r.message.then(|| format!("m{i}")),
                     owner: owner.map(|o| OWNERS[o].to_string()),
@@ -454,16 +635,23 @@ pub(crate) mod testgen {
             .collect()
     }
 
-    /// Any log: owners may appear, change and disappear per id.
+    /// Any one-host log: owners may appear, change and disappear per id.
+    /// Known events only, as the legacy folds could not parse others.
     pub fn arb_log() -> impl Strategy<Value = Vec<FileClaim>> {
-        pvec(arb_raw(5), 0..14).prop_map(|r| build(r, false))
+        pvec(arb_raw(5, 4), 0..14).prop_map(|r| build(r, false, Clock::InOrder))
     }
 
-    /// A log where each id keeps the owner it was staked with, so owner
-    /// inheritance cannot change the fold. The domain on which callers that
-    /// never inherited owners must behave exactly as before.
+    /// A one-host log where each id keeps the owner it was staked with, so
+    /// owner inheritance cannot change the fold. The domain on which callers
+    /// that never inherited owners must behave exactly as before.
     pub fn arb_owner_stable_log() -> impl Strategy<Value = Vec<FileClaim>> {
-        pvec(arb_raw(5), 0..14).prop_map(|r| build(r, true))
+        pvec(arb_raw(5, 4), 0..14).prop_map(|r| build(r, true, Clock::InOrder))
+    }
+
+    /// A log as a sync merge can leave it: `ts` out of file order and often
+    /// tied, owners changing freely, and events this build does not know.
+    pub fn arb_merged_log() -> impl Strategy<Value = Vec<FileClaim>> {
+        pvec(arb_raw(5, 5), 0..14).prop_map(|r| build(r, false, Clock::Merged))
     }
 }
 
@@ -475,34 +663,73 @@ mod tests {
     use chrono::Duration;
     use proptest::prelude::*;
 
-    /// A reference fold written independently of [`ClaimSet::fold`]:
-    /// group by id, take the last record, and take the last owner any
-    /// record of that id named.
+    /// The ordering key, written out independently of `event_rank` and
+    /// `supersedes`: `(ts, rank, position)`.
+    fn key(records: &[FileClaim], pos: usize) -> (DateTime<Utc>, usize, usize) {
+        let rank = match &records[pos].event {
+            ClaimEvent::Created => 0,
+            ClaimEvent::Extended => 1,
+            ClaimEvent::Expired => 2,
+            ClaimEvent::Released => 3,
+            ClaimEvent::Unknown(_) => 4,
+        };
+        (records[pos].ts, rank, pos)
+    }
+
+    /// A reference fold written independently of [`ClaimSet::fold`]: sort
+    /// the ids, and for each take the record with the greatest key and the
+    /// owner of the greatest-keyed record that names one.
     fn reference_fold(records: &[FileClaim]) -> Vec<FileClaim> {
-        let mut order: Vec<Ulid> = Vec::new();
-        for r in records {
-            if !order.contains(&r.id) {
-                order.push(r.id);
-            }
-        }
-        order
-            .into_iter()
+        let mut ids: Vec<Ulid> = records.iter().map(|r| r.id).collect();
+        ids.sort();
+        ids.dedup();
+        ids.into_iter()
             .map(|id| {
-                let mine: Vec<&FileClaim> = records.iter().filter(|r| r.id == id).collect();
-                let mut last = (*mine.last().unwrap()).clone();
-                last.owner = mine.iter().rev().find_map(|r| r.owner.clone());
-                last
+                let mine: Vec<usize> = (0..records.len())
+                    .filter(|&i| records[i].id == id)
+                    .collect();
+                let winner = *mine.iter().max_by_key(|&&i| key(records, i)).unwrap();
+                let mut out = records[winner].clone();
+                out.owner = mine
+                    .iter()
+                    .filter(|&&i| records[i].owner.is_some())
+                    .max_by_key(|&&i| key(records, i))
+                    .and_then(|&i| records[i].owner.clone());
+                out
             })
             .collect()
+    }
+
+    /// The pre-bn-10ov fold, by file position: last record per id, last
+    /// owner named. On a one-host log (ts increasing down the file) the new
+    /// fold must agree with it.
+    fn file_order_fold(records: &[FileClaim]) -> Vec<FileClaim> {
+        let mut latest: std::collections::BTreeMap<Ulid, FileClaim> = Default::default();
+        for r in records {
+            let owner = r
+                .owner
+                .clone()
+                .or_else(|| latest.get(&r.id).and_then(|p| p.owner.clone()));
+            latest.insert(r.id, FileClaim { owner, ..r.clone() });
+        }
+        latest.into_values().collect()
+    }
+
+    fn held(c: &FileClaim, now: DateTime<Utc>) -> bool {
+        (c.active || matches!(c.event, ClaimEvent::Unknown(_))) && c.expires_at > now
     }
 
     fn held_ids(set: &ClaimSet, pattern: &str, now: DateTime<Utc>) -> Vec<Ulid> {
         set.holders(pattern, now).map(|c| c.id).collect()
     }
 
+    fn cat(x: &[FileClaim], y: &[FileClaim]) -> Vec<FileClaim> {
+        x.iter().chain(y).cloned().collect()
+    }
+
     proptest! {
         #[test]
-        fn fold_matches_reference(log in arb_log()) {
+        fn fold_matches_reference(log in arb_merged_log()) {
             let set = ClaimSet::fold(&log);
             prop_assert_eq!(set.latest(), &reference_fold(&log)[..]);
             for c in set.latest() {
@@ -510,16 +737,43 @@ mod tests {
             }
         }
 
+        /// On a log one host wrote, the key order is the file order: the
+        /// fold is the old "last record wins", so nothing changes for a
+        /// data directory that is never synced.
+        #[test]
+        fn one_host_fold_is_last_record_wins(log in arb_log()) {
+            let set = ClaimSet::fold(&log);
+            prop_assert_eq!(set.latest(), &file_order_fold(&log)[..]);
+        }
+
+        /// Where no two records of one id tie on `(ts, event)`, the order
+        /// sync left the lines in does not matter at all.
+        #[test]
+        fn fold_ignores_file_order_without_key_ties(
+            (log, shuffled) in arb_merged_log()
+                .prop_flat_map(|l| (Just(l.clone()), Just(l).prop_shuffle())),
+        ) {
+            let mut keys: Vec<_> = (0..log.len())
+                .map(|i| (log[i].id, key(&log, i).0, key(&log, i).1))
+                .collect();
+            keys.sort();
+            let n = keys.len();
+            keys.dedup();
+            prop_assume!(keys.len() == n);
+            let (a, b) = (ClaimSet::fold(&log), ClaimSet::fold(&shuffled));
+            prop_assert_eq!(a.latest(), b.latest());
+        }
+
         #[test]
         fn fold_is_time_independent_and_active_is_the_strict_boundary(
-            log in arb_log(),
+            log in arb_merged_log(),
             now in arb_now(),
         ) {
             let set = ClaimSet::fold(&log);
             let active: Vec<Ulid> = set.active(now).map(|c| c.id).collect();
             let expected: Vec<Ulid> = reference_fold(&log)
                 .into_iter()
-                .filter(|c| c.active && c.expires_at > now)
+                .filter(|c| held(c, now))
                 .map(|c| c.id)
                 .collect();
             prop_assert_eq!(active, expected);
@@ -527,61 +781,59 @@ mod tests {
 
         /// Compaction property 1 (module docs).
         #[test]
-        fn compaction_is_exact(x in arb_log(), y in arb_log()) {
-            let whole: Vec<FileClaim> = x.iter().chain(&y).cloned().collect();
-            let snapshot: Vec<FileClaim> = ClaimSet::fold(&x)
-                .latest()
-                .iter()
-                .chain(&y)
-                .cloned()
-                .collect();
-            prop_assert_eq!(ClaimSet::fold(&whole), ClaimSet::fold(&snapshot));
+        fn compaction_is_exact(x in arb_merged_log(), y in arb_merged_log()) {
+            let snapshot = cat(&ClaimSet::fold(&x).compacted(), &y);
+            prop_assert_eq!(ClaimSet::fold(&cat(&x, &y)), ClaimSet::fold(&snapshot));
         }
 
         /// Compaction property 2 (module docs): pruning claims not held at
-        /// `t0` preserves every "held" query at `t >= t0`, provided the owner
-        /// condition holds.
+        /// `t0` preserves every "held" query at `t >= t0`, provided the
+        /// stale-record and owner conditions hold.
         #[test]
         fn pruning_unheld_claims_preserves_held_queries(
-            x in arb_log(),
-            y in arb_log(),
+            x in arb_merged_log(),
+            y in arb_merged_log(),
             t0 in arb_now(),
             later in 0i64..4,
             pattern in arb_pattern(),
         ) {
             let t = t0 + Duration::seconds(later);
-            let ownerless_later = |id: Ulid| y.iter().any(|r| r.id == id && r.owner.is_none());
-            let pruned: Vec<FileClaim> = ClaimSet::fold(&x)
-                .latest()
-                .iter()
-                .filter(|c| is_active(c, t0) || (c.owner.is_some() && ownerless_later(c.id)))
-                .chain(&y)
-                .cloned()
+            let folded = ClaimSet::fold(&x);
+            let prunable = |c: &FileClaim| {
+                let winner = folded.kept[folded.claims.iter().position(|d| d.id == c.id).unwrap()]
+                    .winner
+                    .clone();
+                let stale_held = y.iter().any(|r| {
+                    r.id == c.id
+                        && (r.ts, key(std::slice::from_ref(r), 0).1)
+                            < (winner.ts, key(std::slice::from_ref(&winner), 0).1)
+                        && held(r, t0)
+                });
+                let ownerless_later = y.iter().any(|r| r.id == c.id && r.owner.is_none());
+                !is_active(c, t0) && !stale_held && !(c.owner.is_some() && ownerless_later)
+            };
+            let kept_ids: Vec<Ulid> =
+                folded.latest().iter().filter(|c| !prunable(c)).map(|c| c.id).collect();
+            let pruned: Vec<FileClaim> = folded
+                .compacted()
+                .into_iter()
+                .filter(|r| kept_ids.contains(&r.id))
+                .chain(y.iter().cloned())
                 .collect();
-            let whole: Vec<FileClaim> = x.iter().chain(&y).cloned().collect();
-            let (full, pruned) = (ClaimSet::fold(&whole), ClaimSet::fold(&pruned));
-            let ids = |s: &ClaimSet| s.active(t).cloned().collect::<Vec<_>>();
-            // Order may differ: a pruned id that reappears in `y` is
-            // re-appended. Compare as sets keyed by id.
-            let mut a = ids(&full);
-            let mut b = ids(&pruned);
-            a.sort_by_key(|c| c.id);
-            b.sort_by_key(|c| c.id);
+            let (full, pruned) = (ClaimSet::fold(&cat(&x, &y)), ClaimSet::fold(&pruned));
+            let a: Vec<_> = full.active(t).collect();
+            let b: Vec<_> = pruned.active(t).collect();
             prop_assert_eq!(a, b);
-            let mut ha = held_ids(&full, &pattern, t);
-            let mut hb = held_ids(&pruned, &pattern, t);
-            ha.sort();
-            hb.sort();
-            prop_assert_eq!(ha, hb);
+            prop_assert_eq!(held_ids(&full, &pattern, t), held_ids(&pruned, &pattern, t));
             prop_assert_eq!(
-                full.holder_of(&pattern, t).is_some(),
-                pruned.holder_of(&pattern, t).is_some()
+                full.holder_of(&pattern, t).map(|c| c.id),
+                pruned.holder_of(&pattern, t).map(|c| c.id)
             );
         }
 
         #[test]
         fn conflicts_are_holders_paired_with_patterns(
-            log in arb_log(),
+            log in arb_merged_log(),
             now in arb_now(),
             requested in proptest::collection::vec(arb_pattern(), 1..3),
             exclude in proptest::option::of(proptest::sample::select(AGENTS)),
@@ -594,7 +846,7 @@ mod tests {
                 .collect();
             let mut expected = Vec::new();
             for c in reference_fold(&log) {
-                if !(c.active && c.expires_at > now) || exclude == Some(c.agent.as_str()) {
+                if !held(&c, now) || exclude == Some(c.agent.as_str()) {
                     continue;
                 }
                 for r in &requested {
@@ -624,17 +876,118 @@ mod tests {
         }
     }
 
+    fn at(mut c: FileClaim, secs: i64, event: ClaimEvent, active: bool) -> FileClaim {
+        c.ts = t0() + Duration::seconds(secs);
+        c.event = event;
+        c.active = active;
+        c
+    }
+
+    /// bn-10ov: this host released the claim at t0+10; the remote host had
+    /// extended it at t0+5, and a sync merge appends that older extend after
+    /// the release. The claim is released: file order no longer decides.
+    #[test]
+    fn a_merged_older_extend_does_not_resurrect_a_newer_release() {
+        let staked = at(claim(1, None, 100), 0, ClaimEvent::Created, true);
+        let released = at(claim(1, None, 100), 10, ClaimEvent::Released, false);
+        let remote_extend = at(claim(1, None, 200), 5, ClaimEvent::Extended, true);
+        let set = ClaimSet::fold(&[staked, released, remote_extend]);
+        let c = set.get(id(1)).unwrap();
+        assert_eq!(c.event, ClaimEvent::Released);
+        assert!(!is_active(c, t0() + Duration::seconds(20)));
+        assert!(
+            set.holder_of("agent://x", t0() + Duration::seconds(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn at_equal_ts_release_beats_extend_beats_create_and_unknown_beats_all() {
+        let make = |e: ClaimEvent, active| at(claim(1, None, 100), 5, e, active);
+        let winner =
+            |records: &[FileClaim]| ClaimSet::fold(records).get(id(1)).unwrap().event.clone();
+        let (c, x, r) = (
+            make(ClaimEvent::Created, true),
+            make(ClaimEvent::Extended, true),
+            make(ClaimEvent::Released, false),
+        );
+        for order in [
+            [c.clone(), x.clone(), r.clone()],
+            [r.clone(), x.clone(), c.clone()],
+            [x.clone(), r.clone(), c.clone()],
+        ] {
+            assert_eq!(winner(&order), ClaimEvent::Released);
+        }
+        assert_eq!(winner(&[x.clone(), c.clone()]), ClaimEvent::Extended);
+        let expired = make(ClaimEvent::Expired, false);
+        assert_eq!(winner(&[r.clone(), expired.clone()]), ClaimEvent::Released);
+        assert_eq!(winner(&[expired.clone(), x.clone()]), ClaimEvent::Expired);
+        let unknown = make(ClaimEvent::Unknown(serde_json::json!("suspended")), false);
+        assert!(matches!(
+            winner(&[unknown, r.clone()]),
+            ClaimEvent::Unknown(_)
+        ));
+        // Same ts and event: the later line wins, as before.
+        let mut r2 = r.clone();
+        r2.message = Some("second".to_string());
+        let set = ClaimSet::fold(&[r, r2]);
+        assert_eq!(set.get(id(1)).unwrap().message.as_deref(), Some("second"));
+    }
+
+    /// "Later" for owner inheritance is the key's order: a re-tag whose line
+    /// a merge put first still names the owner of a later-stamped ownerless
+    /// record, and a stale remote record naming the old owner cannot take
+    /// the claim back by landing last in the file.
+    #[test]
+    fn owner_follows_the_key_order_not_the_file_order() {
+        let retag = at(claim(1, Some("new"), 100), 8, ClaimEvent::Extended, true);
+        let legacy_extend = at(claim(1, None, 100), 10, ClaimEvent::Extended, true);
+        let stale = at(claim(1, Some("old"), 100), 3, ClaimEvent::Extended, true);
+        let set = ClaimSet::fold(&[retag, legacy_extend, stale]);
+        let c = set.get(id(1)).unwrap();
+        assert_eq!(c.owner.as_deref(), Some("new"));
+        assert_eq!(c.ts, t0() + Duration::seconds(10));
+    }
+
+    #[test]
+    fn latest_is_not_a_snapshot_when_the_owner_is_inherited() {
+        // x: owned stake at 0, ownerless (legacy) extend at 10.
+        // y: a re-tag at 5, appended by a merge.
+        let x = [
+            at(claim(1, Some("a"), 100), 0, ClaimEvent::Created, true),
+            at(claim(1, None, 100), 10, ClaimEvent::Extended, true),
+        ];
+        let y = [at(claim(1, Some("b"), 100), 5, ClaimEvent::Extended, true)];
+        let full = ClaimSet::fold(&cat(&x, &y));
+        assert_eq!(full.get(id(1)).unwrap().owner.as_deref(), Some("b"));
+        let via_latest = ClaimSet::fold(&cat(ClaimSet::fold(&x).latest(), &y));
+        assert_eq!(via_latest.get(id(1)).unwrap().owner.as_deref(), Some("a"));
+        let via_compacted = ClaimSet::fold(&cat(&ClaimSet::fold(&x).compacted(), &y));
+        assert_eq!(via_compacted, full);
+    }
+
     #[test]
     fn pruning_an_owned_claim_loses_the_owner_a_later_record_inherits() {
         // Held until t0-1, so not held at t0; owned; a later ownerless
         // extension revives it. Pruning it drops the owner.
         let x = [claim(1, Some("o"), -1)];
-        let y = [claim(1, None, 10)];
-        let whole: Vec<FileClaim> = x.iter().chain(&y).cloned().collect();
-        let full = ClaimSet::fold(&whole);
+        let y = [at(claim(1, None, 10), 1, ClaimEvent::Extended, true)];
+        let full = ClaimSet::fold(&cat(&x, &y));
         let pruned = ClaimSet::fold(&y);
         assert_eq!(full.get(id(1)).unwrap().owner.as_deref(), Some("o"));
         assert_eq!(pruned.get(id(1)).unwrap().owner, None);
+    }
+
+    #[test]
+    fn pruning_a_released_claim_revives_a_stale_merged_record() {
+        // Released at t0+10, so not held; a merge appends an extend stamped
+        // t0+5 that is held until t0+100. It loses to the release in the
+        // full log, but wins once the release is pruned.
+        let x = [at(claim(1, None, 100), 10, ClaimEvent::Released, false)];
+        let y = [at(claim(1, None, 100), 5, ClaimEvent::Extended, true)];
+        let t = t0() + Duration::seconds(20);
+        assert!(ClaimSet::fold(&cat(&x, &y)).active(t).next().is_none());
+        assert!(ClaimSet::fold(&y).active(t).next().is_some());
     }
 
     #[test]
@@ -684,10 +1037,15 @@ mod tests {
     }
 
     #[test]
-    fn holder_of_is_the_first_holder_in_log_order() {
-        let set = ClaimSet::fold(&[claim(2, None, 5), claim(1, None, 5), claim(2, None, 6)]);
-        assert_eq!(set.holder_of("agent://x", t0()).unwrap().id, id(2));
-        assert!(set.holder_of("agent://y", t0()).is_none());
+    fn holder_of_is_the_least_id_whatever_the_file_order() {
+        for log in [
+            [claim(2, None, 5), claim(1, None, 5)],
+            [claim(1, None, 5), claim(2, None, 5)],
+        ] {
+            let set = ClaimSet::fold(&log);
+            assert_eq!(set.holder_of("agent://x", t0()).unwrap().id, id(1));
+            assert!(set.holder_of("agent://y", t0()).is_none());
+        }
     }
 
     #[test]

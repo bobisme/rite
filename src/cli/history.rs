@@ -822,7 +822,7 @@ fn follow_channel_json(
     timeout_secs: Option<u64>,
     follow_count: Option<usize>,
 ) -> Result<()> {
-    use crate::core::message::read_messages_from_offset;
+    use crate::core::follow::ChannelFollower;
     use crate::core::project::channels_dir;
     use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
     use std::io::Write;
@@ -833,17 +833,18 @@ fn follow_channel_json(
     // drain is guaranteed to produce an event the loop will pick up.
     let (_watcher, rx) = watch_directory(&channels)?;
 
-    // Seed the cursor from the caller's offset (the initial bounded read's
+    // Seed the follower from the caller's offset (the initial bounded read's
     // next_offset), not the file's current EOF. Seeding from EOF would skip
-    // messages that landed between the bounded read and EOF.
-    let mut offset = start_offset;
+    // messages that landed between the bounded read and EOF. From there on
+    // it is a follower, not a raw offset, so lines a sync merge inserts
+    // mid-file are neither skipped nor repeated (bn-10ov).
+    let (mut follower, backlog) = ChannelFollower::starting_at(path, start_offset)?;
     let start = Instant::now();
     let mut messages_received: usize = 0;
 
     // Drain any startup backlog already present between the seed offset and EOF
     // so it is delivered immediately rather than waiting for the next event.
     {
-        let (backlog, new_offset) = read_messages_from_offset(path, offset)?;
         for msg in &backlog {
             println!("{}", serde_json::to_string(msg)?);
             std::io::stdout().flush()?;
@@ -854,7 +855,6 @@ fn follow_channel_json(
                 return Ok(());
             }
         }
-        offset = new_offset;
     }
 
     loop {
@@ -875,7 +875,7 @@ fn follow_channel_json(
 
         let channel_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if channel_changes.contains(&channel_name.to_string()) {
-            let (new_messages, new_offset) = read_messages_from_offset(path, offset)?;
+            let new_messages = follower.poll(path)?.messages;
             for msg in &new_messages {
                 println!("{}", serde_json::to_string(msg)?);
                 std::io::stdout().flush()?;
@@ -887,7 +887,6 @@ fn follow_channel_json(
                     return Ok(());
                 }
             }
-            offset = new_offset;
         }
     }
 
@@ -900,7 +899,7 @@ fn follow_channel(
     timeout_secs: Option<u64>,
     follow_count: Option<usize>,
 ) -> Result<()> {
-    use crate::core::message::read_messages_from_offset;
+    use crate::core::follow::ChannelFollower;
     use crate::core::project::channels_dir;
     use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
     use std::time::{Duration, Instant};
@@ -912,10 +911,10 @@ fn follow_channel(
     // drain is guaranteed to produce an event the loop will pick up.
     let (_watcher, rx) = watch_directory(&channels)?;
 
-    // Seed the cursor from the caller's offset (the initial read's next_offset),
-    // not the file's current EOF, so messages between the initial read and EOF
-    // are not skipped.
-    let mut offset = start_offset;
+    // Seed the follower from the caller's offset (the initial read's
+    // next_offset), not the file's current EOF, so messages between the
+    // initial read and EOF are not skipped. See `follow_channel_json`.
+    let (mut follower, backlog) = ChannelFollower::starting_at(path, start_offset)?;
 
     // Track timeout and message count
     let start = Instant::now();
@@ -923,7 +922,6 @@ fn follow_channel(
 
     // Drain any startup backlog already present between the seed offset and EOF.
     {
-        let (backlog, new_offset) = read_messages_from_offset(path, offset)?;
         for msg in &backlog {
             print_message(msg);
             messages_received += 1;
@@ -937,7 +935,6 @@ fn follow_channel(
                 return Ok(());
             }
         }
-        offset = new_offset;
     }
 
     loop {
@@ -967,8 +964,7 @@ fn follow_channel(
         let channel_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
 
         if channel_changes.contains(&channel_name.to_string()) {
-            let (new_messages, new_offset): (Vec<Message>, u64) =
-                read_messages_from_offset(path, offset)?;
+            let new_messages = follower.poll(path)?.messages;
 
             for msg in &new_messages {
                 print_message(msg);
@@ -985,8 +981,6 @@ fn follow_channel(
                     return Ok(());
                 }
             }
-
-            offset = new_offset;
         }
     }
 

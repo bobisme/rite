@@ -4,6 +4,7 @@ pub mod claim;
 pub mod claim_pattern;
 pub mod claims;
 pub mod flags;
+pub mod follow;
 pub mod hook;
 pub mod identity;
 pub mod message;

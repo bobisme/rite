@@ -71,6 +71,26 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **A sync merge no longer decides which claim record wins, or makes a
+  follower skip or repeat messages** (bn-10ov). `rite sync` can put another
+  host's older lines after this host's newer ones.
+  - Claims: the latest record of a claim is now the one with the latest
+    `ts` (ties: released > expired > extended > created, then the later
+    line), not the last line. A remote extend merged in after a newer
+    release no longer brings the claim back. This trusts host clocks for
+    writes made without seeing each other; a release or extend is always
+    stamped after the record it acts on, even on a host whose clock is
+    behind. Where several claims hold one pattern, `rite sessions` and
+    hooks now pick the one with the least id, the same on every host, and
+    `rite status` lists claims in id (roughly stake) order rather than log
+    order. `rite claims` still sorts by expiry or recency.
+  - `rite watch`, `rite wait`, `rite ui`, the Telegram bridge and
+    `rite history --follow` now follow a channel the way `rite mentions`
+    does: a line merged in before their read position is delivered, and
+    nothing is delivered twice. `watch` and `ui` show their initial context
+    from the same read they follow from, and `watch` now reports an
+    unreadable channel file at startup instead of starting without context.
+
 - **`rite inbox --mentions` no longer silently drops unread @mentions after
   a plain `mark-read`/`--offset` reset (bn-r9as).** Once a channel's read
   cursor had no stored `last_id` (e.g. after `rite mark-read <channel>

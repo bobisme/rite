@@ -10,8 +10,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::core::claims::{self as claimset, ClaimSet};
+use crate::core::follow::ChannelFollower;
 use crate::core::identity::resolve_agent;
-use crate::core::message::{Message, read_last_n_messages, read_messages_from_offset};
+use crate::core::message::{Message, read_last_n_messages};
 use crate::core::project::{channel_path, channels_dir, claims_path, state_path, statuses_path};
 use crate::core::status::AgentStatusEntry;
 use crate::storage::jsonl::read_records;
@@ -45,7 +46,10 @@ pub struct App {
     channels_scroll: usize,
     should_quit: bool,
     focus: Focus,
-    channel_offset: u64,
+    /// Where the open channel was read up to. A follower rather than a byte
+    /// offset, so a sync merge that inserts lines mid-file neither hides
+    /// them nor shows a message twice (bn-10ov).
+    channel_follower: ChannelFollower,
     show_help: bool,
     /// Cached viewport height for page scroll calculations
     viewport_height: usize,
@@ -129,7 +133,7 @@ impl App {
             channels_scroll: 0,
             should_quit: false,
             focus: Focus::Channels,
-            channel_offset: 0,
+            channel_follower: ChannelFollower::from_start(),
             show_help: false,
             viewport_height: 20,
             channels_area: Rect::default(),
@@ -517,8 +521,10 @@ impl App {
     fn load_messages(&mut self) -> Result<()> {
         if let Some(channel) = self.current_channel() {
             let path = channel_path(&channel);
-            self.messages = read_last_n_messages(&path, 100)?;
-            self.channel_offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let (follower, mut live) = ChannelFollower::at_end(&path)?;
+            live.drain(..live.len().saturating_sub(100));
+            self.messages = live;
+            self.channel_follower = follower;
             self.message_scroll = 0;
 
             // Start timer for separator auto-clear when viewing channel with new messages
@@ -536,11 +542,9 @@ impl App {
     fn refresh_messages(&mut self) -> Result<()> {
         if let Some(channel) = self.current_channel() {
             let path = channel_path(&channel);
-            let (new_msgs, new_offset): (Vec<Message>, u64) =
-                read_messages_from_offset(&path, self.channel_offset)?;
+            let new_msgs = self.channel_follower.poll(&path)?.messages;
 
             self.messages.extend(new_msgs);
-            self.channel_offset = new_offset;
 
             // Keep only last 100
             if self.messages.len() > 100 {

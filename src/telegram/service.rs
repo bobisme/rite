@@ -7,9 +7,8 @@ use tokio::sync::{Mutex, watch};
 
 use crate::attachments::{AttachmentCache, AttachmentSource, attachments_dir};
 use crate::cli::send;
-use crate::core::message::{
-    Attachment, AttachmentContent, Message, MessageMeta, read_messages_from_offset,
-};
+use crate::core::follow::ChannelFollower;
+use crate::core::message::{Attachment, AttachmentContent, Message, MessageMeta};
 use crate::core::project::{channel_path, channels_dir, state_path};
 use crate::storage::state::ProjectState;
 use crate::telegram::client::{TelegramClient, TelegramMessage, Update};
@@ -460,7 +459,7 @@ async fn watch_loop(
     store: TelegramConfigStore,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut offsets = baseline_existing_channel_offsets()?;
+    let mut followers = baseline_existing_channel_followers()?;
     let mut active = active_channels_set()?;
 
     let mut last_sync = tokio::time::Instant::now();
@@ -499,21 +498,22 @@ async fn watch_loop(
                 }
 
                 active.insert(channel.clone());
-                offsets.entry(channel.clone()).or_insert(0);
+                followers.entry(channel.clone()).or_default();
                 ensure_topic_for_channel(&client, &config, &store, channel).await?;
             }
 
             // Check for new messages
             let path = channel_path(channel);
-            let offset = offsets.get(channel).copied().unwrap_or(0);
-            match read_messages_from_offset(&path, offset) {
-                Ok((messages, new_offset)) => {
-                    for msg in &messages {
+            // A follower, not a raw offset: a sync merge that inserts lines
+            // before the old end of file must neither skip them nor relay
+            // anything twice (bn-10ov).
+            match followers.entry(channel.clone()).or_default().poll(&path) {
+                Ok(polled) => {
+                    for msg in &polled.messages {
                         if let Err(err) = publish_message(&client, &config, &store, msg).await {
                             eprintln!("Failed to publish to Telegram: {err}");
                         }
                     }
-                    offsets.insert(channel.clone(), new_offset);
                 }
                 Err(err) => {
                     eprintln!("Failed to read channel updates: {err}");
@@ -802,15 +802,17 @@ fn active_channels_set() -> Result<HashSet<String>> {
     Ok(channels.into_iter().collect())
 }
 
-fn baseline_existing_channel_offsets() -> Result<HashMap<String, u64>> {
+/// A follower for every eligible channel on disk, at its end: what is
+/// already there was relayed (or predates the bridge).
+fn baseline_existing_channel_followers() -> Result<HashMap<String, ChannelFollower>> {
     let channels = list_existing_eligible_channels()?;
-    Ok(channels
+    channels
         .into_iter()
         .map(|channel| {
-            let len = channel_len(&channel);
-            (channel, len)
+            let (follower, _) = ChannelFollower::at_end(&channel_path(&channel))?;
+            Ok((channel, follower))
         })
-        .collect())
+        .collect()
 }
 
 fn list_existing_eligible_channels() -> Result<Vec<String>> {
@@ -864,12 +866,6 @@ fn list_active_channels() -> Result<Vec<String>> {
 fn is_channel_closed(channel: &str) -> Result<bool> {
     let state = ProjectState::new(state_path()).load()?;
     Ok(state.closed_channels.iter().any(|c| c == channel))
-}
-
-fn channel_len(channel: &str) -> u64 {
-    std::fs::metadata(channel_path(channel))
-        .map(|m| m.len())
-        .unwrap_or(0)
 }
 
 async fn ensure_topic_for_channel(
@@ -1049,35 +1045,46 @@ mod tests {
 
     #[test]
     #[serial]
-    fn baseline_offsets_do_not_require_channels_dir() {
+    fn baseline_followers_do_not_require_channels_dir() {
         let _env = TestEnv::without_data_dir();
 
-        let offsets = baseline_existing_channel_offsets().unwrap();
+        let followers = baseline_existing_channel_followers().unwrap();
 
-        assert!(offsets.is_empty());
+        assert!(followers.is_empty());
     }
 
     #[test]
     #[serial]
-    fn baseline_offsets_start_existing_channels_at_end() {
+    fn baseline_followers_start_existing_channels_at_end() {
         let _env = TestEnv::new();
         let message = Message::new("alice", "general", "already relayed");
         crate::storage::jsonl::append_record(&channel_path("general"), &message).unwrap();
 
-        let offsets = baseline_existing_channel_offsets().unwrap();
-        let expected_len = channel_len("general");
+        let mut followers = baseline_existing_channel_followers().unwrap();
+        let general = followers.get_mut("general").unwrap();
+        assert!(
+            general
+                .poll(&channel_path("general"))
+                .unwrap()
+                .messages
+                .is_empty()
+        );
 
-        assert_eq!(offsets.get("general").copied(), Some(expected_len));
+        let next = Message::new("bob", "general", "new");
+        crate::storage::jsonl::append_record(&channel_path("general"), &next).unwrap();
+        let polled = general.poll(&channel_path("general")).unwrap();
+        assert_eq!(polled.messages.len(), 1);
+        assert_eq!(polled.messages[0].id, next.id);
     }
 
     #[test]
     #[serial]
-    fn baseline_offsets_skip_system_channels() {
+    fn baseline_followers_skip_system_channels() {
         let _env = TestEnv::new();
         std::fs::write(channel_path("_dm_alice_bob"), "{}\n").unwrap();
 
-        let offsets = baseline_existing_channel_offsets().unwrap();
+        let followers = baseline_existing_channel_followers().unwrap();
 
-        assert!(!offsets.contains_key("_dm_alice_bob"));
+        assert!(!followers.contains_key("_dm_alice_bob"));
     }
 }

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::core::message::{Message, read_last_n_messages, read_messages_from_offset};
+use crate::core::follow::ChannelFollower;
+use crate::core::message::Message;
 use crate::core::project::{channel_path, channels_dir};
 use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
 
@@ -48,24 +49,17 @@ pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
         );
     }
 
-    // Print recent context (last 10 messages per channel)
-    let mut offsets: HashMap<String, u64> = HashMap::new();
+    // Print recent context (last 10 messages per channel), from the same
+    // read the follower starts after, so nothing falls in between.
+    let mut followers: HashMap<String, ChannelFollower> = HashMap::new();
 
     for ch in &watching {
-        let path = channel_path(ch);
-        if path.exists() {
-            let recent: Vec<Message> = read_last_n_messages(&path, 10).unwrap_or_default();
-            for msg in &recent {
-                print_message(msg, watching.len() > 1);
-            }
-            // Track current end of file
-            offsets.insert(
-                ch.clone(),
-                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-            );
-        } else {
-            offsets.insert(ch.clone(), 0);
+        let (follower, live) = ChannelFollower::at_end(&channel_path(ch))
+            .with_context(|| format!("Failed to read #{ch}"))?;
+        for msg in &live[live.len().saturating_sub(10)..] {
+            print_message(msg, watching.len() > 1);
         }
+        followers.insert(ch.clone(), follower);
     }
 
     println!(
@@ -89,14 +83,13 @@ pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
             }
 
             let path = channel_path(&ch);
-            let offset = offsets.get(&ch).copied().unwrap_or(0);
+            let follower = followers.entry(ch.clone()).or_default();
 
-            match read_messages_from_offset(&path, offset) {
-                Ok((new_messages, new_offset)) => {
-                    for msg in &new_messages {
+            match follower.poll(&path) {
+                Ok(polled) => {
+                    for msg in &polled.messages {
                         print_message(msg, watching.len() > 1);
                     }
-                    offsets.insert(ch, new_offset);
                 }
                 Err(e) => {
                     eprintln!("{}: Failed to read #{}: {}", "Error".red(), ch, e);

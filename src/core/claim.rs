@@ -87,10 +87,22 @@ impl FileClaim {
         self
     }
 
+    /// The `ts` for a record derived from this one: now, or just after
+    /// `self.ts` if this host's clock is behind the host that wrote `self`.
+    ///
+    /// Claims fold by `ts` (see `crate::core::claims`), so a release or
+    /// extension must sort after the record it acts on even when that record
+    /// came from a host whose clock runs ahead; otherwise the release would
+    /// lose to the very record it releases. Only records written without
+    /// seeing each other are left to compare host clocks.
+    fn next_ts(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now.max(self.ts + Duration::nanoseconds(1))
+    }
+
     /// Create a release event for this claim.
     pub fn release(&self) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: self.next_ts(Utc::now()),
             id: self.id,
             agent: self.agent.clone(),
             patterns: self.patterns.clone(),
@@ -106,7 +118,7 @@ impl FileClaim {
     /// Create an expiration event for this claim.
     pub fn expire(&self) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: self.next_ts(Utc::now()),
             id: self.id,
             agent: self.agent.clone(),
             patterns: self.patterns.clone(),
@@ -123,7 +135,7 @@ impl FileClaim {
     pub fn extend(&self, ttl_secs: u64) -> Self {
         let now = Utc::now();
         Self {
-            ts: now,
+            ts: self.next_ts(now),
             id: self.id,
             agent: self.agent.clone(),
             patterns: self.patterns.clone(),
@@ -241,6 +253,24 @@ mod tests {
 
         assert!(is_expired(&claim, now));
         assert!(!is_active(&claim, now));
+    }
+
+    /// A record derived from another sorts after it even when the source
+    /// was stamped by a host whose clock is ahead (bn-10ov): a release must
+    /// never lose the fold to the extend it releases.
+    #[test]
+    fn test_derived_records_are_stamped_after_their_source() {
+        let mut ahead = FileClaim::new("a", vec!["x".to_string()], 60);
+        ahead.ts = Utc::now() + Duration::hours(1);
+        for derived in [ahead.release(), ahead.expire(), ahead.extend(60)] {
+            assert!(derived.ts > ahead.ts, "{:?} <= {:?}", derived.ts, ahead.ts);
+        }
+        let set = crate::core::claims::ClaimSet::fold(&[ahead.clone(), ahead.release()]);
+        assert_eq!(set.get(ahead.id).unwrap().event, ClaimEvent::Released);
+        // A source in the past leaves the real clock alone.
+        let past = FileClaim::new("a", vec!["x".to_string()], 60);
+        let before = Utc::now();
+        assert!(past.release().ts >= before);
     }
 
     /// A field this build has never heard of must survive `release`,

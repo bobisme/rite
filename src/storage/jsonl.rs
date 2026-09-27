@@ -683,6 +683,9 @@ struct OffsetRead<T> {
 struct ScanResult<T> {
     /// Records parsed from complete (newline-terminated) lines, in order.
     records: Vec<T>,
+    /// Byte offset just after each record's line, parallel to `records`,
+    /// plus `base_offset`.
+    ends: Vec<u64>,
     /// Terminated lines that could not be parsed.
     issues: ScanIssues,
     /// Bytes of `data` consumed: the sum of the lengths of every complete
@@ -719,6 +722,7 @@ fn scan_lines<T: DeserializeOwned>(
     limit: Option<usize>,
 ) -> ScanResult<T> {
     let mut records = Vec::new();
+    let mut ends = Vec::new();
     let mut issues = ScanIssues::default();
     let mut consumed = 0u64;
     let mut torn_tail = None;
@@ -744,6 +748,7 @@ fn scan_lines<T: DeserializeOwned>(
 
         if let Some(record) = parse_line::<T>(line, path, None, line_start, &mut issues) {
             records.push(record);
+            ends.push(base_offset + consumed);
             if limit.is_some_and(|limit| records.len() >= limit) {
                 break;
             }
@@ -752,6 +757,7 @@ fn scan_lines<T: DeserializeOwned>(
 
     ScanResult {
         records,
+        ends,
         issues,
         consumed,
         torn_tail,
@@ -785,6 +791,9 @@ impl fmt::Debug for Continuation {
 pub struct ContinuedRead<T> {
     /// Records parsed from terminated lines, in file order.
     pub records: Vec<T>,
+    /// Byte offset just after each record's line, parallel to `records`:
+    /// where a reader that stopped after that record would resume.
+    pub record_ends: Vec<u64>,
     /// Whether parsing resumed from the continuation handed in. `false`
     /// means the file was read from its start: no continuation, a different
     /// file, a shorter one, or a prefix that no longer hashes to what was
@@ -874,6 +883,7 @@ pub fn read_records_continuing<T: DeserializeOwned>(
 
     Ok(ContinuedRead {
         records: scan.records,
+        record_ends: scan.ends,
         resumed,
         position: Continuation {
             offset,
@@ -1858,6 +1868,17 @@ mod tests {
                     prop_assert_eq!(scan.torn_tail, Some(complete.len() as u64));
                 }
                 prop_assert_eq!(scan.records, expected_records(&lines));
+
+                // `ends`: just after each valid record's own line.
+                let mut expected_ends = Vec::new();
+                let mut at = 0u64;
+                for line in &lines {
+                    at += render_complete(std::slice::from_ref(line)).len() as u64;
+                    if let LineKind::Valid(_) = line {
+                        expected_ends.push(at);
+                    }
+                }
+                prop_assert_eq!(scan.ends, expected_ends);
             }
         }
 

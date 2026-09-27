@@ -688,6 +688,11 @@ pub fn pull(data_dir: &Path) -> Result<bool> {
     // would be lost (see storage::fence).
     let _fence = crate::storage::fence::exclusive_in(data_dir)?;
 
+    // Both sides rotated the claims log: undo ours first, or the union
+    // merge could leave a stale line after a newer one for a rite that folds
+    // by file position (core::claims, "Git sync").
+    undo_local_rotations_if_remote_rotated(data_dir, &remote_oid)?;
+
     // Merge with union strategy (configured in .gitattributes)
     let output = Command::new("git")
         .current_dir(data_dir)
@@ -731,6 +736,136 @@ pub fn pull(data_dir: &Path) -> Result<bool> {
     }
 
     Ok(changed)
+}
+
+/// Run git in `data_dir` and return its stdout, or `None` when it exits
+/// non-zero.
+fn git_stdout(data_dir: &Path, args: &[&str]) -> Result<Option<Vec<u8>>> {
+    let output = Command::new("git")
+        .current_dir(data_dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
+    Ok(output.status.success().then_some(output.stdout))
+}
+
+/// The merge base of `HEAD` and `other`, if they have one.
+fn merge_base(data_dir: &Path, other: &str) -> Result<Option<String>> {
+    Ok(git_stdout(data_dir, &["merge-base", "HEAD", other])?
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|oid| !oid.is_empty()))
+}
+
+/// The last non-empty line of `file` as of the merge base of `HEAD` and
+/// `origin/main`: the line a claims rotation must keep so that a later
+/// `sync pull` merges it safely (see `core::claims`, "Git sync"). `None`
+/// when `data_dir` is not a repository, has no `origin/main` or no merge
+/// base with it, or `file` is absent or empty there.
+pub fn merge_base_last_line(data_dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
+    if !is_git_repo(data_dir) {
+        return Ok(None);
+    }
+    if git_stdout(
+        data_dir,
+        &["rev-parse", "--verify", "-q", "origin/main^{commit}"],
+    )?
+    .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(base) = merge_base(data_dir, "origin/main")? else {
+        return Ok(None);
+    };
+    let Some(blob) = git_stdout(data_dir, &["cat-file", "blob", &format!("{base}:{file}")])? else {
+        return Ok(None);
+    };
+    Ok(blob
+        .split(|&b| b == b'\n')
+        .rev()
+        .find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .map(<[u8]>::to_vec))
+}
+
+/// Claims segments (`claims.<n>.jsonl`) added between `from` and `to`,
+/// oldest first.
+fn added_claim_segments(data_dir: &Path, from: &str, to: &str) -> Result<Vec<(u64, String)>> {
+    let Some(out) = git_stdout(
+        data_dir,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            from,
+            to,
+            "--",
+            "claims.*.jsonl",
+        ],
+    )?
+    else {
+        bail!("could not list the claims segments added between {from} and {to}");
+    };
+    let log = data_dir.join("claims.jsonl");
+    let mut added: Vec<(u64, String)> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|name| {
+            crate::storage::segments::segment_seq(&log, name).map(|n| (n, name.to_string()))
+        })
+        .collect();
+    added.sort();
+    Ok(added)
+}
+
+/// Before merging `remote_oid`: if this host rotated the claims log since
+/// the merge base and so did the remote, undo this host's rotations and
+/// commit that, so the merge is one rotation against appends. Must run
+/// under the fence held exclusive.
+fn undo_local_rotations_if_remote_rotated(data_dir: &Path, remote_oid: &str) -> Result<()> {
+    let Some(base) = merge_base(data_dir, remote_oid)? else {
+        return Ok(());
+    };
+    let ours = added_claim_segments(data_dir, &base, "HEAD")?;
+    if ours.is_empty() || added_claim_segments(data_dir, &base, remote_oid)?.is_empty() {
+        return Ok(());
+    }
+    let sealed: Vec<PathBuf> = ours.iter().map(|(_, name)| data_dir.join(name)).collect();
+    crate::core::claims::undo_rotations(&data_dir.join("claims.jsonl"), &sealed)?;
+
+    let mut add = Command::new("git");
+    add.current_dir(data_dir)
+        .args(["add", "-A", "--", "claims.jsonl"])
+        .args(ours.iter().map(|(_, name)| name.as_str()));
+    let added = add.output().context("Failed to run git add")?;
+    if !added.status.success() {
+        bail!(
+            "git add failed while undoing a local claims rotation: {}",
+            String::from_utf8_lossy(&added.stderr).trim()
+        );
+    }
+    let committed = Command::new("git")
+        .current_dir(data_dir)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "undo unpushed claims rotation before merging a remote one",
+        ])
+        .output()
+        .context("Failed to run git commit")?;
+    if !committed.status.success() {
+        bail!(
+            "git commit failed while undoing a local claims rotation: {}",
+            String::from_utf8_lossy(&committed.stderr).trim()
+        );
+    }
+    eprintln!(
+        "note: this host and the remote both rotated claims.jsonl; undid this host's unpushed rotation ({}) before merging",
+        ours.iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
 }
 
 /// Whether a repository path is host-local state: its first component is

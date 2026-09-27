@@ -18,22 +18,51 @@ pub fn auto_commit_after_send(data_dir: &Path, channel: &str) {
     }
 }
 
-/// Auto-commit after claiming files/resources.
-pub fn auto_commit_after_claim(data_dir: &Path, patterns: &[String]) {
-    let message = format!("claim {}", patterns.join(", "));
+/// `claims.jsonl` and its sealed segments, as paths relative to `data_dir`.
+///
+/// A rotation (see `core::claims`) commits its own segment, but if that
+/// commit failed, the next claims commit must not record the shrunk log
+/// without the segment it moved the history into: `sync pull` finds
+/// rotations by the segments they add.
+fn claims_files(data_dir: &Path) -> Vec<String> {
+    let log = data_dir.join("claims.jsonl");
+    let mut files = vec!["claims.jsonl".to_string()];
+    if let Ok(segments) = crate::storage::segments::segments(&log) {
+        files.extend(segments.into_iter().filter_map(|(_, path)| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        }));
+    }
+    files
+}
 
-    if let Err(error) = git::commit_files(data_dir, &["claims.jsonl"], &message) {
+fn commit_claims(data_dir: &Path, message: &str) {
+    let files = claims_files(data_dir);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if let Err(error) = git::commit_files(data_dir, &files, message) {
         warn!(%error, "auto-commit failed");
     }
 }
 
+/// Auto-commit after claiming files/resources.
+pub fn auto_commit_after_claim(data_dir: &Path, patterns: &[String]) {
+    commit_claims(data_dir, &format!("claim {}", patterns.join(", ")));
+}
+
 /// Auto-commit after releasing claims.
 pub fn auto_commit_after_release(data_dir: &Path, claim_id: &str) {
-    let message = format!("release claim {}", claim_id);
+    commit_claims(data_dir, &format!("release claim {}", claim_id));
+}
 
-    if let Err(error) = git::commit_files(data_dir, &["claims.jsonl"], &message) {
-        warn!(%error, "auto-commit failed");
-    }
+/// Auto-commit a claims rotation: the new segment and the rewritten log
+/// together, so the commit that shrinks the log carries its history.
+pub fn auto_commit_after_rotation(data_dir: &Path, segment: &Path) {
+    let name = segment
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    commit_claims(data_dir, &format!("rotate claims.jsonl into {name}"));
 }
 
 #[cfg(test)]

@@ -889,6 +889,10 @@ pub enum ClaimsCommands {
         /// File path or pattern to check
         path: String,
     },
+
+    /// Seal claims.jsonl into claims.<n>.jsonl and keep only the records
+    /// that still decide something (done automatically past 2 MiB)
+    Compact,
 }
 
 #[derive(Subcommand)]

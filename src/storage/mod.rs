@@ -3,6 +3,7 @@ pub mod fence;
 pub mod jsonl;
 pub mod locked_json;
 pub mod quarantine;
+pub mod segments;
 pub mod state;
 pub mod watch;
 

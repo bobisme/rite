@@ -320,6 +320,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     limit,
                     since,
                 } => cli::claim::claims(format, all, mine, limit, since, cli.agent.as_deref()),
+                ClaimsCommands::Compact => cli::claim::compact(format),
                 ClaimsCommands::Check { path } => {
                     let safe = cli::claim::check_claim(path, format, cli.agent.as_deref())?;
                     if !safe {

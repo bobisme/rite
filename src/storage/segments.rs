@@ -1,0 +1,447 @@
+//! Sealed segments of an append-only log, and the rewrite that makes one.
+//!
+//! A log `name.jsonl` may have sealed segments `name.<n>.jsonl`, `n` from 1
+//! up. A segment is written once, complete, and never again. What goes into
+//! a segment and what stays in the log is the caller's policy; see
+//! [`crate::core::claims`] ("Rotation") for claims.
+//!
+//! [`replace`] is the one primitive that rewrites the log itself. Like
+//! [`super::quarantine::repair_log`], it holds the data-directory fence
+//! exclusive (so no fenced rite has a data file open) and the log's own
+//! flock (which a rite that predates the fence still takes), writes the new
+//! content to a temp file, fsyncs it, renames it over the log and fsyncs
+//! the directory: a crash leaves either the old log or the new one.
+//!
+//! Unlike a repair, rotation runs unattended, so it also covers the writer
+//! the fence cannot: a pre-fence rite that opened the log just before the
+//! rename and is waiting for the flock on the *old* inode. See
+//! [`salvage`].
+
+use anyhow::{Context, Result};
+use fs2::FileExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::fence;
+use super::locked_json::{fsync_parent_dir, unique_tmp_path};
+
+/// How long [`salvage`] leaves the old inode's flock free for a waiting
+/// pre-fence writer to take it, each round.
+const STRAGGLER_GRACE: Duration = Duration::from_millis(30);
+
+/// How long [`salvage`] waits to re-take the old inode's flock from a
+/// writer that holds it before giving up.
+const STRAGGLER_WAIT: Duration = Duration::from_secs(2);
+
+/// Upper bound on salvage rounds (each one found new bytes).
+const STRAGGLER_ROUNDS: usize = 50;
+
+/// `name.jsonl` -> (`name`, `jsonl`).
+fn stem_and_ext(log: &Path) -> Option<(String, String)> {
+    let stem = log.file_stem()?.to_str()?.to_string();
+    let ext = log.extension()?.to_str()?.to_string();
+    Some((stem, ext))
+}
+
+/// The path of segment `seq` of `log`: `claims.jsonl` -> `claims.<seq>.jsonl`.
+pub fn segment_path(log: &Path, seq: u64) -> PathBuf {
+    let (stem, ext) = stem_and_ext(log).unwrap_or_else(|| ("log".into(), "jsonl".into()));
+    log.with_file_name(format!("{stem}.{seq}.{ext}"))
+}
+
+/// The sequence number of `name` as a segment of `log`, if it is one.
+pub fn segment_seq(log: &Path, name: &str) -> Option<u64> {
+    let (stem, ext) = stem_and_ext(log)?;
+    let digits = name
+        .strip_prefix(&format!("{stem}."))?
+        .strip_suffix(&format!(".{ext}"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Every sealed segment of `log`, oldest (lowest number) first.
+pub fn segments(log: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let dir = log.parent().unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e).with_context(|| format!("Failed to list {}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(seq) = name.to_str().and_then(|n| segment_seq(log, n)) {
+            out.push((seq, entry.path()));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Write `content` as the next sealed segment of `log` and return its path.
+///
+/// The content is written and fsynced under a temp name, then hard-linked
+/// to the segment name, which fails rather than replace an existing file,
+/// so a segment is never overwritten even by a racing writer.
+pub fn seal(log: &Path, content: &[u8]) -> Result<PathBuf> {
+    let tmp = unique_tmp_path(log);
+    let written = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("Failed to create {}", tmp.display()))?;
+        file.write_all(content)
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to fsync {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    let mut seq = segments(log)?.last().map_or(1, |(n, _)| n + 1);
+    let sealed = loop {
+        let path = segment_path(log, seq);
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("Failed to create {}", path.display()));
+            }
+        }
+    };
+    let _ = fs::remove_file(&tmp);
+    fsync_parent_dir(&sealed)?;
+    Ok(sealed)
+}
+
+/// Whether [`replace`] may wait for the fence and the log's flock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// Wait for both.
+    Block,
+    /// Give up ([`Replace::Busy`]) if either is held right now.
+    Try,
+}
+
+/// What [`replace`] did.
+#[derive(Debug)]
+pub enum Replace<R> {
+    /// The fence or the log's flock was held and `Wait::Try` was asked for.
+    Busy,
+    /// The log does not exist, or the closure declined to rewrite it.
+    Declined,
+    /// The log was replaced.
+    Done {
+        /// What the closure returned alongside the new content.
+        value: R,
+        /// Bytes a pre-fence writer appended to the old inode during the
+        /// swap, copied onto the new log. See [`salvage`].
+        salvaged: u64,
+        /// Whether salvage had to give up waiting for such a writer.
+        salvage_gave_up: bool,
+    },
+}
+
+/// Replace the content of the log at `log` (inside `data_dir`) with what `f`
+/// computes from its current content, atomically, under the fence held
+/// exclusive and the log's flock. `f` returns `None` to leave the log alone.
+///
+/// `f` runs under both locks, so anything it writes (a sealed segment) is
+/// in place before the log changes, and nothing can append to the log
+/// between the read `f` sees and the swap.
+pub fn replace<R, F>(data_dir: &Path, log: &Path, wait: Wait, f: F) -> Result<Replace<R>>
+where
+    F: FnOnce(&[u8]) -> Result<Option<(Vec<u8>, R)>>,
+{
+    let _fence = match wait {
+        Wait::Block => fence::exclusive_in(data_dir)?,
+        Wait::Try => match fence::try_exclusive_in(data_dir)? {
+            Some(guard) => guard,
+            None => return Ok(Replace::Busy),
+        },
+    };
+    if !log.exists() {
+        return Ok(Replace::Declined);
+    }
+
+    let mut old =
+        File::open(log).with_context(|| format!("Failed to open file: {}", log.display()))?;
+    match wait {
+        Wait::Block => old
+            .lock_exclusive()
+            .with_context(|| format!("Failed to acquire lock on: {}", log.display()))?,
+        Wait::Try => match old.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() => {
+                return Ok(Replace::Busy);
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to acquire lock on: {}", log.display()));
+            }
+        },
+    }
+    let mut content = Vec::new();
+    old.read_to_end(&mut content)
+        .with_context(|| format!("Failed to read: {}", log.display()))?;
+
+    let Some((replacement, value)) = f(&content)? else {
+        return Ok(Replace::Declined);
+    };
+
+    let mode = old
+        .metadata()
+        .with_context(|| format!("Failed to stat: {}", log.display()))?
+        .permissions()
+        .mode();
+    let tmp = unique_tmp_path(log);
+    let new = (|| -> Result<File> {
+        let mut new = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(mode & 0o7777)
+            .open(&tmp)
+            .with_context(|| format!("Failed to create temp file: {}", tmp.display()))?;
+        new.write_all(&replacement)
+            .with_context(|| format!("Failed to write temp file: {}", tmp.display()))?;
+        new.sync_all()
+            .with_context(|| format!("Failed to fsync temp file: {}", tmp.display()))?;
+        // Held until the swap is complete, salvage included: a pre-fence
+        // writer that opens the log after the rename waits here, behind
+        // anything salvage copies over.
+        new.lock_exclusive()
+            .with_context(|| format!("Failed to lock temp file: {}", tmp.display()))?;
+        Ok(new)
+    })();
+    let mut new = match new {
+        Ok(new) => new,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    if let Err(error) = fs::rename(&tmp, log) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error)
+            .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), log.display()));
+    }
+    fsync_parent_dir(log)?;
+
+    let (salvaged, salvage_gave_up) = salvage(&mut old, content.len() as u64, &mut new, log)?;
+    Ok(Replace::Done {
+        value,
+        salvaged,
+        salvage_gave_up,
+    })
+}
+
+/// Copy onto the new log (`new`, flocked) whatever a pre-fence writer
+/// appended to the old inode (`old`, flocked, originally `old_len` bytes)
+/// after the rename. Returns the bytes copied, and whether a writer held
+/// the old flock too long to wait for.
+///
+/// Such a writer opened the log before the rename and blocked on the old
+/// inode's flock. Released, it reads the old content (which folds the same
+/// as the new one, by the caller's policy), decides, and appends to the old
+/// inode. Copying its bytes while the new log is still flocked puts them
+/// ahead of any writer that opened the new log, so the result is as if it
+/// had run just before the swap. Rounds repeat while they find new bytes.
+fn salvage(old: &mut File, old_len: u64, new: &mut File, log: &Path) -> Result<(u64, bool)> {
+    let mut seen = old_len;
+    for _ in 0..STRAGGLER_ROUNDS {
+        FileExt::unlock(&*old).with_context(|| format!("Failed to unlock: {}", log.display()))?;
+        std::thread::sleep(STRAGGLER_GRACE);
+        let deadline = Instant::now() + STRAGGLER_WAIT;
+        loop {
+            match old.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(e) if e.kind() == fs2::lock_contended_error().kind() => {
+                    if Instant::now() >= deadline {
+                        tracing::warn!(
+                            path = %log.display(),
+                            "rotation: an older rite held the old log's lock too long; anything it appends there is not carried over"
+                        );
+                        return Ok((seen - old_len, true));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Failed to re-lock: {}", log.display()));
+                }
+            }
+        }
+        let len = old
+            .metadata()
+            .with_context(|| format!("Failed to stat: {}", log.display()))?
+            .len();
+        if len <= seen {
+            return Ok((seen - old_len, false));
+        }
+        let mut extra = Vec::with_capacity((len - seen) as usize);
+        old.seek(SeekFrom::Start(seen))
+            .with_context(|| format!("Failed to seek: {}", log.display()))?;
+        Read::by_ref(old)
+            .take(len - seen)
+            .read_to_end(&mut extra)
+            .with_context(|| format!("Failed to read: {}", log.display()))?;
+        new.seek(SeekFrom::End(0))
+            .with_context(|| format!("Failed to seek: {}", log.display()))?;
+        new.write_all(&extra)
+            .with_context(|| format!("Failed to append to: {}", log.display()))?;
+        new.sync_all()
+            .with_context(|| format!("Failed to fsync: {}", log.display()))?;
+        tracing::warn!(
+            path = %log.display(),
+            bytes = extra.len(),
+            "rotation: carried over records an older rite appended during the swap"
+        );
+        seen = len;
+    }
+    Ok((seen - old_len, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn segment_names_round_trip_and_ignore_everything_else() {
+        let log = Path::new("/d/claims.jsonl");
+        assert_eq!(segment_path(log, 7), Path::new("/d/claims.7.jsonl"));
+        assert_eq!(segment_seq(log, "claims.7.jsonl"), Some(7));
+        for other in [
+            "claims.jsonl",
+            "claims..jsonl",
+            "claims.x.jsonl",
+            "claims.1.jsonl.tmp",
+            "hooks.1.jsonl",
+            "claims.1.2.jsonl",
+        ] {
+            assert_eq!(segment_seq(log, other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn seal_never_overwrites_and_numbers_up() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("claims.jsonl");
+        fs::write(&log, b"x\n").unwrap();
+        let a = seal(&log, b"one\n").unwrap();
+        let b = seal(&log, b"two\n").unwrap();
+        assert_eq!(a, dir.path().join("claims.1.jsonl"));
+        assert_eq!(b, dir.path().join("claims.2.jsonl"));
+        assert_eq!(fs::read(&a).unwrap(), b"one\n");
+        assert_eq!(fs::read(&b).unwrap(), b"two\n");
+        assert_eq!(
+            segments(&log).unwrap(),
+            vec![(1, a), (2, b)],
+            "no temp files are left behind as segments"
+        );
+    }
+
+    #[test]
+    fn replace_swaps_content_and_declines_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("claims.jsonl");
+        fs::write(&log, b"a\nb\n").unwrap();
+        let declined: Replace<()> = replace(dir.path(), &log, Wait::Block, |_| Ok(None)).unwrap();
+        assert!(matches!(declined, Replace::Declined));
+        assert_eq!(fs::read(&log).unwrap(), b"a\nb\n");
+
+        let done = replace(dir.path(), &log, Wait::Block, |c| {
+            assert_eq!(c, b"a\nb\n");
+            Ok(Some((b"b\n".to_vec(), 1)))
+        })
+        .unwrap();
+        assert!(matches!(
+            done,
+            Replace::Done {
+                value: 1,
+                salvaged: 0,
+                ..
+            }
+        ));
+        assert_eq!(fs::read(&log).unwrap(), b"b\n");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != fence::FENCE_FILE)
+            .collect();
+        assert_eq!(names, vec!["claims.jsonl"], "no temp file left behind");
+    }
+
+    #[test]
+    fn replace_is_busy_rather_than_waiting_under_try() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("claims.jsonl");
+        fs::write(&log, b"a\n").unwrap();
+        // Another process's flock on the log (a second fd is a second locker).
+        let other = File::open(&log).unwrap();
+        other.lock_shared().unwrap();
+        let busy: Replace<()> = replace(dir.path(), &log, Wait::Try, |_| {
+            panic!("must not read under a held lock")
+        })
+        .unwrap();
+        assert!(matches!(busy, Replace::Busy));
+    }
+
+    /// A pre-fence writer (flock only) that opened the log before the swap
+    /// and appends after it: its record must end up in the new log, after
+    /// the replacement content and before anything written to the new file.
+    #[test]
+    fn a_pre_fence_writer_waiting_on_the_old_inode_is_carried_over() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("claims.jsonl");
+        fs::write(&log, b"old-1\nold-2\n").unwrap();
+
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let straggler = {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                // Opened before the swap, like a rite that predates the fence.
+                let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+                opened_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                f.lock_exclusive().unwrap(); // waits: replace holds it
+                f.write_all(b"straggler\n").unwrap();
+                f.sync_all().unwrap();
+            })
+        };
+        opened_rx.recv().unwrap();
+
+        let done = replace(dir.path(), &log, Wait::Block, |_| {
+            go_tx.send(()).unwrap();
+            // Give the straggler time to block on the old inode's flock.
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(Some((b"kept\n".to_vec(), ())))
+        })
+        .unwrap();
+        straggler.join().unwrap();
+        match done {
+            Replace::Done {
+                salvaged,
+                salvage_gave_up,
+                ..
+            } => {
+                assert_eq!(salvaged, b"straggler\n".len() as u64);
+                assert!(!salvage_gave_up);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&log).unwrap(), b"kept\nstraggler\n");
+    }
+}

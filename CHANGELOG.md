@@ -7,6 +7,23 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Added
 
+- **The claims log rotates, so claim decisions stop slowing down with
+  history** (bn-2ozh). Every `claims stake|check`, session and hook claim
+  folded the whole of `claims.jsonl` (46k records, ~43 ms, most of it
+  under the log's lock). Rotation is **opt-in**: `rite claims compact`
+  rotates on demand, and setting `RITE_CLAIMS_ROTATE_BYTES` (suggested
+  2097152) makes a stake rotate automatically past that size. Rotation seals the whole log as `claims.<n>.jsonl`, which is never
+  written again, and rewrites `claims.jsonl` to the records that still
+  decide something: every claim held within the last day, with the records
+  both the current fold and older rites' file-order fold depend on. Older
+  rites read only `claims.jsonl` and see exactly what they saw before.
+  `claims list --all` also reads
+  the segments, so it still shows the whole history. With `rite sync`, the
+  rotation is committed with its segment, and `sync pull` undoes this
+  host's unpushed rotation first when the remote rotated too (see
+  `core::claims`, "Rotation", for why a union merge of two rotations is
+  not safe for older rites).
+
 - **Structured output for claims commands, and a JSON error envelope**
   (bn-bgb0, bn-1y27). Text output is unchanged.
   - `rite claims stake`, `refresh` and `release` honour `--format json`:

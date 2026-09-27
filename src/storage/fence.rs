@@ -188,6 +188,19 @@ pub fn exclusive_in(data_dir: &Path) -> Result<FenceGuard> {
     acquire(data_dir, FenceMode::Exclusive)
 }
 
+/// Take `data_dir`'s fence exclusive only if nobody holds it right now:
+/// `None` when another process (or thread) holds it, or this thread holds
+/// it shared. For work that is optional and must never wait on the fence,
+/// such as rotation triggered from inside another command, which may be a
+/// child of a process that holds the fence shared while it waits for this
+/// one.
+pub fn try_exclusive_in(data_dir: &Path) -> Result<Option<FenceGuard>> {
+    if held_mode(data_dir) == Some(FenceMode::Shared) {
+        return Ok(None);
+    }
+    acquire_with(data_dir, FenceMode::Exclusive, false)
+}
+
 /// Hold the fence shared for an operation on `path`: the current data
 /// directory's fence when `path` is inside it, nothing otherwise. This is
 /// what the storage primitives call first.
@@ -211,6 +224,12 @@ pub fn held_mode(data_dir: &Path) -> Option<FenceMode> {
 }
 
 fn acquire(dir: &Path, mode: FenceMode) -> Result<FenceGuard> {
+    acquire_with(dir, mode, true)?.context("the data-directory fence was not acquired")
+}
+
+/// [`acquire`], or with `wait` false, `Ok(None)` instead of waiting when
+/// another holder has the flock.
+fn acquire_with(dir: &Path, mode: FenceMode, wait: bool) -> Result<Option<FenceGuard>> {
     let path = fence_path(dir);
 
     let reentered = HELD.with(|held| -> Result<bool> {
@@ -228,31 +247,41 @@ fn acquire(dir: &Path, mode: FenceMode) -> Result<FenceGuard> {
         Ok(true)
     })?;
     if reentered {
-        return Ok(FenceGuard {
+        return Ok(Some(FenceGuard {
             path: Some(path),
             _not_send: PhantomData,
-        });
+        }));
     }
 
     // Nothing can be merged into, renamed in, or appended to a directory
     // that does not exist; there is nothing to fence.
     if !dir.is_dir() {
-        return Ok(FenceGuard::none());
+        return Ok(Some(FenceGuard::none()));
     }
 
     let Some(file) = open_fence(&path)? else {
-        return Ok(FenceGuard::none());
+        return Ok(Some(FenceGuard::none()));
     };
-    match mode {
-        FenceMode::Shared => file.lock_shared(),
-        FenceMode::Exclusive => file.lock_exclusive(),
+    let locked = match (mode, wait) {
+        (FenceMode::Shared, true) => file.lock_shared(),
+        (FenceMode::Exclusive, true) => file.lock_exclusive(),
+        (FenceMode::Shared, false) => FileExt::try_lock_shared(&file),
+        (FenceMode::Exclusive, false) => FileExt::try_lock_exclusive(&file),
+    };
+    match locked {
+        Ok(()) => {}
+        Err(error) if !wait && error.kind() == fs2::lock_contended_error().kind() => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to acquire the data-directory fence {}",
+                    path.display()
+                )
+            });
+        }
     }
-    .with_context(|| {
-        format!(
-            "Failed to acquire the data-directory fence {}",
-            path.display()
-        )
-    })?;
 
     HELD.with(|held| {
         held.borrow_mut().push(Held {
@@ -262,10 +291,10 @@ fn acquire(dir: &Path, mode: FenceMode) -> Result<FenceGuard> {
             _file: file,
         })
     });
-    Ok(FenceGuard {
+    Ok(Some(FenceGuard {
         path: Some(path),
         _not_send: PhantomData,
-    })
+    }))
 }
 
 /// Open (creating if needed) the fence file. A data directory this process

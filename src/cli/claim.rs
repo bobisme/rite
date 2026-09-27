@@ -576,8 +576,13 @@ pub fn claims(
     let current_agent = resolve_agent(agent).unwrap_or_default();
 
     // A listing: it shows what it could read (the storage layer warns about
-    // any unreadable line) rather than refusing.
-    let set = claimset::read_for_display(&claims_path())?;
+    // any unreadable line) rather than refusing. `--all` shows history, and
+    // claims that ended long ago are only in the sealed segments.
+    let set = if show_all {
+        claimset::read_history_for_display(&claims_path())?
+    } else {
+        claimset::read_for_display(&claims_path())?
+    };
 
     // Parse --since time if provided
     let since_time = if let Some(ref since_str) = since {
@@ -1476,4 +1481,79 @@ mod legacy_differential {
             }
         }
     }
+}
+
+#[derive(Serialize)]
+struct CompactOutput {
+    rotated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_before: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_after: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pruned_claims: Option<usize>,
+}
+
+/// `rite claims compact`: rotate the claims log now (see `core::claims`,
+/// "Rotation"), waiting for the data directory if it is busy.
+pub fn compact(format: OutputFormat) -> Result<()> {
+    let dir = data_dir();
+    let rotated = claimset::rotate(&claims_path(), claimset::Wait::Block, Utc::now(), || {
+        claimset::sync_anchor(&dir)
+    })?;
+    let output = match &rotated {
+        claimset::Rotated::Done(r) => {
+            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
+            CompactOutput {
+                rotated: true,
+                reason: None,
+                segment: Some(r.segment.display().to_string()),
+                records_before: Some(r.records_before),
+                records_after: Some(r.records_after),
+                bytes_before: Some(r.bytes_before),
+                bytes_after: Some(r.bytes_after),
+                pruned_claims: Some(r.pruned_claims),
+            }
+        }
+        claimset::Rotated::Busy | claimset::Rotated::Skipped(_) => CompactOutput {
+            rotated: false,
+            reason: Some(match &rotated {
+                claimset::Rotated::Skipped(reason) => reason.clone(),
+                _ => "the data directory is busy".to_string(),
+            }),
+            segment: None,
+            records_before: None,
+            records_after: None,
+            bytes_before: None,
+            bytes_after: None,
+            pruned_claims: None,
+        },
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        _ => match &rotated {
+            claimset::Rotated::Done(r) => println!(
+                "Sealed {} records ({} bytes) as {}; claims.jsonl keeps {} records ({} bytes), {} ended claims left out.",
+                r.records_before,
+                r.bytes_before,
+                r.segment.display(),
+                r.records_after,
+                r.bytes_after,
+                r.pruned_claims
+            ),
+            _ => println!(
+                "Not rotated: {}.",
+                output.reason.as_deref().unwrap_or_default()
+            ),
+        },
+    }
+    Ok(())
 }

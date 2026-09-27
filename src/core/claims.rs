@@ -174,9 +174,152 @@
 //!    its old place and even `holder_of`'s choice among several holders is
 //!    preserved. Listings that show released and expired claims (`claims
 //!    list --all`) are not preserved.
+//!
+//! # Rotation: sealed segments, and an active log that stands alone
+//!
+//! Every decision folds the whole log under its lock, so its cost grows
+//! with the log's history, not with what is held (46k records, ~43 ms per
+//! `claims stake|check` and `sessions list` in September 2026). Rotation
+//! ([`rotate`]) bounds it. Under the data-directory fence held exclusive
+//! and the log's own flock:
+//!
+//! 1. the whole log `x`, byte for byte, becomes the next sealed segment
+//!    `claims.<n>.jsonl` (written to a temp file, fsynced, then linked into
+//!    place, so an existing segment is never overwritten). A segment is
+//!    never written again.
+//! 2. `claims.jsonl` is replaced (temp file, fsync, rename) by `K(x)`: the
+//!    lines of `x` that [`retained`] keeps, verbatim and in their order.
+//!
+//! There is no separate snapshot file. `K(x)` *is* the snapshot, and it is
+//! stored where every build, old or new, already reads: every reader goes
+//! on reading only `claims.jsonl`, and the hot paths do not change. Only
+//! `claims list --all` reads the segments, to keep showing the history
+//! (see [`read_history_for_display`]).
+//!
+//! ## What `K(x)` keeps, and why both folds stay exact
+//!
+//! A rite older than bn-10ov does not order by the key: it folds by file
+//! position (the last record of an id wins, and `rite sessions` inherits
+//! the owner of the last record that names one). Old builds read only
+//! `claims.jsonl` and will keep running on other hosts, and in long-lived
+//! processes on this one, after an upgrade. So `K(x)` keeps, for every id
+//! it does not prune, the records *both* folds depend on: the key winner
+//! and the key owner record (as [`ClaimSet::compacted`]), and the
+//! file-last record and the file-last record that names an owner. That is
+//! one to four lines per id, and on a log one host wrote, one or two.
+//!
+//! Both folds are "per id, the maximum under an order that breaks ties by
+//! position" (the key, or position alone), for the winner and for the
+//! owner. Let `S` be a subsequence of `x`, in `x`'s order, holding each
+//! such maximum. Then for any `y`, `f(S ++ y) == f(x ++ y)` for both folds:
+//! the maximum over `S ++ y` is the greater of the maxima over `S` and over
+//! `y`; the maximum over `S` is the one over `x`, because `S` contains it
+//! and keeps the relative order the tiebreak compares; and `y` still comes
+//! after it. So an old build reading the rotated log sees exactly what it
+//! saw before the rotation, and so does a new one. The proptests
+//! `rotation_is_exact_for_the_key_fold` and
+//! `rotation_is_exact_for_the_file_order_fold` check this over repeated
+//! rotations at random points of merged logs.
+//!
+//! The same argument shows `f(x ++ S ++ y) == f(x ++ y)`: re-appending
+//! kept lines after the lines they were copied from changes nothing. That
+//! is what makes a segment followed by the next segment (which starts with
+//! the first one's kept lines) fold like the history it came from.
+//!
+//! ## Pruning
+//!
+//! A claim whose every record in `x` is unheld at `now - PRUNE_GRACE`
+//! (`!is_active(record, _)` for each record, not just the winner, so it
+//! holds for both folds) is dropped from `K(x)` altogether; it stays in
+//! the segment. This is property 2 with a rule that needs no TTL bound
+//! (`--ttl` is unbounded). A grace of a day absorbs clock skew between
+//! hosts: a claim this host sees as long dead is not merely just-expired
+//! on a host whose clock is behind. What pruning gives up, as property 2
+//! says:
+//!
+//! - a stale record of a pruned id that a sync merge appends later (written
+//!   by a host that had not seen the claim end) now wins where the pruned
+//!   winner beat it. It can only make the claim look held when it is not:
+//!   a fail-closed error, bounded by that record's own `expires_at`;
+//! - an ownerless record a pre-owner rite writes for a pruned id no longer
+//!   inherits the owner. That needs a rite old enough to predate `owner` to
+//!   extend a claim that ended a day ago.
+//!
+//! ## Git sync
+//!
+//! Rotation rewrites `claims.jsonl`, a non-append change, and `rite sync
+//! pull` merges it with `merge=union` (`.gitattributes`). A union merge
+//! applies each side's non-overlapping changes and resolves an overlapping
+//! region by writing *ours*, then *theirs*. One host rotating while
+//! another appends: the appending side's diff from the merge base is an
+//! insertion at the base's end. The rotating side's diff deletes lines and
+//! inserts at the end. Two cases:
+//!
+//! - **The appending host merges** (ours = its appends). A deletion region
+//!   that touches the base's end conflicts with the insertion; union writes
+//!   the appending side's version (the deleted base lines, then its
+//!   appends) *before* the rotated side's version. The deleted lines come
+//!   back, but ahead of every line that superseded them. Both folds agree
+//!   with the unrotated merge.
+//! - **The rotating host merges** (ours = the rotation). Now the rotating
+//!   side's version comes first, and any base line it deleted from the
+//!   region at the base's end would come back *after* its newer records: an
+//!   old build would fold the stale line last (reproduced in
+//!   `tests/claims_rotation.rs`). So rotation also keeps the *anchor*: the
+//!   last line of `claims.jsonl` at `B`, the merge base of `HEAD` and
+//!   `origin/main` when it rotates. A later merge whose base predates the
+//!   rotation has `B` as its base: a pre-rotation commit that the remote
+//!   also has is one this host pushed or fetched and merged, so it is an
+//!   ancestor of `B`, and `B` is itself on the remote. With `B`'s last line
+//!   kept, no deletion touches the base's end, and the only overlap left is
+//!   the two insertions, written ours then theirs like any merge of
+//!   appends. If the anchor is not in the log, rotation refuses. With no
+//!   `origin/main` there is nothing to merge with, and nothing to anchor.
+//! - **Both hosts rotated** since the merge base. The two deletion sets
+//!   overlap throughout the file, and union can leave a line one side kept
+//!   after the other side's newer record. The new fold still orders by key
+//!   and is right; an old build's file-order fold is not. So before `sync
+//!   pull` merges, it undoes this host's unpushed rotations when the remote
+//!   also rotated ([`undo_rotations`]): `claims.jsonl` becomes those
+//!   segments, oldest first, followed by the current log, and the unpushed
+//!   segments are deleted. By the argument above that folds like the
+//!   unrotated log, and the merge is then the first case. Old builds never
+//!   rotate, so an old build's pull can only ever meet one rotating side.
+//!
+//! These cases assume what `rite sync` does: every host pulls from and
+//! pushes to one remote, and only `rite sync pull` merges. A manual `git
+//! pull` of a remote rotation onto an unpushed local one, or a host that
+//! merges from another host directly, bypasses the undo.
+//!
+//! ## Rites that predate the fence
+//!
+//! A rite without the fence (0.35.1 and older) still takes the log's
+//! flock. Rotation holds that flock on the old file while it rewrites, so
+//! such a writer that opened `claims.jsonl` just before the rename waits
+//! on the *old* inode, then appends there, where nobody reads. Rotation
+//! therefore keeps the new file flocked after the rename, releases the old
+//! one, waits briefly, re-takes it and copies anything appended to it onto
+//! the new log before any other writer can reach the new file. Those
+//! writers decided on the old content, which folds the same, so the result
+//! is as if they ran just before the rotation. The residual gap is a
+//! pre-fence process that opened the file before the rename and stalled
+//! for longer than that wait before taking the flock.
+//!
+//! ## When
+//!
+//! Only when the operator opts in: `rite claims compact`, or
+//! `RITE_CLAIMS_ROTATE_BYTES` set (suggested: [`SUGGESTED_ROTATE_BYTES`]),
+//! after which a successful [`append_if`] (every stake, and every session
+//! and hook claim) rotates once the log exceeds [`rotate_bytes`]: cheap to
+//! check (a `stat`). It never waits for the fence
+//! outright, since the caller may be a child of a process that holds it
+//! shared and is waiting for this one; it retries for a quarter second and
+//! otherwise leaves the rotation to a later append. Rotation is skipped when fewer
+//! than half the bytes would go. `rite claims compact` rotates on demand
+//! and waits for the fence.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -187,6 +330,8 @@ use crate::core::claim_pattern;
 use crate::storage::jsonl::{
     ScanIssues, append_if_reporting, read_records, read_records_reporting,
 };
+pub use crate::storage::segments::Wait;
+use crate::storage::segments::{self, Replace};
 
 /// Whether `claim` has run out of time at `now`: `expires_at <= now`.
 pub fn is_expired(claim: &FileClaim, now: DateTime<Utc>) -> bool {
@@ -482,7 +627,376 @@ where
     if let Some(d) = damage {
         return Err(refuse(path, d));
     }
+    if appended {
+        maybe_rotate(path);
+    }
     Ok(appended)
+}
+
+/// Read the claims log at `path` and all its sealed segments, for a
+/// listing of history (`claims list --all`): pruned claims are only in the
+/// segments. Folding the segments in order and then the log gives the fold
+/// of the unrotated history (module docs, "Rotation").
+pub fn read_history_for_display(path: &Path) -> Result<ClaimSet> {
+    let mut records: Vec<FileClaim> = Vec::new();
+    for (_, segment) in segments::segments(path)? {
+        records.extend(
+            read_records::<FileClaim>(&segment)
+                .with_context(|| format!("Failed to read {}", segment.display()))?,
+        );
+    }
+    records.extend(
+        read_records::<FileClaim>(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?,
+    );
+    Ok(ClaimSet::fold(&records))
+}
+
+/// Suggested threshold for automatic rotation once an operator opts in:
+/// 2 MiB, about 9k records.
+pub const SUGGESTED_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Opts in to automatic rotation past this many bytes; unset or `0` means
+/// never.
+pub const ROTATE_BYTES_ENV: &str = "RITE_CLAIMS_ROTATE_BYTES";
+
+/// The automatic rotation threshold in bytes, `0` for never.
+///
+/// Off by default. Rotation rewrites `claims.jsonl`, a file that `rite
+/// sync` shares with other hosts, and creates its own commit there; the
+/// first rotation of a long-lived store is a large, hard-to-reverse change
+/// to shared data. It must be a deliberate operator choice (`rite claims
+/// compact`, or this variable), never a side effect of the first stake
+/// after an upgrade.
+pub fn rotate_bytes() -> u64 {
+    std::env::var(ROTATE_BYTES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// How long after every record of a claim stopped being held rotation may
+/// leave the claim out of the active log. See the module docs ("Pruning").
+pub fn prune_grace() -> chrono::Duration {
+    chrono::Duration::days(1)
+}
+
+/// Which records of the whole log `records` (in log order) a rotated log
+/// keeps: for every claim with a record held at `prune_before` (or with a
+/// record at one of `anchors`, or every claim when `prune_before` is
+/// `None`), its key winner and key owner record, and its file-last record
+/// and file-last record naming an owner; and every record at `anchors`. See
+/// the module docs ("Rotation").
+pub fn retained(
+    records: &[FileClaim],
+    anchors: &[usize],
+    prune_before: Option<DateTime<Utc>>,
+) -> Vec<bool> {
+    struct Picks {
+        key_winner: usize,
+        key_owner: Option<usize>,
+        file_last: usize,
+        file_owner: Option<usize>,
+        live: bool,
+    }
+    let mut picks: std::collections::HashMap<Ulid, Picks> = Default::default();
+    for (pos, record) in records.iter().enumerate() {
+        let named = record.owner.is_some();
+        let live = prune_before.is_none_or(|t| is_active(record, t));
+        let Some(p) = picks.get_mut(&record.id) else {
+            picks.insert(
+                record.id,
+                Picks {
+                    key_winner: pos,
+                    key_owner: named.then_some(pos),
+                    file_last: pos,
+                    file_owner: named.then_some(pos),
+                    live,
+                },
+            );
+            continue;
+        };
+        if supersedes(record, &records[p.key_winner]) {
+            p.key_winner = pos;
+        }
+        if named && p.key_owner.is_none_or(|o| supersedes(record, &records[o])) {
+            p.key_owner = Some(pos);
+        }
+        p.file_last = pos;
+        if named {
+            p.file_owner = Some(pos);
+        }
+        p.live |= live;
+    }
+
+    let pinned: std::collections::HashSet<Ulid> = anchors.iter().map(|&i| records[i].id).collect();
+    let mut keep = vec![false; records.len()];
+    for (id, p) in &picks {
+        if !p.live && !pinned.contains(id) {
+            continue;
+        }
+        for i in [
+            Some(p.key_winner),
+            p.key_owner,
+            Some(p.file_last),
+            p.file_owner,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            keep[i] = true;
+        }
+    }
+    for &i in anchors {
+        keep[i] = true;
+    }
+    keep
+}
+
+/// What one rotation did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rotation {
+    /// The sealed segment now holding the whole pre-rotation log.
+    pub segment: PathBuf,
+    pub records_before: usize,
+    pub records_after: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Claims with no record left in the active log.
+    pub pruned_claims: usize,
+    /// Bytes a pre-fence rite appended during the swap, carried over.
+    pub salvaged_bytes: u64,
+}
+
+/// The result of [`rotate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rotated {
+    Done(Rotation),
+    /// `Wait::Try` was asked for and another rite held the fence or the log.
+    Busy,
+    /// Nothing changed, and why.
+    Skipped(String),
+}
+
+/// The active log a rotation of `content` would leave, or why it will not.
+fn plan(
+    content: &[u8],
+    prune_before: DateTime<Utc>,
+    anchor: Option<&[u8]>,
+) -> std::result::Result<(Vec<u8>, usize, usize, usize), String> {
+    if content.is_empty() {
+        return Err("the log is empty".into());
+    }
+    if content.last() != Some(&b'\n') {
+        return Err(
+            "the log ends in an unterminated line; run `rite doctor` (or let the next append terminate it)"
+                .into(),
+        );
+    }
+    // Every line, blank ones dropped, with its byte range.
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut records: Vec<FileClaim> = Vec::new();
+    for (n, line) in content.split_inclusive(|&b| b == b'\n').enumerate() {
+        let body = &line[..line.len() - 1];
+        if body.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<FileClaim>(body) {
+            Ok(record) => {
+                lines.push(line);
+                records.push(record);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "line {} does not parse ({e}); a damaged log is never rotated, see `rite doctor`",
+                    n + 1
+                ));
+            }
+        }
+    }
+    if records.is_empty() {
+        return Err("the log has no records".into());
+    }
+    let mut anchors = Vec::new();
+    if let Some(anchor) = anchor {
+        let anchor = anchor.strip_suffix(b"\n").unwrap_or(anchor);
+        // Every copy: after `undo_rotations` a line can appear twice, and
+        // which one git's diff pairs with the base's is not ours to choose.
+        anchors.extend((0..lines.len()).filter(|&i| &lines[i][..lines[i].len() - 1] == anchor));
+        if anchors.is_empty() {
+            return Err(
+                "the last line of claims.jsonl at the merge base with origin/main is not in the log, so a merge could not be kept safe; sync first"
+                    .into(),
+            );
+        }
+    }
+
+    let keep = retained(&records, &anchors, Some(prune_before));
+    let mut out = Vec::new();
+    let mut kept_ids = std::collections::HashSet::new();
+    let mut all_ids = std::collections::HashSet::new();
+    for ((line, record), &k) in lines.iter().zip(&records).zip(&keep) {
+        all_ids.insert(record.id);
+        if k {
+            out.extend_from_slice(line);
+            kept_ids.insert(record.id);
+        }
+    }
+    if out.len() * 2 > content.len() {
+        return Err(format!(
+            "only {} of {} bytes would go; rotation waits until at least half can",
+            content.len() - out.len(),
+            content.len()
+        ));
+    }
+    let records_after = keep.iter().filter(|&&k| k).count();
+    Ok((
+        out,
+        records.len(),
+        records_after,
+        all_ids.len() - kept_ids.len(),
+    ))
+}
+
+/// Rotate the claims log at `path` (see the module docs, "Rotation"): seal
+/// all of it as the next segment and replace it with the records that still
+/// decide something. `anchor` is called under the locks and returns the
+/// line a merge needs kept (the last line of `claims.jsonl` at the merge
+/// base with `origin/main`), `None` when the data directory does not sync.
+pub fn rotate<A>(path: &Path, wait: Wait, now: DateTime<Utc>, anchor: A) -> Result<Rotated>
+where
+    A: FnOnce() -> Result<Option<Vec<u8>>>,
+{
+    let data_dir = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let mut skipped = None;
+    let outcome = segments::replace(data_dir, path, wait, |content| {
+        let anchor = anchor()?;
+        match plan(content, now - prune_grace(), anchor.as_deref()) {
+            Err(reason) => {
+                skipped = Some(reason);
+                Ok(None)
+            }
+            Ok((kept, records_before, records_after, pruned_claims)) => {
+                let segment = segments::seal(path, content)?;
+                let rotation = Rotation {
+                    segment,
+                    records_before,
+                    records_after,
+                    bytes_before: content.len() as u64,
+                    bytes_after: kept.len() as u64,
+                    pruned_claims,
+                    salvaged_bytes: 0,
+                };
+                Ok(Some((kept, rotation)))
+            }
+        }
+    })?;
+    Ok(match outcome {
+        Replace::Busy => Rotated::Busy,
+        Replace::Declined => Rotated::Skipped(skipped.unwrap_or_else(|| "no claims log".into())),
+        Replace::Done {
+            value, salvaged, ..
+        } => Rotated::Done(Rotation {
+            salvaged_bytes: salvaged,
+            ..value
+        }),
+    })
+}
+
+/// The anchor [`rotate`] needs in a data directory synced with git: the last
+/// line of `claims.jsonl` at the merge base of `HEAD` and `origin/main`.
+pub fn sync_anchor(data_dir: &Path) -> Result<Option<Vec<u8>>> {
+    crate::sync::git::merge_base_last_line(data_dir, "claims.jsonl")
+}
+
+/// Rotate once `path` has outgrown [`rotate_bytes`], if the fence is free
+/// right now. Best effort: the append that called this already succeeded,
+/// and a rotation that does not happen now happens on a later append.
+fn maybe_rotate(path: &Path) {
+    let limit = rotate_bytes();
+    if limit == 0 || std::fs::metadata(path).map_or(true, |m| m.len() < limit) {
+        return;
+    }
+    let Some(data_dir) = path.parent() else {
+        return;
+    };
+    // The caller holds the fence (and maybe the log's flock) on this thread;
+    // taking it exclusive here would fail or deadlock.
+    if crate::storage::fence::held_mode(data_dir).is_some() {
+        return;
+    }
+    // Retry briefly: fenced operations are short, so a moment with no
+    // holder usually comes soon, while waiting outright could deadlock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let outcome = loop {
+        match rotate(path, Wait::Try, Utc::now(), || sync_anchor(data_dir)) {
+            Ok(Rotated::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => break other,
+        }
+    };
+    match outcome {
+        Ok(Rotated::Done(rotation)) => {
+            tracing::info!(
+                segment = %rotation.segment.display(),
+                records_before = rotation.records_before,
+                records_after = rotation.records_after,
+                "rotated claims log"
+            );
+            crate::sync::auto_commit::auto_commit_after_rotation(data_dir, &rotation.segment);
+        }
+        Ok(Rotated::Busy) => {
+            tracing::debug!("claims log not rotated: the data directory stayed busy");
+        }
+        Ok(Rotated::Skipped(reason)) => {
+            tracing::debug!(%reason, "claims log not rotated");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "claims log rotation failed");
+        }
+    }
+}
+
+/// Undo this host's unpushed rotations `segments` (oldest first) before a
+/// merge with a remote that rotated too (module docs, "Git sync"): the log
+/// becomes those segments followed by its current content, which folds the
+/// same for every build, and the segments are deleted. They were never
+/// pushed, so no other host has them.
+pub fn undo_rotations(path: &Path, sealed: &[PathBuf]) -> Result<()> {
+    let data_dir = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let _fence = crate::storage::fence::exclusive_in(data_dir)?;
+    let outcome = segments::replace(data_dir, path, Wait::Block, |content| {
+        let mut out = Vec::new();
+        for segment in sealed {
+            let bytes = std::fs::read(segment)
+                .with_context(|| format!("Failed to read {}", segment.display()))?;
+            out.extend_from_slice(&bytes);
+            if out.last().is_some_and(|&b| b != b'\n') {
+                out.push(b'\n');
+            }
+        }
+        out.extend_from_slice(content);
+        Ok(Some((out, ())))
+    })?;
+    if matches!(outcome, Replace::Declined) {
+        // No log at all: the segments are the whole history.
+        let mut out = Vec::new();
+        for segment in sealed {
+            out.extend(std::fs::read(segment)?);
+        }
+        std::fs::write(path, out)?;
+    }
+    for segment in sealed {
+        std::fs::remove_file(segment)
+            .with_context(|| format!("Failed to remove {}", segment.display()))?;
+    }
+    crate::storage::locked_json::fsync_parent_dir(path)?;
+    Ok(())
 }
 
 /// Generators shared by the differential proptests in each caller module.
@@ -727,6 +1241,49 @@ mod tests {
         x.iter().chain(y).cloned().collect()
     }
 
+    /// No pruning.
+    fn never_prune() -> Option<DateTime<Utc>> {
+        None
+    }
+
+    /// Rotate in memory the way [`rotate`] does, at each of `cuts` (record
+    /// counts, taken in order and clamped): keep what [`retained`] keeps
+    /// (with the record at `pin`, if it exists, anchored as a sync anchor
+    /// would be), then go on appending. Returns the active log and
+    /// the ids some rotation dropped entirely.
+    fn rotate_at(
+        log: &[FileClaim],
+        cuts: &[usize],
+        pin: Option<usize>,
+        prune_before: Option<DateTime<Utc>>,
+    ) -> (Vec<FileClaim>, std::collections::HashSet<Ulid>) {
+        let mut cuts: Vec<usize> = cuts.iter().map(|&c| c.min(log.len())).collect();
+        cuts.sort();
+        let mut active: Vec<FileClaim> = Vec::new();
+        let mut pruned = std::collections::HashSet::new();
+        let mut from = 0;
+        for cut in cuts {
+            active.extend_from_slice(&log[from..cut]);
+            from = cut;
+            if active.is_empty() {
+                continue;
+            }
+            let anchors: Vec<usize> = pin.filter(|&p| p < active.len()).into_iter().collect();
+            let keep = retained(&active, &anchors, prune_before);
+            let before: std::collections::HashSet<Ulid> = active.iter().map(|r| r.id).collect();
+            active = active
+                .into_iter()
+                .zip(keep)
+                .filter(|(_, k)| *k)
+                .map(|(r, _)| r)
+                .collect();
+            let after: std::collections::HashSet<Ulid> = active.iter().map(|r| r.id).collect();
+            pruned.extend(before.difference(&after));
+        }
+        active.extend_from_slice(&log[from..]);
+        (active, pruned)
+    }
+
     proptest! {
         #[test]
         fn fold_matches_reference(log in arb_merged_log()) {
@@ -829,6 +1386,88 @@ mod tests {
                 full.holder_of(&pattern, t).map(|c| c.id),
                 pruned.holder_of(&pattern, t).map(|c| c.id)
             );
+        }
+
+        /// Rotation (module docs): rotating at any points of any merged
+        /// log, then appending the rest, folds exactly like the unrotated
+        /// log under the key order, when nothing is pruned.
+        #[test]
+        fn rotation_is_exact_for_the_key_fold(
+            log in arb_merged_log(),
+            cuts in proptest::collection::vec(0usize..16, 0..4),
+            pin in proptest::option::of(0usize..16),
+        ) {
+            let (active, _) = rotate_at(&log, &cuts, pin, never_prune());
+            prop_assert_eq!(ClaimSet::fold(&active), ClaimSet::fold(&log));
+        }
+
+        /// The same for the fold a rite older than bn-10ov does, by file
+        /// position, reading only the active log.
+        #[test]
+        fn rotation_is_exact_for_the_file_order_fold(
+            log in arb_merged_log(),
+            cuts in proptest::collection::vec(0usize..16, 0..4),
+            pin in proptest::option::of(0usize..16),
+        ) {
+            let (active, _) = rotate_at(&log, &cuts, pin, never_prune());
+            prop_assert_eq!(file_order_fold(&active), file_order_fold(&log));
+        }
+
+        /// With pruning, both folds keep every claim held at any
+        /// `t >= prune_before` exactly as it is in the unrotated log (the
+        /// owner aside, for a claim pruned and written again by a later
+        /// ownerless record). The only other difference allowed is the
+        /// fail-closed one: a pruned claim that a stale later record makes
+        /// look held.
+        #[test]
+        fn rotation_with_pruning_never_frees_a_held_claim(
+            log in arb_merged_log(),
+            cuts in proptest::collection::vec(0usize..16, 0..4),
+            prune_before in arb_now(),
+            later in 0i64..4,
+        ) {
+            let t = prune_before + Duration::seconds(later);
+            let (active, pruned) = rotate_at(&log, &cuts, None, Some(prune_before));
+            let rot = ClaimSet::fold(&active);
+            let full = ClaimSet::fold(&log);
+            let key = |set: &ClaimSet| set.active(t).cloned().collect::<Vec<_>>();
+            let old = |records: &[FileClaim]| {
+                file_order_fold(records).into_iter().filter(|c| held(c, t)).collect::<Vec<_>>()
+            };
+            for (full, rot) in [(key(&full), key(&rot)), (old(&log), old(&active))] {
+                for c in &full {
+                    let r = rot.iter().find(|r| r.id == c.id);
+                    prop_assert!(r.is_some(), "held claim {} freed by rotation", c.id);
+                    let r = r.unwrap();
+                    if pruned.contains(&c.id) {
+                        prop_assert_eq!(FileClaim { owner: None, ..r.clone() }, FileClaim { owner: None, ..c.clone() });
+                    } else {
+                        prop_assert_eq!(r, c);
+                    }
+                }
+                for r in &rot {
+                    prop_assert!(
+                        full.iter().any(|c| c.id == r.id) || pruned.contains(&r.id),
+                        "claim {} held only after rotation, and it was never pruned", r.id
+                    );
+                }
+            }
+        }
+
+        /// Re-appending kept records after the records they were copied
+        /// from changes neither fold: a segment followed by the next one (or
+        /// by the active log) folds like the history. `claims list --all`
+        /// and `undo_rotations` rely on it.
+        #[test]
+        fn kept_records_appended_again_change_nothing(
+            x in arb_merged_log(),
+            y in arb_merged_log(),
+        ) {
+            let keep = retained(&x, &[], never_prune());
+            let again: Vec<FileClaim> = x.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
+            let with = cat(&cat(&x, &again), &y);
+            prop_assert_eq!(ClaimSet::fold(&with), ClaimSet::fold(&cat(&x, &y)));
+            prop_assert_eq!(file_order_fold(&with), file_order_fold(&cat(&x, &y)));
         }
 
         #[test]
@@ -1090,5 +1729,208 @@ mod tests {
             1,
             "a listing shows what it could read"
         );
+    }
+
+    fn lines_of(records: &[FileClaim]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for r in records {
+            out.extend(serde_json::to_vec(r).unwrap());
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// Ten claims staked and released long before `now`, then one held.
+    fn history() -> Vec<FileClaim> {
+        let mut log = Vec::new();
+        for n in 1..=10 {
+            log.push(at(claim(n, None, 100), 0, ClaimEvent::Created, true));
+            log.push(at(claim(n, None, 100), 1, ClaimEvent::Released, false));
+        }
+        log.push(at(
+            claim(11, Some("A"), 100_000),
+            2,
+            ClaimEvent::Created,
+            true,
+        ));
+        log
+    }
+
+    fn now_after_grace() -> DateTime<Utc> {
+        t0() + prune_grace() + Duration::seconds(200)
+    }
+
+    #[test]
+    fn rotate_seals_everything_and_keeps_what_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let log = history();
+        std::fs::write(&path, lines_of(&log)).unwrap();
+
+        let rotated = rotate(&path, Wait::Block, now_after_grace(), || Ok(None)).unwrap();
+        let Rotated::Done(r) = rotated else {
+            panic!("{rotated:?}")
+        };
+        assert_eq!(r.segment, dir.path().join("claims.1.jsonl"));
+        assert_eq!(
+            std::fs::read(&r.segment).unwrap(),
+            lines_of(&log),
+            "the segment is the whole log, verbatim"
+        );
+        assert_eq!(
+            (r.records_before, r.records_after, r.pruned_claims),
+            (21, 1, 10)
+        );
+        let active = read_for_decision(&path).unwrap();
+        assert_eq!(active.latest(), &[log[20].clone()]);
+        assert_eq!(
+            read_history_for_display(&path).unwrap(),
+            ClaimSet::fold(&log),
+            "segments then the active log fold like the history"
+        );
+    }
+
+    #[test]
+    fn rotate_keeps_ended_claims_inside_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let mut log = history();
+        // Pad so that keeping the recent claims is still worth a rotation.
+        for n in 12..40 {
+            log.push(at(claim(n, None, 1), 3, ClaimEvent::Released, false));
+        }
+        std::fs::write(&path, lines_of(&log)).unwrap();
+        // Everything expired, but claim 11 only 50s ago: inside the grace.
+        let now = t0() + Duration::seconds(100_050);
+        let Rotated::Done(r) = rotate(&path, Wait::Block, now, || Ok(None)).unwrap() else {
+            panic!()
+        };
+        assert!(read_for_decision(&path).unwrap().get(id(11)).is_some());
+        assert!(read_for_decision(&path).unwrap().get(id(1)).is_none());
+        assert_eq!(r.records_after, 1, "claim 11 only");
+    }
+
+    #[test]
+    fn rotate_refuses_damage_a_torn_tail_and_a_missing_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let good = lines_of(&history());
+        let skipped = |content: &[u8], anchor: Option<Vec<u8>>| {
+            std::fs::write(&path, content).unwrap();
+            match rotate(&path, Wait::Block, now_after_grace(), || Ok(anchor)).unwrap() {
+                Rotated::Skipped(reason) => {
+                    assert_eq!(std::fs::read(&path).unwrap(), content, "untouched");
+                    assert!(segments::segments(&path).unwrap().is_empty());
+                    reason
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut junk = good.clone();
+        junk.splice(0..0, b"{\"torn\n".iter().copied());
+        assert!(skipped(&junk, None).contains("does not parse"));
+        assert!(skipped(&good[..good.len() - 1], None).contains("unterminated"));
+        assert!(skipped(&good, Some(b"{\"not\":\"here\"}".to_vec())).contains("merge base"));
+    }
+
+    #[test]
+    fn rotate_keeps_the_sync_anchor_and_its_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let log = history();
+        std::fs::write(&path, lines_of(&log)).unwrap();
+        // The merge base ended at claim 3's stake, long superseded and pruned.
+        let anchor = serde_json::to_vec(&log[4]).unwrap();
+        let Rotated::Done(_) = rotate(&path, Wait::Block, now_after_grace(), || {
+            Ok(Some(anchor.clone()))
+        })
+        .unwrap() else {
+            panic!()
+        };
+        let kept = std::fs::read(&path).unwrap();
+        let kept: Vec<&[u8]> = kept
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(kept.contains(&anchor.as_slice()), "the anchor line stays");
+        assert!(
+            kept.contains(&serde_json::to_vec(&log[5]).unwrap().as_slice()),
+            "and its claim is not pruned: its winner stays too"
+        );
+        assert_eq!(
+            read_for_decision(&path).unwrap().get(id(3)),
+            ClaimSet::fold(&log).get(id(3))
+        );
+    }
+
+    #[test]
+    fn rotate_skips_when_less_than_half_would_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let log: Vec<FileClaim> = (1..=5).map(|n| claim(n, None, 1_000_000)).collect();
+        std::fs::write(&path, lines_of(&log)).unwrap();
+        let Rotated::Skipped(reason) =
+            rotate(&path, Wait::Block, now_after_grace(), || Ok(None)).unwrap()
+        else {
+            panic!()
+        };
+        assert!(reason.contains("half"), "{reason}");
+    }
+
+    /// A stake past the threshold rotates; one under it does not.
+    /// Rotation rewrites a log other hosts share, so it is opt-in: with the
+    /// variable unset, no append ever rotates, however large the log.
+    #[test]
+    #[serial_test::serial]
+    fn automatic_rotation_is_off_unless_opted_in() {
+        // SAFETY: serial test; nothing else reads the environment meanwhile.
+        unsafe { std::env::remove_var(ROTATE_BYTES_ENV) };
+        assert_eq!(rotate_bytes(), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        std::fs::write(&path, lines_of(&history())).unwrap();
+        let fresh = FileClaim {
+            ts: Utc::now(),
+            expires_at: Utc::now() + Duration::seconds(60),
+            ..claim(50, None, 0)
+        };
+        assert!(append_if(&path, &fresh, |_| true).unwrap());
+        assert!(segments::segments(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn append_if_rotates_past_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        std::fs::write(&path, lines_of(&history())).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        // SAFETY: serial test; nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var(ROTATE_BYTES_ENV, (size * 10).to_string()) };
+        let fresh = FileClaim {
+            ts: Utc::now(),
+            expires_at: Utc::now() + Duration::seconds(60),
+            ..claim(50, None, 0)
+        };
+        assert!(append_if(&path, &fresh, |_| true).unwrap());
+        assert!(
+            segments::segments(&path).unwrap().is_empty(),
+            "under the threshold"
+        );
+        unsafe { std::env::set_var(ROTATE_BYTES_ENV, size.to_string()) };
+        let again = FileClaim {
+            id: id(51),
+            ..fresh.clone()
+        };
+        assert!(append_if(&path, &again, |_| true).unwrap());
+        unsafe { std::env::remove_var(ROTATE_BYTES_ENV) };
+        assert_eq!(segments::segments(&path).unwrap().len(), 1, "rotated");
+        let set = read_for_decision(&path).unwrap();
+        assert_eq!(
+            set.latest().len(),
+            2,
+            "the two fresh claims: history pruned"
+        );
+        assert!(set.get(id(50)).is_some() && set.get(id(51)).is_some());
     }
 }

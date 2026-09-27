@@ -2,6 +2,10 @@
 
 use anyhow::{Result, bail};
 use colored::Colorize;
+use serde::Serialize;
+
+use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 
 use crate::core::identity::require_agent;
 use crate::core::project::{channel_path, data_dir};
@@ -16,8 +20,37 @@ pub struct MarkReadOptions {
     pub last_id: Option<String>,
 }
 
+/// Output of `mark-read`.
+#[derive(Debug, Serialize)]
+pub struct MarkReadOutput {
+    pub channel: String,
+    pub offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_id: Option<String>,
+}
+
+impl CommandOutput for MarkReadOutput {
+    fn pretty(&self) -> String {
+        format!(
+            "{} marked #{} as read at offset {}{}\n",
+            "✓".green(),
+            self.channel.cyan(),
+            self.offset,
+            if let Some(id) = &self.last_id {
+                format!(" (last_id: {})", id)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
 /// Mark a channel as read for the current agent.
-pub fn run(options: MarkReadOptions, explicit_agent: Option<&str>) -> Result<()> {
+pub fn run(
+    options: MarkReadOptions,
+    explicit_agent: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     let agent = require_agent(explicit_agent)?;
 
     // Strip # prefix if present (common user pattern)
@@ -80,19 +113,14 @@ pub fn run(options: MarkReadOptions, explicit_agent: Option<&str>) -> Result<()>
         manager.advance_read(channel, offset, last_id.as_deref(), channel_len)?;
     }
 
-    println!(
-        "{} marked #{} as read at offset {}{}",
-        "✓".green(),
-        channel.cyan(),
-        offset,
-        if let Some(id) = &last_id {
-            format!(" (last_id: {})", id)
-        } else {
-            String::new()
-        }
-    );
-
-    Ok(())
+    emit(
+        &MarkReadOutput {
+            channel: channel.to_string(),
+            offset,
+            last_id,
+        },
+        format,
+    )
 }
 
 #[cfg(test)]

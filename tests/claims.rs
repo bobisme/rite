@@ -724,3 +724,260 @@ fn test_owner_survives_a_later_ownerless_record() {
         "the owned claim must stay"
     );
 }
+
+// bn-bgb0 / bn-1y27: every claims command has a JSON shape under
+// `--format json`, and a failure is an error envelope on stdout with the
+// human text still on stderr and the exit code unchanged.
+
+fn stdout_json(output: &common::RiteOutput) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON document ({e}):\n{}\nstderr: {}",
+            output.stdout_str(),
+            output.stderr_str()
+        )
+    })
+}
+
+/// The one claim in the log, as `rite` wrote it.
+fn only_claim(project: &TestProject) -> serde_json::Value {
+    let claims = project.active_claims();
+    assert_eq!(claims.len(), 1, "expected one active claim: {claims:?}");
+    claims[0].clone()
+}
+
+#[test]
+fn test_stake_json_envelope() {
+    let mut project = TestProject::with_name("stake-json");
+    let alpha = project.agent("Alpha");
+
+    let output = alpha.run(&[
+        "claims", "stake", "a.rs", "b.rs", "-t", "600", "--format", "json",
+    ]);
+    output.assert_success();
+    let json = stdout_json(&output);
+    let stored = only_claim(&project);
+
+    assert_eq!(json["agent"], "Alpha");
+    assert_eq!(json["ttl_secs"], 600);
+    let claimed = json["claimed"].as_array().expect("claimed is an array");
+    assert_eq!(claimed.len(), 2);
+    for (entry, pattern) in claimed.iter().zip(stored["patterns"].as_array().unwrap()) {
+        assert_eq!(&entry["pattern"], pattern);
+        assert_eq!(entry["id"], stored["id"]);
+        assert_eq!(entry["expires_at"], stored["expires_at"]);
+    }
+    assert!(json["advice"].is_array());
+}
+
+/// Text output is what it was before the JSON shape existed.
+#[test]
+fn test_stake_release_refresh_text_unchanged() {
+    let mut project = TestProject::with_name("stake-text");
+    let alpha = project.agent("Alpha");
+
+    let staked = alpha.run(&["claims", "stake", "a.rs", "--format", "text"]);
+    staked.assert_success();
+    let expected = format!(
+        "Success: Claimed 1 pattern(s) for 1h\n  {}\n",
+        only_claim(&project)["patterns"][0].as_str().unwrap()
+    );
+    assert_eq!(staked.stdout_str(), expected);
+
+    let refreshed = alpha.run(&["claims", "refresh", "a.rs", "-t", "120"]);
+    assert_eq!(
+        refreshed.stdout_str(),
+        "Success: Extended 1 claim(s) for 2m\n"
+    );
+    let released = alpha.run(&["claims", "release", "--all"]);
+    assert_eq!(released.stdout_str(), "Success: Released 1 claim(s)\n");
+    let again = alpha.run(&["claims", "release", "--all"]);
+    assert_eq!(again.stdout_str(), "No claims to release.\n");
+}
+
+#[test]
+fn test_stake_conflict_json_error_envelope() {
+    let mut project = TestProject::with_name("stake-conflict-json");
+    let holder = project.agent("Holder");
+    let other = project.agent("Other");
+    holder.claim(&["src/**"]).assert_success();
+    let held = only_claim(&project);
+
+    let output = other.run(&["claims", "stake", "src/main.rs", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let json = stdout_json(&output);
+    let error = &json["error"];
+    assert_eq!(error["kind"], "claim_conflict");
+    assert_eq!(error["exit_code"], 1);
+    assert!(error["message"].as_str().unwrap().contains("conflicts"));
+    let holders = error["holders"].as_array().expect("holders is an array");
+    assert_eq!(holders.len(), 1, "{holders:?}");
+    assert_eq!(holders[0]["agent"], "Holder");
+    assert_eq!(holders[0]["pattern"], held["patterns"][0]);
+    assert_eq!(holders[0]["expires_at"], held["expires_at"]);
+    assert_eq!(holders[0]["id"], held["id"]);
+    assert!(
+        holders[0]["requested"]
+            .as_str()
+            .unwrap()
+            .ends_with("src/main.rs")
+    );
+    assert!(holders[0].get("owner").is_none(), "no owner: {holders:?}");
+    // The human explanation stays on stderr.
+    assert!(output.stderr_contains("Conflict with existing claim"));
+    assert!(output.stderr_contains("Holder"));
+}
+
+/// A conflicting claim bound to a session attachment names its owner.
+#[test]
+fn test_stake_conflict_json_lists_owner() {
+    let mut project = TestProject::with_name("stake-conflict-owner");
+    let holder = project.agent("Holder");
+    let other = project.agent("Other");
+    holder.claim(&["a.rs"]).assert_success();
+    let mut owned = only_claim(&project);
+    owned["owner"] = serde_json::json!("01J0000000000000000000000A");
+    owned["event"] = serde_json::json!("extended");
+    append_raw_claims_line(&project, &owned.to_string());
+
+    let output = other.run(&["claims", "stake", "a.rs", "--format", "json"]);
+    output.assert_failure();
+    let json = stdout_json(&output);
+    assert_eq!(
+        json["error"]["holders"][0]["owner"],
+        "01J0000000000000000000000A"
+    );
+}
+
+#[test]
+fn test_refresh_json_envelope() {
+    let mut project = TestProject::with_name("refresh-json");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+    let id = only_claim(&project)["id"].clone();
+
+    let output = alpha.run(&["claims", "refresh", "a.rs", "-t", "900", "--format", "json"]);
+    output.assert_success();
+    let json = stdout_json(&output);
+    let stored = only_claim(&project);
+    assert_eq!(json["count"], 1);
+    assert_eq!(json["ttl_secs"], 900);
+    assert_eq!(json["extended"][0]["id"], id);
+    assert_eq!(json["extended"][0]["patterns"], stored["patterns"]);
+    assert_eq!(json["extended"][0]["expires_at"], stored["expires_at"]);
+
+    let none = alpha.run(&["claims", "refresh", "zzz.rs", "--format", "json"]);
+    none.assert_success();
+    let json = stdout_json(&none);
+    assert_eq!(json["count"], 0);
+    assert_eq!(json["extended"], serde_json::json!([]));
+}
+
+#[test]
+fn test_release_json_envelope() {
+    let mut project = TestProject::with_name("release-json");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+    let staked = only_claim(&project);
+
+    let output = alpha.run(&["claims", "release", "--all", "--format", "json"]);
+    output.assert_success();
+    let json = stdout_json(&output);
+    assert_eq!(json["count"], 1);
+    assert_eq!(json["released"][0]["id"], staked["id"]);
+    assert_eq!(json["released"][0]["patterns"], staked["patterns"]);
+    assert!(project.active_claims().is_empty());
+
+    let none = alpha.run(&["claims", "release", "--all", "--format", "json"]);
+    none.assert_success();
+    let json = stdout_json(&none);
+    assert_eq!(json["count"], 0);
+    assert_eq!(json["released"], serde_json::json!([]));
+}
+
+/// A claim owned by a session attachment is skipped, and says so in JSON.
+#[test]
+fn test_release_json_lists_owned_skips() {
+    let mut project = TestProject::with_name("release-json-skip");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+    let mut owned = only_claim(&project);
+    owned["owner"] = serde_json::json!("01J0000000000000000000000A");
+    owned["event"] = serde_json::json!("extended");
+    append_raw_claims_line(&project, &owned.to_string());
+
+    let output = alpha.run(&["claims", "release", "--all", "--format", "json"]);
+    output.assert_success();
+    let json = stdout_json(&output);
+    assert_eq!(json["count"], 0);
+    assert_eq!(json["skipped"][0]["id"], owned["id"]);
+    assert_eq!(json["skipped"][0]["owner"], "01J0000000000000000000000A");
+}
+
+#[test]
+fn test_check_json_safe_and_conflict() {
+    let mut project = TestProject::with_name("check-json");
+    let holder = project.agent("Holder");
+    let checker = project.agent("Checker");
+
+    let safe = checker.run(&["claims", "check", "src/main.rs", "--format", "json"]);
+    assert_eq!(safe.status.code(), Some(0));
+    let json = stdout_json(&safe);
+    assert_eq!(json["safe"], true);
+    assert_eq!(json["conflicts"], serde_json::json!([]));
+
+    holder.claim(&["src/**"]).assert_success();
+    let blocked = checker.run(&["claims", "check", "src/main.rs", "--format", "json"]);
+    assert_eq!(blocked.status.code(), Some(1));
+    let json = stdout_json(&blocked);
+    assert_eq!(json["safe"], false);
+    assert_eq!(json["conflicts"][0]["agent"], "Holder");
+}
+
+/// A damaged log under `claims check --format json` is an error object with
+/// the read-error exit code, and `safe` is null, never true or false.
+#[test]
+fn test_check_json_damaged_log_envelope() {
+    let mut project = TestProject::with_name("check-json-damaged");
+    let checker = project.agent("Checker");
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+
+    let output = checker.run(&["claims", "check", "src/main.rs", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let json = stdout_json(&output);
+    assert!(json["safe"].is_null());
+    assert_eq!(json["error"]["kind"], "damaged_log");
+    assert_eq!(json["error"]["exit_code"], 2);
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rite doctor --repair")
+    );
+}
+
+/// A stake refused by a damaged log reports `damaged_log`.
+#[test]
+fn test_stake_json_damaged_log_envelope() {
+    let mut project = TestProject::with_name("stake-json-damaged");
+    let alpha = project.agent("Alpha");
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+
+    let output = alpha.run(&["claims", "stake", "a.rs", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let json = stdout_json(&output);
+    assert_eq!(json["error"]["kind"], "damaged_log");
+    assert!(output.stderr_contains("unreadable record"));
+}
+
+#[test]
+fn test_invalid_pattern_json_envelope() {
+    let mut project = TestProject::with_name("invalid-pattern-json");
+    let alpha = project.agent("Alpha");
+
+    let output = alpha.run(&["claims", "stake", "src/[ab", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let json = stdout_json(&output);
+    assert_eq!(json["error"]["kind"], "invalid_pattern");
+    assert!(project.active_claims().is_empty());
+}

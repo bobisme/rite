@@ -18,6 +18,7 @@ pub mod mark_read;
 pub mod mentions;
 pub mod messages;
 pub mod names;
+pub mod output;
 pub mod post;
 pub mod search;
 pub mod send;

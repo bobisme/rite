@@ -7,6 +7,24 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Added
 
+- **Structured output for claims commands, and a JSON error envelope**
+  (bn-bgb0, bn-1y27). Text output is unchanged.
+  - `rite claims stake`, `refresh` and `release` honour `--format json`:
+    stake prints `{agent, claimed: [{pattern, expires_at, id}], ttl_secs,
+    advice}`, refresh `{extended, count, ttl_secs}`, release
+    `{released, count}`. Claims skipped because a session attachment owns
+    them are listed in `skipped`. `rite subscriptions add|remove|list` and
+    `rite mark-read` also have JSON output now.
+  - Under `--format json` a failing command prints
+    `{"error":{"kind","message","exit_code"}}` on stdout. The `Error:` text
+    stays on stderr and exit codes do not change. `kind` is
+    `claim_conflict`, `damaged_log`, `invalid_pattern`, `not_found`,
+    `usage`, `io` or `other`. A stake conflict lists the conflicting claims
+    in `holders` (`pattern`, `requested`, `agent`, `id`, `expires_at`,
+    `owner`). A command line clap rejects gets a `usage` envelope and exit
+    2. JSONL streams (`mentions follow`, `history --follow`) print no
+    envelope.
+
 - **`rite doctor --repair` removes a damaged log line safely** (bn-1qe6).
   A decision about claims or sessions refuses to run while the log has a
   line it cannot read. A crash mid-append leaves such a line, so claim
@@ -28,6 +46,10 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Changed
 
+- **`rite claims check --format json` read errors use the error object**
+  (bn-bgb0). On exit 2 the `error` field was a string; it is now
+  `{"kind": "damaged_log"|"io", "message", "exit_code": 2}`. `path` and
+  `safe: null` are unchanged.
 - **`rite ui` and Telegram messages now have the same effects as
   `rite send`** (bn-2avr). All three go through one post pipeline, so a
   message typed in `rite ui` or relayed in from Telegram now:

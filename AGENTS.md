@@ -35,6 +35,20 @@ CI enforces these. Skipping them causes build failures and error emails.
 
 All commands support `--agent <name>` (or `RITE_AGENT` env var), `--format toon|json|text`, `-q` (quiet), `-v` (verbose).
 
+**Errors under `--format json`.** A command that fails prints an error
+envelope on stdout, keeps its human `Error: ...` text on stderr, and keeps its
+exit code (1 for a command error, 2 for a command line clap rejects):
+
+```json
+{"error": {"kind": "claim_conflict", "message": "...", "exit_code": 1, "holders": [...]}}
+```
+
+`kind` is one of `claim_conflict`, `damaged_log` (run `rite doctor --repair`),
+`invalid_pattern`, `not_found`, `usage`, `io`, `other`. A JSONL stream
+(`mentions follow`, `history --follow`) prints no envelope: its stdout stays
+records only. `toon` is an alias of `text` and gets no envelope.
+Implementation: `src/cli/output.rs`.
+
 ### Core
 
 | Command | Usage |
@@ -68,6 +82,22 @@ All commands support `--agent <name>` (or `RITE_AGENT` env var), `--format toon|
 | 2 | the claims log could not be read (an I/O or lock error, or a damaged record) -- rite cannot confirm the path is unclaimed |
 
 `2` is not `1`: it means rite could not tell, not that someone else has it.
+Under `--format json`, exit 2 prints `{"path", "safe": null, "error": {"kind":
+"damaged_log"|"io", "message", "exit_code": 2}}`.
+
+Claims JSON output (`--format json`):
+
+| Command | stdout |
+|---------|--------|
+| `claims stake` | `{"agent", "claimed": [{"pattern", "expires_at", "id"}], "ttl_secs", "advice"}` — every pattern of one stake shares `id` |
+| `claims stake` (conflict, exit 1) | error envelope, `kind: "claim_conflict"`, `holders: [{"pattern", "requested", "agent", "id", "expires_at", "owner"?}]` — `pattern` is the held one |
+| `claims refresh` | `{"extended": [{"id", "patterns", "expires_at"}], "count", "ttl_secs", "skipped"?}` |
+| `claims release` | `{"released": [{"id", "patterns"}], "count", "skipped"?}` |
+| `claims check` | `{"path", "safe", "conflicts": [{"agent", "pattern", "expires_at", "expires_in_secs", "stale"}]}` |
+| `claims list` | `{"claims": [...], "advice"?}` |
+
+`skipped` lists claims bound to a session attachment (`{"id", "patterns",
+"owner"}`); only `rite sessions detach|renew` changes those.
 `claims check` is a safety gate, so it fails closed on a read error rather
 than reporting "safe" — treat a damaged record as a possible holder too, run
 `rite doctor`, repair the log (see [Repairing a Damaged Log](#repairing-a-damaged-log)),

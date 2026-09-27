@@ -6,7 +6,11 @@ use std::path::Path;
 use rite::cli::{self, Cli, Commands, OutputFormat};
 use rite::core::project::ensure_data_dir;
 
-fn main() -> Result<()> {
+/// Exit status for an error a command returns: what `fn main() -> Result`
+/// exited with before the error envelope existed.
+const EXIT_ERROR: i32 = 1;
+
+fn main() {
     let _telemetry = rite::telemetry::init();
 
     // Detect which binary name was used to invoke this program
@@ -20,7 +24,10 @@ fn main() -> Result<()> {
         })
         .unwrap_or_else(|| "rite".to_string());
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => usage_error(err),
+    };
 
     // Resolve effective output format with cascade:
     // 1. --json flag (deprecated, backwards compatibility)
@@ -56,6 +63,80 @@ fn main() -> Result<()> {
         }
     };
 
+    // A JSONL stream gets no envelope: its stdout is one record per line, and
+    // a failed stream emits nothing it cannot vouch for; its exit status and
+    // stderr report the failure. (A subcommand's own `--format`, on send,
+    // history and inbox, needs no special case: clap sets the global one too.)
+    let error_format = if is_stream(&cli.command) {
+        OutputFormat::Text
+    } else {
+        format
+    };
+
+    if let Err(err) = run(cli, format) {
+        // Exactly what `fn main() -> Result` printed, so stderr and the exit
+        // status are unchanged; stdout gains the envelope under JSON.
+        cli::output::print_error(&err, EXIT_ERROR, error_format);
+        eprintln!("Error: {err:?}");
+        std::process::exit(EXIT_ERROR);
+    }
+}
+
+/// Whether `command` streams records (JSONL under `--format json`).
+fn is_stream(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Mentions { .. } | Commands::History { follow: true, .. }
+    )
+}
+
+/// Report a command line clap rejected, and exit with clap's status.
+/// `--help` and `--version` are not failures and print as usual. When the
+/// raw arguments or `FORMAT` ask for JSON, a `usage` error envelope goes to
+/// stdout; clap's own message still goes to stderr.
+fn usage_error(err: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        err.exit();
+    }
+    if json_requested(std::env::args().skip(1)) {
+        let code = err.exit_code();
+        let rendered = err.render().to_string();
+        let message = rendered
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .trim_start_matches("error: ")
+            .to_string();
+        let envelope = cli::output::CommandError::new(cli::output::ErrorKind::Usage, message);
+        cli::output::print_error(&envelope.into(), code, OutputFormat::Json);
+    }
+    err.exit()
+}
+
+/// Whether the command line (or `FORMAT`) asks for JSON, read from the raw
+/// arguments because clap could not parse them.
+fn json_requested(args: impl Iterator<Item = String>) -> bool {
+    // The last flag wins, and any flag beats `FORMAT`, as in the cascade.
+    let mut explicit = None;
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            explicit = Some(true);
+        } else if let Some(value) = arg.strip_prefix("--format=") {
+            explicit = Some(value == "json");
+        } else if arg == "--format" {
+            explicit = Some(args.peek().is_some_and(|v| v == "json"));
+        }
+    }
+    explicit
+        .unwrap_or_else(|| std::env::var("FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json")))
+}
+
+fn run(cli: Cli, format: OutputFormat) -> Result<()> {
     // Ensure data directory exists for most commands
     // (init creates it explicitly; generate-name, doctor, and tldr don't require it)
     if !matches!(
@@ -218,6 +299,7 @@ fn main() -> Result<()> {
                     message,
                     extend: None,
                     agent: cli.agent,
+                    format,
                 }),
                 ClaimsCommands::Refresh { patterns, ttl } => {
                     cli::claim::claim(cli::claim::ClaimOptions {
@@ -226,10 +308,11 @@ fn main() -> Result<()> {
                         message: None,
                         extend: Some(patterns),
                         agent: cli.agent,
+                        format,
                     })
                 }
                 ClaimsCommands::Release { patterns, all } => {
-                    cli::claim::release(patterns, all, cli.agent.as_deref())
+                    cli::claim::release(patterns, all, cli.agent.as_deref(), format)
                 }
                 ClaimsCommands::List {
                     all,
@@ -260,6 +343,7 @@ fn main() -> Result<()> {
                 last_id,
             },
             cli.agent.as_deref(),
+            format,
         ),
 
         Commands::Inbox {
@@ -345,13 +429,13 @@ fn main() -> Result<()> {
             use cli::SubscriptionsCommands;
             match command {
                 SubscriptionsCommands::Add { channel } => {
-                    cli::subscribe::subscribe(channel, cli.agent.as_deref())
+                    cli::subscribe::subscribe(channel, cli.agent.as_deref(), format)
                 }
                 SubscriptionsCommands::Remove { channel } => {
-                    cli::subscribe::unsubscribe(channel, cli.agent.as_deref())
+                    cli::subscribe::unsubscribe(channel, cli.agent.as_deref(), format)
                 }
                 SubscriptionsCommands::List => {
-                    cli::subscribe::list_subscriptions(cli.agent.as_deref())
+                    cli::subscribe::list_subscriptions(cli.agent.as_deref(), format)
                 }
             }
         }

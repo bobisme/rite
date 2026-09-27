@@ -4,8 +4,10 @@ use colored::Colorize;
 use serde::Serialize;
 use std::path::Path;
 use tracing::instrument;
+use ulid::Ulid;
 
 use super::OutputFormat;
+use super::output::{self, CommandError, CommandOutput, ErrorBody, ErrorKind};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern::{self, is_uri};
 use crate::core::claims::{self as claimset, ClaimSet};
@@ -131,6 +133,134 @@ pub struct ClaimOptions {
     /// Extend TTL on existing claims matching this pattern
     pub extend: Option<Vec<String>>,
     pub agent: Option<String>,
+    pub format: OutputFormat,
+}
+
+/// One pattern of a claim, as `claims stake` reports it.
+#[derive(Debug, Serialize)]
+pub struct StakedPattern {
+    pub pattern: String,
+    pub expires_at: DateTime<Utc>,
+    /// The claim's id: every pattern of one stake shares it.
+    pub id: Ulid,
+}
+
+/// Output of `claims stake`.
+#[derive(Debug, Serialize)]
+pub struct StakeOutput {
+    pub agent: String,
+    pub claimed: Vec<StakedPattern>,
+    pub ttl_secs: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advice: Vec<String>,
+}
+
+impl CommandOutput for StakeOutput {
+    fn pretty(&self) -> String {
+        let mut out = format!(
+            "{} Claimed {} pattern(s) for {}\n",
+            "Success:".green(),
+            self.claimed.len(),
+            format_duration(self.ttl_secs)
+        );
+        for claimed in &self.claimed {
+            out.push_str(&format!("  {}\n", claimed.pattern.cyan()));
+        }
+        out
+    }
+}
+
+/// An active claim that blocks a stake, as the `claim_conflict` error
+/// envelope lists it under `holders`.
+#[derive(Debug, Serialize)]
+pub struct ConflictHolder {
+    /// The held pattern that overlaps.
+    pub pattern: String,
+    /// The requested pattern it overlaps.
+    pub requested: String,
+    pub agent: String,
+    pub id: Ulid,
+    pub expires_at: DateTime<Utc>,
+    /// The session attachment the claim is bound to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// A claim `claims refresh` or `claims release` changed or skipped.
+#[derive(Debug, Serialize)]
+pub struct ClaimRef {
+    pub id: Ulid,
+    pub patterns: Vec<String>,
+    /// The new expiry, for a refreshed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// The session attachment that owns a skipped claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+impl ClaimRef {
+    fn of(claim: &FileClaim) -> Self {
+        Self {
+            id: claim.id,
+            patterns: claim.patterns.iter().map(|p| display_pattern(p)).collect(),
+            expires_at: None,
+            owner: None,
+        }
+    }
+
+    fn skipped(claim: &FileClaim) -> Self {
+        Self {
+            owner: claim.owner.clone(),
+            ..Self::of(claim)
+        }
+    }
+}
+
+/// Output of `claims refresh`.
+#[derive(Debug, Serialize)]
+pub struct RefreshOutput {
+    pub extended: Vec<ClaimRef>,
+    pub count: usize,
+    pub ttl_secs: u64,
+    /// Claims owned by a session attachment, left alone (see stderr).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<ClaimRef>,
+}
+
+impl CommandOutput for RefreshOutput {
+    fn pretty(&self) -> String {
+        if self.count == 0 {
+            "No matching claims to extend.\n".to_string()
+        } else {
+            format!(
+                "{} Extended {} claim(s) for {}\n",
+                "Success:".green(),
+                self.count,
+                format_duration(self.ttl_secs)
+            )
+        }
+    }
+}
+
+/// Output of `claims release`.
+#[derive(Debug, Serialize)]
+pub struct ReleaseOutput {
+    pub released: Vec<ClaimRef>,
+    pub count: usize,
+    /// Claims owned by a session attachment, left alone (see stderr).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<ClaimRef>,
+}
+
+impl CommandOutput for ReleaseOutput {
+    fn pretty(&self) -> String {
+        if self.count == 0 {
+            "No claims to release.\n".to_string()
+        } else {
+            format!("{} Released {} claim(s)\n", "Success:".green(), self.count)
+        }
+    }
 }
 
 /// Claim files for editing.
@@ -151,7 +281,7 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
             .iter()
             .map(|p| expand_valid_pattern(p))
             .collect::<Result<_>>()?;
-        return extend_claims(&expanded, options.ttl, &agent_name);
+        return extend_claims(&expanded, options.ttl, &agent_name, options.format);
     }
 
     // Expand patterns to absolute paths
@@ -183,6 +313,18 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
         let now = Utc::now();
         let set = claimset::read_for_display(&claims_path())?;
         let conflicts = stake_conflicts(&set, &expanded_patterns, now);
+        let holders: Vec<ConflictHolder> = set
+            .conflicts(&expanded_patterns, None, now)
+            .into_iter()
+            .map(|c| ConflictHolder {
+                pattern: display_pattern(c.held),
+                requested: c.requested.to_string(),
+                agent: c.claim.agent.clone(),
+                id: c.claim.id,
+                expires_at: c.claim.expires_at,
+                owner: c.claim.owner.clone(),
+            })
+            .collect();
 
         eprintln!("{}", "Error: Conflict with existing claim(s)".red().bold());
         eprintln!();
@@ -247,7 +389,14 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
             }
         }
 
-        anyhow::bail!("Cannot claim - conflicts with existing claims");
+        // The human text above stays on stderr in every format; under
+        // `--format json` main also prints this as the error envelope.
+        return Err(CommandError::new(
+            ErrorKind::ClaimConflict,
+            "Cannot claim - conflicts with existing claims",
+        )
+        .with("holders", holders)
+        .into());
     }
 
     // Post message to #claims (use absolute patterns for clarity)
@@ -267,21 +416,29 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
     auto_commit_after_claim(&data_dir(), &display_patterns);
 
     // Output (use absolute patterns for clarity)
-    println!(
-        "{} Claimed {} pattern(s) for {}",
-        "Success:".green(),
-        display_patterns.len(),
-        format_duration(options.ttl)
-    );
-    for pattern in &display_patterns {
-        println!("  {}", pattern.cyan());
-    }
-
-    Ok(())
+    let output = StakeOutput {
+        agent: agent_name,
+        claimed: display_patterns
+            .into_iter()
+            .map(|pattern| StakedPattern {
+                pattern,
+                expires_at: claim.expires_at,
+                id: claim.id,
+            })
+            .collect(),
+        ttl_secs: options.ttl,
+        advice: vec!["rite claims release --all".to_string()],
+    };
+    output::emit(&output, options.format)
 }
 
 /// Extend TTL on existing claims matching the given pattern.
-fn extend_claims(patterns: &[String], ttl: u64, agent_name: &str) -> Result<()> {
+fn extend_claims(
+    patterns: &[String],
+    ttl: u64,
+    agent_name: &str,
+    format: OutputFormat,
+) -> Result<()> {
     // Extending grants time, so a damaged log refuses it.
     let set = claimset::read_for_decision(&claims_path())?;
     let now = Utc::now();
@@ -294,13 +451,26 @@ fn extend_claims(patterns: &[String], ttl: u64, agent_name: &str) -> Result<()> 
     });
     report_owned_skips(&selection.owned);
 
-    let mut extended_count = 0;
+    let mut output = RefreshOutput {
+        extended: Vec::new(),
+        count: 0,
+        ttl_secs: ttl,
+        skipped: selection
+            .owned
+            .iter()
+            .map(|c| ClaimRef::skipped(c))
+            .collect(),
+    };
 
     for claim in selection.chosen {
         // Create extended claim (new record with same ID but new expiry)
         let extended = claim.extend(ttl);
         append_record(&claims_path(), &extended)?;
-        extended_count += 1;
+        output.extended.push(ClaimRef {
+            expires_at: Some(extended.expires_at),
+            ..ClaimRef::of(claim)
+        });
+        output.count += 1;
 
         // Post system message for claim extension
         let display_patterns: Vec<String> =
@@ -318,18 +488,7 @@ fn extend_claims(patterns: &[String], ttl: u64, agent_name: &str) -> Result<()> 
         append_record(&channel_path("claims"), &msg)?;
     }
 
-    if extended_count == 0 {
-        println!("No matching claims to extend.");
-    } else {
-        println!(
-            "{} Extended {} claim(s) for {}",
-            "Success:".green(),
-            extended_count,
-            format_duration(ttl)
-        );
-    }
-
-    Ok(())
+    output::emit(&output, format)
 }
 
 /// Output for claims list.
@@ -601,7 +760,12 @@ pub fn claims(
 
 /// Release file claims.
 #[instrument(skip(patterns, agent), fields(pattern_count = patterns.len(), release_all))]
-pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) -> Result<()> {
+pub fn release(
+    patterns: Vec<String>,
+    release_all: bool,
+    agent: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     let agent_name = require_agent(agent)?;
 
     // Expand release patterns to absolute paths
@@ -613,7 +777,6 @@ pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) ->
     let set = claimset::read_for_decision(&claims_path())?;
 
     let now = Utc::now();
-    let mut released_count = 0;
 
     // Matching is exact modulo one trailing `/`, not overlap: a directory is
     // stored with a trailing `/` only once it exists (see `expand_pattern`),
@@ -632,10 +795,21 @@ pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) ->
     });
     report_owned_skips(&selection.owned);
 
+    let mut output = ReleaseOutput {
+        released: Vec::new(),
+        count: 0,
+        skipped: selection
+            .owned
+            .iter()
+            .map(|c| ClaimRef::skipped(c))
+            .collect(),
+    };
+
     for claim in selection.chosen {
         let release_record = claim.release();
         append_record(&claims_path(), &release_record)?;
-        released_count += 1;
+        output.released.push(ClaimRef::of(claim));
+        output.count += 1;
 
         // Post release message (use absolute patterns for clarity)
         let display_patterns: Vec<String> =
@@ -651,18 +825,10 @@ pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) ->
         append_record(&channel_path("claims"), &msg)?;
     }
 
-    if released_count == 0 {
-        println!("No claims to release.");
-    } else {
+    if output.count > 0 {
         auto_commit_after_release(&data_dir(), "claims");
-        println!(
-            "{} Released {} claim(s)",
-            "Success:".green(),
-            released_count
-        );
     }
-
-    Ok(())
+    output::emit(&output, format)
 }
 
 /// Output from check-claim command.
@@ -720,22 +886,34 @@ pub const EXIT_READ_ERROR: i32 = 2;
 /// `read_records_reporting`, it comes back as `Ok` with issues attached,
 /// same as `sessions::ensure_readable` treats it -- a summary of what was
 /// unreadable.
-fn unreadable_claims_log(problem: &str, checked_path: &str, format: OutputFormat) -> ! {
+fn unreadable_claims_log(
+    problem: &str,
+    kind: ErrorKind,
+    checked_path: &str,
+    format: OutputFormat,
+) -> ! {
     let human = format!(
         "{problem}; cannot confirm {checked_path} is unclaimed. Inspect with `rite doctor`, quarantine torn or junk lines with `rite doctor --repair --yes`, then retry."
     );
     match format {
         OutputFormat::Json => {
+            // The error envelope, plus `path` and `safe: null` so a caller
+            // reading `.safe` gets neither true nor false.
             #[derive(Serialize)]
             struct ErrorOutput<'a> {
                 path: &'a str,
                 safe: Option<bool>,
-                error: String,
+                error: ErrorBody,
             }
             let output = ErrorOutput {
                 path: checked_path,
                 safe: None,
-                error: human.clone(),
+                error: ErrorBody {
+                    kind,
+                    message: human.clone(),
+                    exit_code: EXIT_READ_ERROR,
+                    fields: Default::default(),
+                },
             };
             match serde_json::to_string_pretty(&output) {
                 Ok(text) => println!("{}", text),
@@ -776,12 +954,14 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
             Ok(set) => set,
             Err(damage) => unreadable_claims_log(
                 &format!("{} has {damage}", claims_path().display()),
+                ErrorKind::DamagedLog,
                 &path,
                 format,
             ),
         },
         Err(e) => unreadable_claims_log(
             &format!("Failed to read {}: {e:#}", claims_path().display()),
+            ErrorKind::Io,
             &path,
             format,
         ),

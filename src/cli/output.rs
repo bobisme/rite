@@ -108,6 +108,19 @@ pub struct CommandError {
     pub message: String,
     /// Merged into the envelope's `error` object.
     pub fields: Map<String, Value>,
+    /// The exit code `main` uses for this error, in place of the generic
+    /// `EXIT_ERROR`. `None` means "whatever `main` would otherwise use" —
+    /// every `CommandError` before this field existed behaved this way, so
+    /// that stays the default.
+    pub exit_code: Option<i32>,
+    /// Set when the command already printed everything this failure needs —
+    /// a report in every format, ending with a nonzero exit rather than a
+    /// caught error (`doctor`, `doctor --repair`, `wait`'s timeout and bad
+    /// `--reply-to`). `main` honours `exit_code` regardless, but skips the
+    /// JSON envelope and the `Error: ...` stderr line for these, since
+    /// printing either would either duplicate what already went to stdout
+    /// (the JSON case) or claim something went wrong when nothing did.
+    pub rendered: bool,
 }
 
 impl CommandError {
@@ -116,6 +129,8 @@ impl CommandError {
             kind,
             message: message.into(),
             fields: Map::new(),
+            exit_code: None,
+            rendered: false,
         }
     }
 
@@ -125,6 +140,18 @@ impl CommandError {
         if let Ok(value) = serde_json::to_value(value) {
             self.fields.insert(key.to_string(), value);
         }
+        self
+    }
+
+    /// Exit `main` with `code` instead of the generic `EXIT_ERROR`.
+    pub fn exit_code(mut self, code: i32) -> Self {
+        self.exit_code = Some(code);
+        self
+    }
+
+    /// Mark this failure as already fully printed (see [`Self::rendered`]).
+    pub fn rendered(mut self) -> Self {
+        self.rendered = true;
         self
     }
 }
@@ -169,6 +196,23 @@ impl ErrorBody {
 #[derive(Debug, Serialize)]
 pub struct ErrorEnvelope {
     pub error: ErrorBody,
+}
+
+/// The exit code `main` should use for `err`: the [`CommandError`] in its
+/// chain's [`CommandError::exit_code`], if any carry one, else `default`.
+pub fn exit_code_of(err: &anyhow::Error, default: i32) -> i32 {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<CommandError>())
+        .and_then(|e| e.exit_code)
+        .unwrap_or(default)
+}
+
+/// Whether `err` was already fully printed by the command that returned it
+/// (see [`CommandError::rendered`]), so `main` must not print it again.
+pub fn is_rendered(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<CommandError>())
+        .is_some_and(|e| e.rendered)
 }
 
 /// Print the error envelope for `err` on stdout if `format` is JSON. The
@@ -240,5 +284,38 @@ mod tests {
         assert_eq!(json["error"]["message"], "Failed to stake claim: held");
         assert_eq!(json["error"]["exit_code"], 1);
         assert_eq!(json["error"]["holders"][0], "alice");
+    }
+
+    /// `exit_code_of` reads the code a `CommandError` carries through
+    /// `anyhow::Context`, and falls back to `default` for a plain error and
+    /// for a `CommandError` that never called `.exit_code(...)` — every
+    /// `CommandError` from before this field existed behaves like that.
+    #[test]
+    fn exit_code_of_reads_the_carried_code_or_falls_back() {
+        let carried =
+            anyhow::Error::new(CommandError::new(ErrorKind::Other, "wait timed out").exit_code(2))
+                .context("wrapped");
+        assert_eq!(exit_code_of(&carried, 1), 2);
+
+        let uncarried = anyhow::Error::new(CommandError::new(ErrorKind::ClaimConflict, "held"));
+        assert_eq!(exit_code_of(&uncarried, 1), 1);
+
+        let plain = anyhow!("boom");
+        assert_eq!(exit_code_of(&plain, 1), 1);
+    }
+
+    /// `is_rendered` is true only once `.rendered()` was called — the
+    /// signal `main` uses to skip the envelope and the stderr line for a
+    /// command that already printed its own report in every format.
+    #[test]
+    fn is_rendered_reflects_the_rendered_flag() {
+        let rendered =
+            anyhow::Error::new(CommandError::new(ErrorKind::Other, "unhealthy").rendered());
+        assert!(is_rendered(&rendered));
+
+        let not_rendered = anyhow::Error::new(CommandError::new(ErrorKind::Other, "unhealthy"));
+        assert!(!is_rendered(&not_rendered));
+
+        assert!(!is_rendered(&anyhow!("boom")));
     }
 }

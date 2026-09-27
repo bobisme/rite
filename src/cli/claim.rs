@@ -356,7 +356,7 @@ pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
             eprintln!(
                 "   {}",
                 format!(
-                    "sleep {} && rite claim {}",
+                    "sleep {} && rite claims stake {}",
                     wait_secs + 5,
                     options.patterns.join(" ")
                 )
@@ -385,7 +385,7 @@ pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
                 );
                 eprintln!(
                     "   {}",
-                    format!("rite release {}", options.patterns.join(" ")).dimmed()
+                    format!("rite claims release {}", options.patterns.join(" ")).dimmed()
                 );
             }
         }
@@ -846,7 +846,7 @@ pub fn release(
     output::emit(&output, format)
 }
 
-/// Output from check-claim command.
+/// Output from the `claims check` command.
 #[derive(Debug, Serialize)]
 pub struct CheckClaimOutput {
     /// The file/pattern that was checked

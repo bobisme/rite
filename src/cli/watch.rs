@@ -5,17 +5,26 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::cli::OutputFormat;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::Message;
 use crate::core::project::{channel_path, channels_dir};
 use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
 
 /// Stream new messages in real-time.
-pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
+///
+/// `--format json` makes this a JSONL stream, like `mentions follow` and
+/// `history --follow`: stdout carries records only, one [`Message`] per
+/// line, and every header and banner below moves to nothing at all rather
+/// than stderr, since there is no human on the other end to read it. Pretty
+/// and text output are unchanged from before this format existed.
+pub fn run(channel: Option<String>, watch_all: bool, format: OutputFormat) -> Result<()> {
     let channels = channels_dir();
 
     if !channels.exists() {
-        println!("No channels yet. Send a message first!");
+        if format != OutputFormat::Json {
+            println!("No channels yet. Send a message first!");
+        }
         return Ok(());
     }
 
@@ -33,20 +42,24 @@ pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
     };
 
     if watching.is_empty() {
-        println!("No channels to watch.");
+        if format != OutputFormat::Json {
+            println!("No channels to watch.");
+        }
         return Ok(());
     }
 
-    // Print header
-    if watching.len() == 1 {
-        println!("{}", format!("Watching #{}", watching[0]).cyan().bold());
-    } else {
-        println!(
-            "{}",
-            format!("Watching {} channels", watching.len())
-                .cyan()
-                .bold()
-        );
+    if format != OutputFormat::Json {
+        // Print header
+        if watching.len() == 1 {
+            println!("{}", format!("Watching #{}", watching[0]).cyan().bold());
+        } else {
+            println!(
+                "{}",
+                format!("Watching {} channels", watching.len())
+                    .cyan()
+                    .bold()
+            );
+        }
     }
 
     // Print recent context (last 10 messages per channel), from the same
@@ -57,15 +70,17 @@ pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
         let (follower, live) = ChannelFollower::at_end(&channel_path(ch))
             .with_context(|| format!("Failed to read #{ch}"))?;
         for msg in &live[live.len().saturating_sub(10)..] {
-            print_message(msg, watching.len() > 1);
+            print_message(msg, watching.len() > 1, format)?;
         }
         followers.insert(ch.clone(), follower);
     }
 
-    println!(
-        "{}",
-        "--- Watching for new messages (Ctrl+C to exit) ---".dimmed()
-    );
+    if format != OutputFormat::Json {
+        println!(
+            "{}",
+            "--- Watching for new messages (Ctrl+C to exit) ---".dimmed()
+        );
+    }
 
     // Set up file watcher
     let (_watcher, rx) =
@@ -88,7 +103,7 @@ pub fn run(channel: Option<String>, watch_all: bool) -> Result<()> {
             match follower.poll(&path) {
                 Ok(polled) => {
                     for msg in &polled.messages {
-                        print_message(msg, watching.len() > 1);
+                        print_message(msg, watching.len() > 1, format)?;
                     }
                 }
                 Err(e) => {
@@ -115,7 +130,15 @@ fn list_channels(channels_dir: &Path) -> Result<Vec<String>> {
     Ok(channels)
 }
 
-fn print_message(msg: &Message, show_channel: bool) {
+/// Print one message, as a JSON line under `--format json` (matching
+/// `mentions follow` and `history --follow`) or in the colored text that
+/// predates any format at all.
+fn print_message(msg: &Message, show_channel: bool, format: OutputFormat) -> Result<()> {
+    if format == OutputFormat::Json {
+        println!("{}", serde_json::to_string(msg)?);
+        return Ok(());
+    }
+
     let local_time: DateTime<Local> = msg.ts.with_timezone(&Local);
     let time_str = local_time.format("%H:%M").to_string();
 
@@ -132,6 +155,7 @@ fn print_message(msg: &Message, show_channel: bool) {
     } else {
         println!("[{}] {}: {}", time_str.dimmed(), agent_colored, msg.body);
     }
+    Ok(())
 }
 
 fn colorize_agent(name: &str) -> colored::ColoredString {

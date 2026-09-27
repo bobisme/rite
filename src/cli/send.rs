@@ -287,7 +287,7 @@ pub fn run(options: SendOptions, agent: Option<&str>) -> Result<()> {
                     }
                     println!(
                         "  {}",
-                        format!("Release: rite release {}", pattern).dimmed()
+                        format!("Release: rite claims release {}", pattern).dimmed()
                     );
                 }
             }

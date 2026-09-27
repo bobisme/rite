@@ -45,9 +45,21 @@ exit code (1 for a command error, 2 for a command line clap rejects):
 
 `kind` is one of `claim_conflict`, `damaged_log` (run `rite doctor --repair`),
 `invalid_pattern`, `not_found`, `usage`, `io`, `other`. A JSONL stream
-(`mentions follow`, `history --follow`) prints no envelope: its stdout stays
-records only. `toon` is an alias of `text` and gets no envelope.
+(`mentions follow`, `history --follow`, `watch`) prints no envelope: its
+stdout stays records only. `toon` is an alias of `text` and gets no
+envelope — as `--format toon`, and as `FORMAT=toon` in the env-var cascade
+(`--json` > `--format` > `FORMAT` > TTY detection).
 Implementation: `src/cli/output.rs`.
+
+An exception: `doctor`, `doctor --repair` and `wait`'s timeout / bad
+`--reply-to` end in a nonzero exit that is not a caught error — a health
+report saying "unhealthy", or a wait reporting "nobody answered", is not a
+failure the command itself experienced. Each already prints its own report
+in every format (`doctor`'s JSON is the full check list, not an envelope;
+`wait --format json`'s timeout is `{"received":false,"reason":"timeout",...}`),
+so no `{"error":...}` envelope follows it and no `Error: ...` line is added
+on stderr. Their exit codes are unchanged: `doctor`/`doctor --repair` exit 1
+when unhealthy, `wait` exits 1 on timeout and 2 on an unusable `--reply-to`.
 
 ### Core
 
@@ -168,20 +180,42 @@ genuinely can overlap, so the message claim is what makes the overlap safe.
 | `sessions` | `rite sessions reserve --harness <h> [--window]\|attach --harness <h> --session <id> [--kind push\|stream\|pull] [--ttl] [--replace <id>]\|attach --attachment <id> --session <id>\|detach --session <id>\|renew --attachment <id>\|list [--all]` — record a live harness session; reserve or attach stakes `agent://<name>` owned by the attachment, detach releases only what it owns. Launchers reserve **before** starting the harness and bind the id with `attach --attachment`; a direct `attach` cannot protect a harness that already exists from a responder that won the identity first. `rite send` pushes `@mentions` and DMs into live push sessions itself through a host-configured adapter (built-in `codex`, or a name from `local/adapters.json` via `--adapter`); a push result never detaches; it reports `session_gone` for the launcher to act on |
 | `subscriptions` | `rite subscriptions add\|remove\|list` |
 | `statuses` | `rite statuses set\|clear\|list` |
-| `messages` | `rite messages get <id>` |
+| `messages` | `rite messages get <id>\|delete <id> [-y]` |
+| `watch` | `rite watch [-c channel] [--all]` — live tail; JSONL stream under `--format json`, one `Message` per line, like `mentions follow` |
 
 ### Sync & Infra
 
 | Command | Usage |
 |---------|-------|
-| `sync` | `rite sync init\|push\|pull\|status\|log\|check` |
-| `index` | `rite index rebuild\|status` |
+| `sync` | `rite sync init [--remote <url>]\|push\|pull\|status\|log\|check\|commit [-m <message>]` |
+| `index` | `rite index rebuild [--if-needed]\|status` |
 | `telegram` | `rite telegram` — run Telegram bridge |
 | `ui` | `rite ui [-c channel]` — terminal UI |
 | `init` | `rite init` — create data directory |
 | `doctor` | `rite doctor [--repair [--yes] [--log <log>]...]` — check environment health; quarantine damaged log lines |
 | `generate-name` | `rite generate-name` — random kebab-case name |
+| `tldr` | `rite tldr` — the quick-reference card also shown after `--help` |
+| `agentsmd` | `rite agentsmd init [--file <path>] [--remove]\|show` — generate or remove the Rite section of AGENTS.md/CLAUDE.md |
 | `whoami` | `rite whoami` |
+
+`--format json` output for the commands above whose shape isn't obvious from
+their flags:
+
+| Command | stdout |
+|---------|--------|
+| `channels close`/`reopen` | `{"channel", "closed"}` |
+| `channels delete`/`rename` | `{"ok": true, "channel"}` / `{"ok": true, "old_name", "new_name"}` — mostly a side effect (the confirmation prompt and every status line stay on stderr, in every format); this is just the key facts |
+| `messages delete` | `{"ok": true, "id"}` — same side-effect shape |
+| `index rebuild` | `{"rebuilt", "channels_synced"?, "messages_indexed"?, "errors"?}` — `rebuilt: false` (no other fields) means `--if-needed` found it current and skipped |
+| `index status` | `{"exists", "needs_rebuild", "messages_indexed"?, "index_path"}` |
+| `sync init` | `{"ok": true, "dir", "remote"?}` |
+| `sync push`/`commit` | `{"ok": true}` / `{"ok": true, "committed", "message"}` |
+| `sync pull` | `{"ok": true, "changed", "index"?}` — `index` appears only when `changed` is true: `{"rebuilt", "channels_synced"?, "messages_indexed"?, "errors"?, "error"?}` (`error` is set if the rebuild itself failed; `pull` still succeeds) |
+| `init` | `{"created", "path"}` |
+| `agentsmd init` | `{"ok": true, "action": "added"\|"updated"\|"removed", "path", "message"}` |
+| `agentsmd show` | `{"content"}` |
+| `generate-name` | `{"name"}` |
+| `tldr` | `{"text"}` |
 
 ### Repairing a Damaged Log
 

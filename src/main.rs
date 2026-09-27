@@ -39,27 +39,12 @@ fn main() {
         // --format was explicitly set
         fmt
     } else if let Ok(env_format) = std::env::var("FORMAT") {
-        // Try to parse FORMAT env var
-        match env_format.to_lowercase().as_str() {
-            "pretty" => OutputFormat::Pretty,
-            "text" => OutputFormat::Text,
-            "json" => OutputFormat::Json,
-            _ => {
-                // Invalid format, fall back to TTY detection
-                if std::io::stdout().is_terminal() {
-                    OutputFormat::Pretty
-                } else {
-                    OutputFormat::Text
-                }
-            }
-        }
+        // FORMAT env var, recognized or not (an unrecognized value falls
+        // back to TTY detection, same as no FORMAT at all).
+        parse_format_env(&env_format).unwrap_or_else(tty_format)
     } else {
         // TTY auto-detection
-        if std::io::stdout().is_terminal() {
-            OutputFormat::Pretty
-        } else {
-            OutputFormat::Text
-        }
+        tty_format()
     };
 
     // A JSONL stream gets no envelope: its stdout is one record per line, and
@@ -73,11 +58,44 @@ fn main() {
     };
 
     if let Err(err) = run(cli, format) {
-        // Exactly what `fn main() -> Result` printed, so stderr and the exit
-        // status are unchanged; stdout gains the envelope under JSON.
-        cli::output::print_error(&err, EXIT_ERROR, error_format);
-        eprintln!("Error: {err:?}");
-        std::process::exit(EXIT_ERROR);
+        // A command that carries its own exit code (`wait`'s timeout and bad
+        // `--reply-to`, an unhealthy `doctor`, a `doctor --repair` that had
+        // to refuse a line) keeps it; everything else still exits
+        // `EXIT_ERROR`, exactly as before this existed.
+        let exit_code = cli::output::exit_code_of(&err, EXIT_ERROR);
+        // Those same commands already printed their report in every format,
+        // ending in this same nonzero exit rather than a caught error, so
+        // the envelope and the generic stderr line would either duplicate
+        // stdout (JSON) or claim something went wrong when nothing did.
+        if !cli::output::is_rendered(&err) {
+            cli::output::print_error(&err, exit_code, error_format);
+            eprintln!("Error: {err:?}");
+        }
+        std::process::exit(exit_code);
+    }
+}
+
+/// The format a case-insensitive `FORMAT` value names, or `None` for a
+/// value this build does not recognize (the cascade then falls back to TTY
+/// detection, same as no `FORMAT` at all). `toon` is `Text`: see
+/// [`OutputFormat`]'s own `#[value(alias = "toon")]`, which the `--format`
+/// flag already honoured before this existed.
+fn parse_format_env(value: &str) -> Option<OutputFormat> {
+    match value.to_lowercase().as_str() {
+        "pretty" => Some(OutputFormat::Pretty),
+        "text" | "toon" => Some(OutputFormat::Text),
+        "json" => Some(OutputFormat::Json),
+        _ => None,
+    }
+}
+
+/// TTY detection, the cascade's last resort: a terminal gets `Pretty`, a
+/// pipe or file gets `Text`.
+fn tty_format() -> OutputFormat {
+    if std::io::stdout().is_terminal() {
+        OutputFormat::Pretty
+    } else {
+        OutputFormat::Text
     }
 }
 
@@ -85,7 +103,7 @@ fn main() {
 fn is_stream(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Mentions { .. } | Commands::History { follow: true, .. }
+        Commands::Mentions { .. } | Commands::History { follow: true, .. } | Commands::Watch { .. }
     )
 }
 
@@ -160,7 +178,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Init => cli::init::run(),
+        Commands::Init => cli::init::run(format),
 
         Commands::Doctor { repair: false, .. } => cli::doctor::run(format),
         Commands::Doctor {
@@ -169,15 +187,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             logs,
         } => cli::log_repair::run(format, yes, &logs),
 
-        Commands::GenerateName => {
-            cli::names::run();
-            Ok(())
-        }
+        Commands::GenerateName => cli::names::run(format),
 
-        Commands::Tldr => {
-            cli::tldr::run();
-            Ok(())
-        }
+        Commands::Tldr => cli::tldr::run(format),
 
         Commands::Whoami {
             suggest_project_suffix,
@@ -253,7 +265,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             agent: cli.agent.clone(),
         }),
 
-        Commands::Watch { channel, all } => cli::watch::run(channel, all),
+        Commands::Watch { channel, all } => cli::watch::run(channel, all, format),
 
         Commands::Channels { command } => {
             use cli::ChannelsCommands;
@@ -265,11 +277,11 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 ChannelsCommands::List { mine, all } => {
                     cli::channels::list(format, *mine, *all, cli.agent.as_deref())
                 }
-                ChannelsCommands::Close { channel } => cli::channels::close(channel),
-                ChannelsCommands::Reopen { channel } => cli::channels::reopen(channel),
-                ChannelsCommands::Delete { channel } => cli::channels::delete(channel),
+                ChannelsCommands::Close { channel } => cli::channels::close(channel, format),
+                ChannelsCommands::Reopen { channel } => cli::channels::reopen(channel, format),
+                ChannelsCommands::Delete { channel } => cli::channels::delete(channel, format),
                 ChannelsCommands::Rename { old_name, new_name } => {
-                    cli::channels::rename(old_name, new_name)
+                    cli::channels::rename(old_name, new_name, format)
                 }
             }
         }
@@ -429,8 +441,10 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         ),
 
         Commands::AgentsMd { command } => match command {
-            cli::AgentsMdCommands::Init { file, remove } => cli::agentsmd::run_init(file, remove),
-            cli::AgentsMdCommands::Show => cli::agentsmd::run_show(),
+            cli::AgentsMdCommands::Init { file, remove } => {
+                cli::agentsmd::run_init(file, remove, format)
+            }
+            cli::AgentsMdCommands::Show => cli::agentsmd::run_show(format),
         },
 
         Commands::Subscriptions { command } => {
@@ -641,7 +655,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             match command {
                 MessagesCommands::Get { id } => cli::messages::get(&id, format),
                 MessagesCommands::Delete { id, yes } => {
-                    cli::messages::delete(&id, yes, cli.agent.as_deref())
+                    cli::messages::delete(&id, yes, cli.agent.as_deref(), format)
                 }
             }
         }
@@ -649,16 +663,18 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Sync { command } => {
             use cli::SyncCommands;
             match command.as_ref() {
-                Some(SyncCommands::Init { remote }) => cli::sync::init(remote.clone()),
-                Some(SyncCommands::Push) => cli::sync::push(),
-                Some(SyncCommands::Pull) => cli::sync::pull(),
+                Some(SyncCommands::Init { remote }) => cli::sync::init(remote.clone(), format),
+                Some(SyncCommands::Push) => cli::sync::push(format),
+                Some(SyncCommands::Pull) => cli::sync::pull(format),
                 Some(SyncCommands::Status) => cli::sync::status(format),
                 Some(SyncCommands::Log { count }) => cli::sync::log(*count, format),
                 Some(SyncCommands::Check) => cli::sync::check(format),
-                Some(SyncCommands::Commit { message }) => cli::sync::commit(message.clone()),
+                Some(SyncCommands::Commit { message }) => {
+                    cli::sync::commit(message.clone(), format)
+                }
                 None => {
                     // Default: push
-                    cli::sync::push()
+                    cli::sync::push(format)
                 }
             }
         }
@@ -666,9 +682,40 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Index { command } => {
             use cli::IndexCommands;
             match command {
-                IndexCommands::Rebuild { if_needed } => cli::index::rebuild(if_needed),
-                IndexCommands::Status => cli::index::status(),
+                IndexCommands::Rebuild { if_needed } => cli::index::rebuild(if_needed, format),
+                IndexCommands::Status => cli::index::status(format),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_format_env_recognizes_every_named_value_case_insensitively() {
+        for (value, expected) in [
+            ("json", OutputFormat::Json),
+            ("JSON", OutputFormat::Json),
+            ("pretty", OutputFormat::Pretty),
+            ("Pretty", OutputFormat::Pretty),
+            ("text", OutputFormat::Text),
+            ("toon", OutputFormat::Text),
+            ("TOON", OutputFormat::Text),
+        ] {
+            assert_eq!(
+                parse_format_env(value),
+                Some(expected),
+                "FORMAT={value} must resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_format_env_falls_through_an_unrecognized_value() {
+        assert_eq!(parse_format_env(""), None);
+        assert_eq!(parse_format_env("yaml"), None);
+        assert_eq!(parse_format_env("jsonl"), None);
     }
 }

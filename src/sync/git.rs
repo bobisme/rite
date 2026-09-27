@@ -69,15 +69,21 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
         bail!("Git repository already exists in {}", data_dir.display());
     }
 
-    // Initialize git repo
-    let status = Command::new("git")
+    // Initialize git repo. `.output()`, not `.status()`: git's own output
+    // must never reach the caller's stdout, which under `--format json` is
+    // this command's structured envelope (see `commit_files` below for the
+    // same rule).
+    let output = Command::new("git")
         .current_dir(data_dir)
         .arg("init")
-        .status()
+        .output()
         .context("Failed to run git init")?;
 
-    if !status.success() {
-        bail!("git init failed");
+    if !output.status.success() {
+        bail!(
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     // Create .gitattributes (union merge for JSONL)
@@ -118,17 +124,20 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
     std::fs::write(&gitignore, gitignore_content).context("Failed to create .gitignore")?;
 
     // Add and commit .gitattributes and .gitignore
-    let status = Command::new("git")
+    let output = Command::new("git")
         .current_dir(data_dir)
         .args(["add", ".gitattributes", ".gitignore"])
-        .status()
+        .output()
         .context("Failed to add git config files")?;
 
-    if !status.success() {
-        bail!("git add failed for config files");
+    if !output.status.success() {
+        bail!(
+            "git add failed for config files: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
-    let status = Command::new("git")
+    let output = Command::new("git")
         .current_dir(data_dir)
         .args([
             "-c",
@@ -137,18 +146,22 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
             "-m",
             "chore: initialize rite data repo",
         ])
-        .status()
+        .output()
         .context("Failed to commit git config files")?;
 
-    if !status.success() {
-        bail!("git commit failed for config files");
+    if !output.status.success() {
+        bail!(
+            "git commit failed for config files: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     // Add any existing JSONL files
     let status = Command::new("git")
         .current_dir(data_dir)
         .args(["add", "*.jsonl", "channels/*.jsonl"])
-        .status();
+        .output()
+        .map(|o| o.status);
 
     // It's OK if this fails (no JSONL files yet)
     if status.is_ok() && status.unwrap().success() {
@@ -158,7 +171,7 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
         // here and, with a remote, published below.
         untrack_local_state(data_dir)?;
         // Commit existing data if any
-        let status = Command::new("git")
+        let output = Command::new("git")
             .current_dir(data_dir)
             .args([
                 "-c",
@@ -167,22 +180,25 @@ pub fn init_repo(data_dir: &Path, remote_url: Option<&str>) -> Result<()> {
                 "-m",
                 "chore: add existing rite data",
             ])
-            .status();
+            .output();
 
         // It's OK if this fails (nothing to commit)
-        let _ = status;
+        let _ = output;
     }
 
     // Add remote if provided
     if let Some(url) = remote_url {
-        let status = Command::new("git")
+        let output = Command::new("git")
             .current_dir(data_dir)
             .args(["remote", "add", "origin", url])
-            .status()
+            .output()
             .context("Failed to add git remote")?;
 
-        if !status.success() {
-            bail!("git remote add failed");
+        if !output.status.success() {
+            bail!(
+                "git remote add failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
 
         // Publish through the same gate as `sync push`: nothing under

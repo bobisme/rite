@@ -9,17 +9,41 @@ use super::OutputFormat;
 use crate::core::project::data_dir;
 use crate::sync::git;
 
+/// Output of `sync init` under `--format json`. Pretty/text keep their
+/// pre-existing narration (see `init` below); this is JSON-only, so it does
+/// not need a `CommandOutput` impl.
+#[derive(Debug, Serialize)]
+struct SyncInitOutput {
+    ok: bool,
+    dir: String,
+    remote: Option<String>,
+}
+
 /// Initialize git repository in data directory.
-pub fn init(remote_url: Option<String>) -> Result<()> {
+pub fn init(remote_url: Option<String>, format: OutputFormat) -> Result<()> {
     let dir = data_dir();
 
-    println!(
-        "{} Initializing git repository in {}",
-        "Init:".cyan(),
-        dir.display()
-    );
+    if format != OutputFormat::Json {
+        println!(
+            "{} Initializing git repository in {}",
+            "Init:".cyan(),
+            dir.display()
+        );
+    }
 
     git::init_repo(&dir, remote_url.as_deref())?;
+
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&SyncInitOutput {
+                ok: true,
+                dir: dir.display().to_string(),
+                remote: remote_url,
+            })?
+        );
+        return Ok(());
+    }
 
     println!("{} Git repository initialized", "Success:".green());
     println!();
@@ -47,59 +71,140 @@ pub fn init(remote_url: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Output of `sync push` under `--format json`.
+#[derive(Debug, Serialize)]
+struct SyncPushOutput {
+    ok: bool,
+}
+
 /// Push local commits to remote.
-pub fn push() -> Result<()> {
+pub fn push(format: OutputFormat) -> Result<()> {
     let dir = data_dir();
 
-    println!("{} Pushing to remote...", "Sync:".cyan());
+    if format != OutputFormat::Json {
+        println!("{} Pushing to remote...", "Sync:".cyan());
+    }
 
     git::push(&dir)?;
 
-    println!("{} Pushed to remote", "Success:".green());
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&SyncPushOutput { ok: true })?
+        );
+    } else {
+        println!("{} Pushed to remote", "Success:".green());
+    }
 
     Ok(())
 }
 
+/// Output of `sync pull` under `--format json`. `index` is `None` when
+/// nothing changed (no rebuild attempted), `Some(Ok(stats))` on a successful
+/// rebuild, and `Some(Err(message))` when the rebuild itself failed — pull
+/// still succeeds either way, exactly as it always has.
+#[derive(Debug, Serialize)]
+struct SyncPullOutput {
+    ok: bool,
+    changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<SyncPullIndexOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncPullIndexOutput {
+    rebuilt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channels_synced: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages_indexed: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 /// Pull and merge changes from remote.
-pub fn pull() -> Result<()> {
+pub fn pull(format: OutputFormat) -> Result<()> {
     let dir = data_dir();
 
-    println!("{} Pulling from remote...", "Sync:".cyan());
+    if format != OutputFormat::Json {
+        println!("{} Pulling from remote...", "Sync:".cyan());
+    }
 
     let changed = git::pull(&dir)?;
+    let mut index_output = None;
 
-    println!("{} Pulled from remote", "Success:".green());
+    if format != OutputFormat::Json {
+        println!("{} Pulled from remote", "Success:".green());
+    }
 
     // Auto-rebuild index if JSONL files changed
     if changed {
-        println!();
-        println!("{} Rebuilding search index...", "Sync:".cyan());
+        if format != OutputFormat::Json {
+            println!();
+            println!("{} Rebuilding search index...", "Sync:".cyan());
+        }
 
         match crate::index::IndexSyncer::new() {
             Ok(mut syncer) => match syncer.rebuild() {
                 Ok(stats) => {
-                    println!("{} Index rebuilt", "Success:".green());
-                    println!("  - Channels synced: {}", stats.channels_synced);
-                    println!("  - Messages indexed: {}", stats.messages_indexed);
+                    if format != OutputFormat::Json {
+                        println!("{} Index rebuilt", "Success:".green());
+                        println!("  - Channels synced: {}", stats.channels_synced);
+                        println!("  - Messages indexed: {}", stats.messages_indexed);
 
-                    if !stats.errors.is_empty() {
-                        println!();
-                        println!("{} Index errors:", "Warning:".yellow());
-                        for err in &stats.errors {
-                            println!("  - {}", err);
+                        if !stats.errors.is_empty() {
+                            println!();
+                            println!("{} Index errors:", "Warning:".yellow());
+                            for err in &stats.errors {
+                                println!("  - {}", err);
+                            }
                         }
                     }
+                    index_output = Some(SyncPullIndexOutput {
+                        rebuilt: true,
+                        channels_synced: Some(stats.channels_synced),
+                        messages_indexed: Some(stats.messages_indexed),
+                        errors: stats.errors,
+                        error: None,
+                    });
                 }
                 Err(error) => {
                     warn!(%error, "failed to rebuild index after sync pull");
                     eprintln!("  You can manually rebuild with: rite index rebuild");
+                    index_output = Some(SyncPullIndexOutput {
+                        rebuilt: false,
+                        channels_synced: None,
+                        messages_indexed: None,
+                        errors: vec![],
+                        error: Some(format!("{error:#}")),
+                    });
                 }
             },
             Err(error) => {
                 warn!(%error, "failed to open index after sync pull");
                 eprintln!("  You can manually rebuild with: rite index rebuild");
+                index_output = Some(SyncPullIndexOutput {
+                    rebuilt: false,
+                    channels_synced: None,
+                    messages_indexed: None,
+                    errors: vec![],
+                    error: Some(format!("{error:#}")),
+                });
             }
         }
+    }
+
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&SyncPullOutput {
+                ok: true,
+                changed,
+                index: index_output,
+            })?
+        );
     }
 
     Ok(())
@@ -419,8 +524,16 @@ fn check_index_up_to_date() -> bool {
     }
 }
 
+/// Output of `sync commit` under `--format json`.
+#[derive(Debug, Serialize)]
+struct SyncCommitOutput {
+    ok: bool,
+    committed: bool,
+    message: String,
+}
+
 /// Commit all uncommitted changes in the data directory.
-pub fn commit(message: Option<String>) -> Result<()> {
+pub fn commit(message: Option<String>, format: OutputFormat) -> Result<()> {
     let dir = data_dir();
     let msg = match message {
         Some(m) => m,
@@ -443,19 +556,33 @@ pub fn commit(message: Option<String>) -> Result<()> {
         }
     };
 
-    match git::commit_all(&dir, &msg)? {
-        true => println!("Committed changes: {}", msg),
-        false => println!("Nothing to commit."),
+    let committed = git::commit_all(&dir, &msg)?;
+
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&SyncCommitOutput {
+                ok: true,
+                committed,
+                message: msg,
+            })?
+        );
+    } else if committed {
+        println!("Committed changes: {}", msg);
+    } else {
+        println!("Nothing to commit.");
     }
 
     Ok(())
 }
 
 /// Pull and push (sync both ways).
-pub fn pull_and_push() -> Result<()> {
-    pull()?;
-    println!();
-    push()?;
+pub fn pull_and_push(format: OutputFormat) -> Result<()> {
+    pull(format)?;
+    if format != OutputFormat::Json {
+        println!();
+    }
+    push(format)?;
 
     Ok(())
 }

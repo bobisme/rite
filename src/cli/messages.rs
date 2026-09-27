@@ -6,6 +6,7 @@ use colored::Colorize;
 use serde::Serialize;
 
 use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 use crate::core::identity::require_agent;
 use crate::core::message::{Message, MessageMeta};
 use crate::core::project::channels_dir;
@@ -168,7 +169,28 @@ pub fn get(id: &str, format: OutputFormat) -> Result<()> {
 ///
 /// Searches all channels for the message, prompts for confirmation,
 /// then appends a tombstone to the same channel file.
-pub fn delete(id: &str, skip_confirm: bool, explicit_agent: Option<&str>) -> Result<()> {
+/// Output of `messages delete`. Empty `pretty`/`text`: the warning, the
+/// message preview and the confirmation prompt stay on stderr,
+/// unconditionally, in every format, exactly as before this existed — this
+/// only adds a stdout shape for `--format json` to parse.
+#[derive(Debug, Serialize)]
+pub struct MessageDeleteOutput {
+    pub ok: bool,
+    pub id: String,
+}
+
+impl CommandOutput for MessageDeleteOutput {
+    fn pretty(&self) -> String {
+        String::new()
+    }
+}
+
+pub fn delete(
+    id: &str,
+    skip_confirm: bool,
+    explicit_agent: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     use std::io::{self, Write};
 
     let agent = require_agent(explicit_agent)?;
@@ -261,7 +283,13 @@ pub fn delete(id: &str, skip_confirm: bool, explicit_agent: Option<&str>) -> Res
 
     eprintln!("{} Message {} deleted", "Done:".green(), id);
 
-    Ok(())
+    emit(
+        &MessageDeleteOutput {
+            ok: true,
+            id: id.to_string(),
+        },
+        format,
+    )
 }
 
 fn print_message(output: &MessageOutput, msg: &Message, format: OutputFormat) -> Result<()> {

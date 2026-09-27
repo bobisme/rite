@@ -3,7 +3,11 @@
 //! Generates and manages Rite workflow instructions in AGENTS.md or similar files.
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 
 /// Marker comments for identifying the Rite section
 const MARKER_START: &str = "<!-- rite-agent-instructions-v1 -->";
@@ -56,9 +60,9 @@ rite send general "Done with X, ready for review"
 rite send @other-agent "Question about Y"
 
 # Coordinate file access (claims use absolute paths internally)
-rite claim "src/api/**" -m "Working on API routes"
-rite check-claim src/api/routes.rs   # Check before editing
-rite release --all                    # When done
+rite claims stake "src/api/**" -m "Working on API routes"
+rite claims check src/api/routes.rs   # Check before editing
+rite claims release --all             # When done
 ```
 
 ### Best Practices
@@ -233,12 +237,30 @@ fn remove_instructions(path: &Path) -> Result<String> {
     }
 }
 
+/// Output of `agents-md init`.
+#[derive(Debug, Serialize)]
+pub struct AgentsMdInitOutput {
+    pub ok: bool,
+    /// One of the outcomes `add_or_update_instructions`/`remove_instructions`
+    /// report: added the section, updated an existing one, or removed it.
+    pub action: &'static str,
+    pub path: String,
+    /// The message `println!("{result}")` printed before this existed.
+    pub message: String,
+}
+
+impl CommandOutput for AgentsMdInitOutput {
+    fn pretty(&self) -> String {
+        format!("{}\n", self.message)
+    }
+}
+
 /// Run the 'init' subcommand - add or update instructions
-pub fn run_init(file: Option<PathBuf>, remove: bool) -> Result<()> {
+pub fn run_init(file: Option<PathBuf>, remove: bool, format: OutputFormat) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current directory")?;
     let status = get_status(&cwd, file.as_deref())?;
 
-    if remove {
+    let (action, path, message) = if remove {
         // Handle remove
         let path = match &status {
             InstructionsStatus::Found { path } => path.clone(),
@@ -250,7 +272,7 @@ pub fn run_init(file: Option<PathBuf>, remove: bool) -> Result<()> {
             }
         };
         let result = remove_instructions(&path)?;
-        println!("{result}");
+        ("removed", path, result)
     } else {
         // Handle add/update
         let path = match &status {
@@ -266,16 +288,49 @@ pub fn run_init(file: Option<PathBuf>, remove: bool) -> Result<()> {
             }
         };
         let result = add_or_update_instructions(&path)?;
-        println!("{result}");
-    }
+        // `add_or_update_instructions` decides for itself, from the file it
+        // just read, whether it updated or added — read that decision back
+        // from its own message rather than re-deriving it from `status`,
+        // so the two can never disagree.
+        let action = if result.starts_with("Updated") {
+            "updated"
+        } else {
+            "added"
+        };
+        (action, path, result)
+    };
 
-    Ok(())
+    emit(
+        &AgentsMdInitOutput {
+            ok: true,
+            action,
+            path: path.display().to_string(),
+            message,
+        },
+        format,
+    )
+}
+
+/// Output of `agents-md show`.
+#[derive(Debug, Serialize)]
+pub struct AgentsMdShowOutput {
+    pub content: String,
+}
+
+impl CommandOutput for AgentsMdShowOutput {
+    fn pretty(&self) -> String {
+        format!("{}\n", self.content)
+    }
 }
 
 /// Run the 'show' subcommand - print the instructions content
-pub fn run_show() -> Result<()> {
-    println!("{}", get_instructions_content());
-    Ok(())
+pub fn run_show(format: OutputFormat) -> Result<()> {
+    emit(
+        &AgentsMdShowOutput {
+            content: get_instructions_content(),
+        },
+        format,
+    )
 }
 
 #[cfg(test)]

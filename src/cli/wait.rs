@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use ulid::Ulid;
 
 use crate::cli::OutputFormat;
+use crate::cli::output::{CommandError, ErrorKind};
 use crate::core::follow::ChannelFollower;
 use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, MessageMeta};
@@ -116,16 +117,18 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
     let target: Option<Ulid> = match options.reply_to.as_deref() {
         Some(raw) => match raw.trim().parse::<Ulid>() {
             Ok(parent) => Some(parent),
-            Err(_) => bad_parent(
-                raw.trim(),
-                "invalid_parent",
-                &format!(
-                    "Invalid --reply-to message ID: '{}'. Expected a ULID, as printed by \
-                     `rite send --format json` or carried in $RITE_MESSAGE_ID inside a hook.",
-                    raw.trim()
-                ),
-                options.format,
-            ),
+            Err(_) => {
+                return Err(bad_parent(
+                    raw.trim(),
+                    "invalid_parent",
+                    &format!(
+                        "Invalid --reply-to message ID: '{}'. Expected a ULID, as printed by \
+                         `rite send --format json` or carried in $RITE_MESSAGE_ID inside a hook.",
+                        raw.trim()
+                    ),
+                    options.format,
+                ));
+            }
         },
         None => None,
     };
@@ -253,7 +256,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
         // The index was just synced by the startup query, so the cheap lookup
         // is usually enough and the JSONL scan is the rare fallback.
         if !options.allow_missing_parent && !parent_is_known(parent) {
-            bad_parent(
+            return Err(bad_parent(
                 &parent.to_string(),
                 "unknown_parent",
                 &format!(
@@ -263,7 +266,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
                     parent
                 ),
                 options.format,
-            );
+            ));
         }
     }
 
@@ -305,7 +308,17 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
                 }
             }
 
-            std::process::exit(EXIT_TIMEOUT);
+            // The report above is this outcome's whole content, already
+            // printed in whatever format was asked for — this only carries
+            // the exit code through `main` instead of bypassing it with a
+            // direct `process::exit` (see `CommandError::rendered`).
+            return Err(CommandError::new(
+                ErrorKind::Other,
+                "wait timed out with no matching message",
+            )
+            .exit_code(EXIT_TIMEOUT)
+            .rendered()
+            .into());
         }
 
         // Wait for file changes (with short poll interval for timeout checking)
@@ -415,13 +428,16 @@ fn report_match(
     Ok(())
 }
 
-/// Report a `--reply-to` id that cannot be waited on, and exit
-/// [`EXIT_BAD_PARENT`].
+/// Report a `--reply-to` id that cannot be waited on, and return a
+/// [`CommandError`] carrying [`EXIT_BAD_PARENT`] for the caller to return.
 ///
-/// This is not an anyhow error because the exit status carries meaning: a
+/// This is not a plain `anyhow!` because the exit status carries meaning: a
 /// caller must be able to tell "your id is unusable" from "nobody answered"
-/// (`1`) and from an ordinary failure (`1`, via `main`).
-fn bad_parent(id: &str, reason: &str, human: &str, format: OutputFormat) -> ! {
+/// (`1`) and from an ordinary failure (`1`, via `main`). The report below is
+/// this failure's whole content, printed here in every format, so the
+/// returned error is marked [`CommandError::rendered`] and `main` prints
+/// nothing more for it.
+fn bad_parent(id: &str, reason: &str, human: &str, format: OutputFormat) -> anyhow::Error {
     match format {
         OutputFormat::Json => {
             let output = WaitOutput {
@@ -446,7 +462,10 @@ fn bad_parent(id: &str, reason: &str, human: &str, format: OutputFormat) -> ! {
         }
     }
 
-    std::process::exit(EXIT_BAD_PARENT);
+    CommandError::new(ErrorKind::Other, human)
+        .exit_code(EXIT_BAD_PARENT)
+        .rendered()
+        .into()
 }
 
 /// True when this store holds the awaited message.

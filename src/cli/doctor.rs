@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::OutputFormat;
+use super::output::{CommandError, ErrorKind};
 use crate::cli::log_repair::{self, DamagedLineReport, LineAction};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern;
@@ -216,7 +217,17 @@ pub fn run(format: OutputFormat) -> Result<()> {
     }
 
     if !report.is_healthy() {
-        std::process::exit(1);
+        // The report above is this failure's whole content, already printed
+        // in whatever format was asked for — this only carries the exit
+        // code through `main` instead of bypassing it with a direct
+        // `process::exit` (see `CommandError::rendered`).
+        return Err(CommandError::new(
+            ErrorKind::Other,
+            "Environment has issues that need attention",
+        )
+        .exit_code(1)
+        .rendered()
+        .into());
     }
 
     Ok(())

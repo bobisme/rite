@@ -37,6 +37,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::OutputFormat;
+use super::output::{CommandError, ErrorKind};
 use crate::core::claim::FileClaim;
 use crate::core::hook::{Hook, HookFiring, QueuedTrigger};
 use crate::core::message::Message;
@@ -335,7 +336,17 @@ pub fn run(format: OutputFormat, apply: bool, only: &[String]) -> Result<()> {
     }
 
     if report.refused > 0 {
-        std::process::exit(1);
+        // The report above is this failure's whole content, already printed
+        // in whatever format was asked for — this only carries the exit
+        // code through `main` instead of bypassing it with a direct
+        // `process::exit` (see `CommandError::rendered`).
+        return Err(CommandError::new(
+            ErrorKind::Other,
+            "One or more damaged lines were refused and remain in place",
+        )
+        .exit_code(1)
+        .rendered()
+        .into());
     }
     Ok(())
 }

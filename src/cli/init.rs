@@ -2,36 +2,59 @@
 
 use anyhow::Result;
 use colored::Colorize;
+use serde::Serialize;
 
+use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 use crate::core::project::{data_dir, ensure_data_dir};
+
+/// Output of `init`.
+#[derive(Debug, Serialize)]
+pub struct InitOutput {
+    /// False when the directory already existed (idempotent re-run).
+    pub created: bool,
+    pub path: String,
+}
+
+impl CommandOutput for InitOutput {
+    fn pretty(&self) -> String {
+        let mut out = if self.created {
+            format!("{} Created Rite data directory\n", "✓".green())
+        } else {
+            format!("{} Rite data directory already exists\n", "✓".green())
+        };
+        out.push_str(&format!("  {}\n", self.path.clone().cyan()));
+        out.push('\n');
+        out.push_str("Next steps:\n");
+        out.push_str(&format!(
+            "  {} Set your agent identity\n",
+            "export RITE_AGENT=$(rite generate-name)".cyan()
+        ));
+        out.push_str(&format!(
+            "  {} Send a message\n",
+            "rite send general \"Hello!\"".cyan()
+        ));
+        out
+    }
+}
 
 /// Initialize the Rite data directory.
 ///
 /// This creates the global data directory structure if it doesn't exist.
 /// Safe to run multiple times - will just report the existing path.
-pub fn run() -> Result<()> {
+pub fn run(format: OutputFormat) -> Result<()> {
     let path = data_dir();
     let existed = path.exists();
 
     ensure_data_dir()?;
 
-    if existed {
-        println!("{} Rite data directory already exists", "✓".green());
-    } else {
-        println!("{} Created Rite data directory", "✓".green());
-    }
-
-    println!("  {}", path.display().to_string().cyan());
-
-    println!();
-    println!("Next steps:");
-    println!(
-        "  {} Set your agent identity",
-        "export RITE_AGENT=$(rite generate-name)".cyan()
-    );
-    println!("  {} Send a message", "rite send general \"Hello!\"".cyan());
-
-    Ok(())
+    emit(
+        &InitOutput {
+            created: !existed,
+            path: path.display().to_string(),
+        },
+        format,
+    )
 }
 
 #[cfg(test)]
@@ -53,7 +76,7 @@ mod tests {
             env::set_var(DATA_DIR_ENV_VAR, temp_path);
         }
 
-        run().unwrap();
+        run(crate::cli::OutputFormat::Text).unwrap();
 
         assert!(data_dir().exists());
         assert!(channels_dir().exists());
@@ -77,8 +100,8 @@ mod tests {
         }
 
         // Run twice - should succeed both times
-        run().unwrap();
-        run().unwrap();
+        run(crate::cli::OutputFormat::Text).unwrap();
+        run(crate::cli::OutputFormat::Text).unwrap();
 
         assert!(data_dir().exists());
 

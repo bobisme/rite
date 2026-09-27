@@ -2,79 +2,166 @@
 
 use anyhow::Result;
 use colored::Colorize;
+use serde::Serialize;
 
+use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 use crate::core::project::{channels_dir, index_path};
 use crate::index::IndexSyncer;
 
+/// Output of `index rebuild`.
+#[derive(Debug, Serialize)]
+pub struct IndexRebuildOutput {
+    /// False only when `--if-needed` found the index already current and
+    /// skipped the rebuild.
+    pub rebuilt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels_synced: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages_indexed: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+impl CommandOutput for IndexRebuildOutput {
+    fn pretty(&self) -> String {
+        if !self.rebuilt {
+            return format!("{} Index is up to date\n", "Status:".green());
+        }
+        let mut out = format!("{} Index rebuilt\n", "Success:".green());
+        out.push('\n');
+        out.push_str("Statistics:\n");
+        out.push_str(&format!(
+            "  - Channels synced: {}\n",
+            self.channels_synced.unwrap_or(0)
+        ));
+        out.push_str(&format!(
+            "  - Messages indexed: {}\n",
+            self.messages_indexed.unwrap_or(0)
+        ));
+        if !self.errors.is_empty() {
+            out.push('\n');
+            out.push_str(&format!("{} Errors encountered:\n", "Warning:".yellow()));
+            for err in &self.errors {
+                out.push_str(&format!("  - {}\n", err));
+            }
+        }
+        out
+    }
+}
+
 /// Rebuild the search index from JSONL files.
-pub fn rebuild(if_needed: bool) -> Result<()> {
+pub fn rebuild(if_needed: bool, format: OutputFormat) -> Result<()> {
     if if_needed {
         // Check if rebuild is needed
         let needs_rebuild = check_needs_rebuild()?;
 
         if !needs_rebuild {
-            println!("{} Index is up to date", "Status:".green());
-            return Ok(());
+            return emit(
+                &IndexRebuildOutput {
+                    rebuilt: false,
+                    channels_synced: None,
+                    messages_indexed: None,
+                    errors: vec![],
+                },
+                format,
+            );
         }
 
-        println!(
-            "{} JSONL files are newer than index, rebuilding...",
-            "Status:".cyan()
-        );
-    } else {
+        if format != OutputFormat::Json {
+            println!(
+                "{} JSONL files are newer than index, rebuilding...",
+                "Status:".cyan()
+            );
+        }
+    } else if format != OutputFormat::Json {
         println!("{} Rebuilding search index...", "Rebuild:".cyan());
     }
 
     let mut syncer = IndexSyncer::new()?;
     let stats = syncer.rebuild()?;
 
-    println!("{} Index rebuilt", "Success:".green());
-    println!();
-    println!("Statistics:");
-    println!("  - Channels synced: {}", stats.channels_synced);
-    println!("  - Messages indexed: {}", stats.messages_indexed);
+    emit(
+        &IndexRebuildOutput {
+            rebuilt: true,
+            channels_synced: Some(stats.channels_synced),
+            messages_indexed: Some(stats.messages_indexed),
+            errors: stats.errors,
+        },
+        format,
+    )
+}
 
-    if !stats.errors.is_empty() {
-        println!();
-        println!("{} Errors encountered:", "Warning:".yellow());
-        for err in &stats.errors {
-            println!("  - {}", err);
+/// Output of `index status`.
+#[derive(Debug, Serialize)]
+pub struct IndexStatusOutput {
+    pub exists: bool,
+    pub needs_rebuild: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages_indexed: Option<usize>,
+    pub index_path: String,
+}
+
+impl CommandOutput for IndexStatusOutput {
+    fn pretty(&self) -> String {
+        if !self.exists {
+            return format!(
+                "{} Index does not exist\n  - Index path: {}\n  - Recommendation: Run 'rite index rebuild'\n",
+                "Status:".yellow(),
+                self.index_path
+            );
         }
-    }
 
-    Ok(())
+        let mut out = if self.needs_rebuild {
+            format!(
+                "{} Index rebuild needed\n  - JSONL files are newer than index\n  - Recommendation: Run 'rite index rebuild --if-needed'\n",
+                "Status:".yellow()
+            )
+        } else {
+            format!("{} Index is up to date\n", "Status:".green())
+        };
+        out.push('\n');
+        out.push_str("Index statistics:\n");
+        out.push_str(&format!(
+            "  - Messages indexed: {}\n",
+            self.messages_indexed.unwrap_or(0)
+        ));
+        out.push_str(&format!("  - Index path: {}\n", self.index_path));
+        out
+    }
 }
 
 /// Show whether index rebuild is needed.
-pub fn status() -> Result<()> {
+pub fn status(format: OutputFormat) -> Result<()> {
     let index_db = index_path();
 
     if !index_db.exists() {
-        println!("{} Index does not exist", "Status:".yellow());
-        println!("  - Index path: {}", index_db.display());
-        println!("  - Recommendation: Run 'rite index rebuild'");
-        return Ok(());
+        return emit(
+            &IndexStatusOutput {
+                exists: false,
+                needs_rebuild: false,
+                messages_indexed: None,
+                index_path: index_db.display().to_string(),
+            },
+            format,
+        );
     }
 
     let needs_rebuild = check_needs_rebuild()?;
 
-    if needs_rebuild {
-        println!("{} Index rebuild needed", "Status:".yellow());
-        println!("  - JSONL files are newer than index");
-        println!("  - Recommendation: Run 'rite index rebuild --if-needed'");
-    } else {
-        println!("{} Index is up to date", "Status:".green());
-    }
-
     // Show index stats
     let syncer = IndexSyncer::new()?;
     let count = syncer.index().message_count()?;
-    println!();
-    println!("Index statistics:");
-    println!("  - Messages indexed: {}", count);
-    println!("  - Index path: {}", index_db.display());
 
-    Ok(())
+    emit(
+        &IndexStatusOutput {
+            exists: true,
+            needs_rebuild,
+            messages_indexed: Some(count),
+            index_path: index_db.display().to_string(),
+        },
+        format,
+    )
 }
 
 /// Check if index rebuild is needed by comparing mtimes.

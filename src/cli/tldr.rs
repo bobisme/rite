@@ -85,8 +85,27 @@ NEXT HELP
       rite <command> --help
 "#;
 
-pub fn run() {
-    print!("{QUICK_REFERENCE}");
+/// Output of `tldr`.
+#[derive(Debug, serde::Serialize)]
+pub struct TldrOutput {
+    pub text: String,
+}
+
+impl super::output::CommandOutput for TldrOutput {
+    /// Exactly `QUICK_REFERENCE`, as `print!("{QUICK_REFERENCE}")` printed
+    /// before this existed.
+    fn pretty(&self) -> String {
+        self.text.clone()
+    }
+}
+
+pub fn run(format: super::OutputFormat) -> anyhow::Result<()> {
+    super::output::emit(
+        &TldrOutput {
+            text: QUICK_REFERENCE.to_string(),
+        },
+        format,
+    )
 }
 
 #[cfg(test)]

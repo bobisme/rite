@@ -7,6 +7,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use super::OutputFormat;
+use super::output::{CommandOutput, emit};
 use crate::core::channel::{dm_agents, is_dm_channel};
 use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_last_n_messages, read_messages};
@@ -249,7 +250,24 @@ fn format_time_ago(ts: DateTime<Utc>) -> String {
 }
 
 /// Close a channel (hide from listings, preserves history).
-pub fn close(channel: &str) -> Result<()> {
+/// Output of `channels close` and `channels reopen`.
+#[derive(Debug, Serialize)]
+pub struct ChannelToggleOutput {
+    pub channel: String,
+    pub closed: bool,
+}
+
+impl CommandOutput for ChannelToggleOutput {
+    fn pretty(&self) -> String {
+        if self.closed {
+            format!("Closed channel '{}'\n", self.channel)
+        } else {
+            format!("Reopened channel '{}'\n", self.channel)
+        }
+    }
+}
+
+pub fn close(channel: &str, format: OutputFormat) -> Result<()> {
     let state_file = ProjectState::new(state_path());
 
     // Check-and-set under one exclusive lock: a plain load()-then-save()
@@ -270,12 +288,17 @@ pub fn close(channel: &str) -> Result<()> {
         anyhow::bail!("Channel '{}' is already closed", channel);
     }
 
-    println!("Closed channel '{}'", channel);
-    Ok(())
+    emit(
+        &ChannelToggleOutput {
+            channel: channel.to_string(),
+            closed: true,
+        },
+        format,
+    )
 }
 
 /// Reopen a closed channel.
-pub fn reopen(channel: &str) -> Result<()> {
+pub fn reopen(channel: &str, format: OutputFormat) -> Result<()> {
     let state_file = ProjectState::new(state_path());
 
     // See `close` above for why this is a check-and-set inside `update`
@@ -293,8 +316,13 @@ pub fn reopen(channel: &str) -> Result<()> {
         anyhow::bail!("Channel '{}' is not closed", channel);
     }
 
-    println!("Reopened channel '{}'", channel);
-    Ok(())
+    emit(
+        &ChannelToggleOutput {
+            channel: channel.to_string(),
+            closed: false,
+        },
+        format,
+    )
 }
 
 /// Delete a channel permanently (admin only).
@@ -302,7 +330,23 @@ pub fn reopen(channel: &str) -> Result<()> {
 /// IMPORTANT: This command is for administrators only. It permanently deletes
 /// all channel data including messages, read cursors, and index entries.
 /// Agents should not use this command as it requires interactive confirmation.
-pub fn delete(channel: &str) -> Result<()> {
+/// Output of `channels delete`. Its `pretty`/`text` are empty: every status
+/// line the command prints (the warning, the confirmation prompt, each step)
+/// goes to stderr, unconditionally, in every format, exactly as before this
+/// existed — this only adds a stdout shape for `--format json` to parse.
+#[derive(Debug, Serialize)]
+pub struct ChannelDeleteOutput {
+    pub ok: bool,
+    pub channel: String,
+}
+
+impl CommandOutput for ChannelDeleteOutput {
+    fn pretty(&self) -> String {
+        String::new()
+    }
+}
+
+pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     use std::io::{self, Write};
 
     // Print admin warning
@@ -379,7 +423,13 @@ pub fn delete(channel: &str) -> Result<()> {
     eprintln!("✓ Deleted channel file");
 
     eprintln!("\n{}", "Channel deleted successfully.".green());
-    Ok(())
+    emit(
+        &ChannelDeleteOutput {
+            ok: true,
+            channel: channel.to_string(),
+        },
+        format,
+    )
 }
 
 fn remove_channel_from_index(index: &std::path::Path, channel: &str) -> Result<bool> {
@@ -420,7 +470,22 @@ fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool>
 /// IMPORTANT: This command is for administrators only. It renames a channel
 /// and updates all references in state and index.
 /// Agents should not use this command as it requires interactive confirmation.
-pub fn rename(old_name: &str, new_name: &str) -> Result<()> {
+/// Output of `channels rename`. See [`ChannelDeleteOutput`]: empty
+/// `pretty`/`text`, status stays on stderr, JSON gets a small shape.
+#[derive(Debug, Serialize)]
+pub struct ChannelRenameOutput {
+    pub ok: bool,
+    pub old_name: String,
+    pub new_name: String,
+}
+
+impl CommandOutput for ChannelRenameOutput {
+    fn pretty(&self) -> String {
+        String::new()
+    }
+}
+
+pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()> {
     use std::io::{self, Write};
 
     // Print admin warning
@@ -574,7 +639,14 @@ pub fn rename(old_name: &str, new_name: &str) -> Result<()> {
         "\n{}",
         format!("Channel renamed: {} → {}", old_name, new_name).green()
     );
-    Ok(())
+    emit(
+        &ChannelRenameOutput {
+            ok: true,
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        },
+        format,
+    )
 }
 
 #[cfg(test)]

@@ -73,6 +73,40 @@ All notable changes to this project are documented here. This project adheres to
     2. JSONL streams (`mentions follow`, `history --follow`) print no
     envelope.
 
+- **Structured `--format json` output for the remaining commands, and
+  `FORMAT=toon`** (bn-3nmg, leftovers from bn-bgb0). Text output is
+  unchanged.
+  - `rite channels close|reopen` print `{channel, closed}`; `delete` and
+    `rename` print a small side-effect envelope, `{ok: true, channel}` /
+    `{ok: true, old_name, new_name}` (their warnings, confirmation prompt
+    and status lines stay on stderr, in every format, as before).
+    `rite messages delete` is the same shape, `{ok: true, id}`.
+  - `rite index rebuild` prints `{rebuilt, channels_synced?,
+    messages_indexed?, errors?}` (`rebuilt: false` alone means `--if-needed`
+    found it current); `index status` prints `{exists, needs_rebuild,
+    messages_indexed?, index_path}`.
+  - `rite sync init` prints `{ok: true, dir, remote?}`; `push` and `commit`
+    print `{ok: true}` / `{ok: true, committed, message}`; `pull` prints
+    `{ok: true, changed, index?}`, where `index` (present only when
+    `changed`) mirrors `index rebuild`'s shape plus an `error` field if the
+    post-pull rebuild itself failed (`pull` still succeeds either way).
+  - `rite init` prints `{created, path}`; `rite agentsmd init` prints
+    `{ok: true, action: "added"|"updated"|"removed", path, message}` and
+    `show` prints `{content}`; `rite generate-name` prints `{name}`; `rite
+    tldr` prints `{text}`.
+  - `rite watch --format json` is a JSONL stream (one `Message` per line),
+    like `mentions follow` and `history --follow`.
+  - `FORMAT=toon` (the env-var half of the format cascade) is now
+    recognised as an alias of `text`, matching `--format toon`, which
+    already worked.
+  - `rite doctor`, `rite doctor --repair` and `rite wait`'s timeout and bad
+    `--reply-to` no longer call `process::exit` directly: they return a
+    typed error carrying their existing exit code, so `main` is the single
+    place that exits. Each already prints its whole report itself, in every
+    format, so nothing new appears on stdout or stderr — only the exit
+    mechanism changed. `src/cli/output.rs`'s `CommandError` gained
+    `exit_code` and `rendered` for this.
+
 - **`rite doctor --repair` removes a damaged log line safely** (bn-1qe6).
   A decision about claims or sessions refuses to run while the log has a
   line it cannot read. A crash mid-append leaves such a line, so claim
@@ -128,6 +162,19 @@ All notable changes to this project are documented here. This project adheres to
   new push does not loop through Telegram.
 
 ### Fixed
+
+- **Stake-conflict hints named removed commands** (bn-3nmg). `rite claims
+  stake`'s conflict hints, and the same hints in `rite send` and the
+  `agentsmd init` template, suggested `rite claim`/`rite release`/`rite
+  check-claim`, none of which exist any more; they now say `rite claims
+  stake`/`rite claims release`/`rite claims check`.
+- **`rite sync init` no longer leaks git's own stdout onto the caller's**
+  (bn-3nmg). Every other git-invoking command in `src/sync/git.rs` already
+  captures the child's output for this reason (see `commit_files`'s own
+  comment on it); `init_repo` used `.status()`, so `git init`/`git
+  add`/`git commit`'s own lines landed on stdout ahead of `sync init`'s
+  report, breaking `--format json` (and, incidentally, cluttering the
+  `--format text`/pretty report with lines rite never asked to print).
 
 - **A sync merge no longer decides which claim record wins, or makes a
   follower skip or repeat messages** (bn-10ov). `rite sync` can put another

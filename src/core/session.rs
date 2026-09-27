@@ -34,6 +34,27 @@ use crate::core::wire::{self, ForwardCompatible};
 /// takes longer than this has crashed between its two appends.
 pub const PENDING_TTL_SECS: i64 = 30;
 
+/// How long an attachment whose latest event this build does not recognize
+/// still reserves its identity, measured from that record's own `ts`.
+///
+/// The event was written by a newer rite and may mean "still live"
+/// (`is_reserved` treats it that way — see the reasoning there), but
+/// unconditionally forever is the bug this bounds: one record from a newer
+/// build would otherwise lock `agent://<name>` for every older build
+/// permanently, with no way back short of editing the log. That is the same
+/// hazard `crate::core::claims`' "Held" section fixes for claims, by
+/// honouring the claim's own `expires_at` even when its event is unknown. A
+/// `SessionRecord` has no `expires_at` to read back, so this uses a fixed
+/// window instead: `PENDING_TTL_SECS` (30s) is right for a crashed attach
+/// but far too short to be a conservative guess about a session that is
+/// merely between two known events, so this reuses the occupancy claim's
+/// documented default lifetime instead (`notes/agent-sessions.md`; `rite
+/// sessions reserve|attach|renew --ttl`, default 8h). A session still
+/// within its default TTL is never mistaken for gone; one whose unknown
+/// event is older than that eventually frees the identity rather than
+/// blocking it forever.
+pub const UNKNOWN_EVENT_WINDOW_SECS: i64 = 8 * 60 * 60;
+
 /// The claim pattern that marks an agent identity as occupied.
 pub fn occupancy_pattern(agent: &str) -> String {
     format!("agent://{agent}")
@@ -300,17 +321,25 @@ impl SessionRecord {
     }
 
     /// Pending or attached: either reserves the agent and the session id.
-    /// Pending, attached, or an event this build does not know. An unknown
+    /// Pending, attached, or an unknown event within its window. An unknown
     /// latest event was written by a newer rite and may mean "still live",
-    /// so it reserves the identity until a build that understands it says
-    /// otherwise: failing open here would let an older binary attach or
-    /// spawn a second agent beside a live session after an upgrade.
-    pub fn is_reserved(&self) -> bool {
-        self.is_pending() || self.is_attached() || self.is_unknown()
+    /// so it reserves the identity for a while rather than not at all:
+    /// failing open here would let an older binary attach or spawn a second
+    /// agent beside a live session after an upgrade. It does not reserve
+    /// forever, though — see [`UNKNOWN_EVENT_WINDOW_SECS`].
+    pub fn is_reserved(&self, now: DateTime<Utc>) -> bool {
+        self.is_pending() || self.is_attached() || self.is_unknown_and_live(now)
     }
 
     pub fn is_unknown(&self) -> bool {
         matches!(self.event, SessionEvent::Unknown(_))
+    }
+
+    /// An unknown latest event, and still inside
+    /// [`UNKNOWN_EVENT_WINDOW_SECS`] of its own `ts`. See [`Self::is_reserved`]
+    /// and the constant's docs for why this is bounded at all.
+    pub fn is_unknown_and_live(&self, now: DateTime<Utc>) -> bool {
+        self.is_unknown() && now <= self.ts + chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS)
     }
 
     /// A pending record older than [`PENDING_TTL_SECS`]: its attach crashed
@@ -489,7 +518,7 @@ pub fn agent_is_reserved(agent: &str) -> bool {
     }
     match read_records_reporting::<SessionRecord>(&path) {
         Ok((records, issues)) if issues.is_empty() => {
-            !reserved_for_agent(&fold(&records), agent).is_empty()
+            !reserved_for_agent(&fold(&records), agent, Utc::now()).is_empty()
         }
         _ => true,
     }
@@ -521,13 +550,20 @@ pub fn active_for_agent<'a>(state: &'a [SessionRecord], agent: &str) -> Option<&
         .max_by_key(|r| (r.ts, r.attachment_id))
 }
 
-/// Every record that reserves this agent: live, or pending and not yet
-/// abandoned.
-pub fn reserved_for_agent<'a>(state: &'a [SessionRecord], agent: &str) -> Vec<&'a SessionRecord> {
+/// Every record that reserves this agent: live, pending and not yet
+/// abandoned, or an unknown latest event within its window (see
+/// [`UNKNOWN_EVENT_WINDOW_SECS`]).
+pub fn reserved_for_agent<'a>(
+    state: &'a [SessionRecord],
+    agent: &str,
+    now: DateTime<Utc>,
+) -> Vec<&'a SessionRecord> {
     state
         .iter()
         .filter(|r| r.agent.eq_ignore_ascii_case(agent))
-        .filter(|r| r.is_attached() || r.is_unknown() || (r.is_pending() && !r.is_abandoned()))
+        .filter(|r| {
+            r.is_attached() || r.is_unknown_and_live(now) || (r.is_pending() && !r.is_abandoned())
+        })
         .collect()
 }
 
@@ -544,17 +580,21 @@ pub fn active_for_session<'a>(
         .find(|r| r.is_attached() && r.session == session)
 }
 
-/// The record reserving a session id, live or pending, if any.
+/// The record reserving a session id, live, pending, or an unknown latest
+/// event within its window (see [`UNKNOWN_EVENT_WINDOW_SECS`]), if any.
 pub fn reserved_for_session<'a>(
     state: &'a [SessionRecord],
     session: &str,
+    now: DateTime<Utc>,
 ) -> Option<&'a SessionRecord> {
     if session.is_empty() {
         return None;
     }
     state.iter().find(|r| {
         r.session == session
-            && (r.is_attached() || r.is_unknown() || (r.is_pending() && !r.is_abandoned()))
+            && (r.is_attached()
+                || r.is_unknown_and_live(now)
+                || (r.is_pending() && !r.is_abandoned()))
     })
 }
 
@@ -625,35 +665,68 @@ mod tests {
     #[test]
     fn pending_reserves_but_is_not_live_until_committed() {
         let p = SessionRecord::attaching("a", "codex", "s", SessionKind::Push, Ulid::new());
-        assert!(p.is_pending() && p.is_reserved() && !p.is_attached() && !p.is_abandoned());
+        let now = Utc::now();
+        assert!(p.is_pending() && p.is_reserved(now) && !p.is_attached() && !p.is_abandoned());
         let state = fold(&[p.clone()]);
         assert!(active_for_agent(&state, "a").is_none());
-        assert_eq!(reserved_for_agent(&state, "a").len(), 1);
-        assert!(reserved_for_session(&state, "s").is_some());
+        assert_eq!(reserved_for_agent(&state, "a", now).len(), 1);
+        assert!(reserved_for_session(&state, "s", now).is_some());
         let state = fold(&[p.clone(), p.committed()]);
         assert!(active_for_agent(&state, "a").is_some());
         let mut old = p.clone();
-        old.ts = Utc::now() - chrono::Duration::seconds(PENDING_TTL_SECS + 1);
+        old.ts = now - chrono::Duration::seconds(PENDING_TTL_SECS + 1);
         assert!(old.is_abandoned());
-        assert!(reserved_for_agent(&fold(&[old]), "a").is_empty());
+        assert!(reserved_for_agent(&fold(&[old]), "a", now).is_empty());
     }
 
+    /// An unknown latest event reserves the identity while it is inside
+    /// [`UNKNOWN_EVENT_WINDOW_SECS`] of its own `ts`. This is the case
+    /// `is_reserved` treats as "may still be live" — see its docs.
     #[test]
-    fn an_unknown_latest_event_reserves_the_identity() {
+    fn an_unknown_latest_event_reserves_the_identity_within_its_window() {
         let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None);
+        let now = Utc::now();
+        let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS - 5);
         let json = format!(
-            r#"{{"ts":"2026-09-16T00:00:00Z","attachment_id":"{}","agent":"a","harness":"codex","session":"s","kind":"push","event":"suspended"}}"#,
+            r#"{{"ts":"{}","attachment_id":"{}","agent":"a","harness":"codex","session":"s","kind":"push","event":"suspended"}}"#,
+            ts.to_rfc3339(),
             a.attachment_id
         );
         let newer: SessionRecord = serde_json::from_str(&json).unwrap();
         let state = fold(&[a, newer]);
-        assert!(state[0].is_unknown() && state[0].is_reserved() && !state[0].is_attached());
-        assert_eq!(reserved_for_agent(&state, "a").len(), 1);
-        assert!(reserved_for_session(&state, "s").is_some());
+        assert!(state[0].is_unknown() && state[0].is_reserved(now) && !state[0].is_attached());
+        assert_eq!(reserved_for_agent(&state, "a", now).len(), 1);
+        assert!(reserved_for_session(&state, "s", now).is_some());
         assert!(
             active_for_agent(&state, "a").is_none(),
             "not live, but not free either"
         );
+    }
+
+    /// Regression for the bug this bounds (bn-285q): before
+    /// `UNKNOWN_EVENT_WINDOW_SECS` existed, an unknown latest event reserved
+    /// its identity forever, no matter how old. Reverting the bound (making
+    /// `is_unknown_and_live` return `self.is_unknown()` unconditionally)
+    /// makes this test fail.
+    #[test]
+    fn an_unknown_latest_event_stops_reserving_after_its_window() {
+        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None);
+        let now = Utc::now();
+        let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS + 5);
+        let json = format!(
+            r#"{{"ts":"{}","attachment_id":"{}","agent":"a","harness":"codex","session":"s","kind":"push","event":"suspended"}}"#,
+            ts.to_rfc3339(),
+            a.attachment_id
+        );
+        let newer: SessionRecord = serde_json::from_str(&json).unwrap();
+        let state = fold(&[a, newer]);
+        assert!(state[0].is_unknown());
+        assert!(
+            !state[0].is_reserved(now),
+            "an unknown event older than its window must not reserve the identity forever"
+        );
+        assert!(reserved_for_agent(&state, "a", now).is_empty());
+        assert!(reserved_for_session(&state, "s", now).is_none());
     }
 
     #[test]
@@ -693,7 +766,7 @@ mod tests {
         // `active_for_session` must hold regardless.
         let r = SessionRecord::attached("a", "codex", "", SessionKind::Push, None);
         let state = fold(&[r]);
-        assert!(reserved_for_session(&state, "").is_none());
+        assert!(reserved_for_session(&state, "", Utc::now()).is_none());
         assert!(active_for_session(&state, "").is_none());
     }
 
@@ -781,11 +854,20 @@ mod proptests {
             3 => Just(SessionEvent::Detached),
             // An event a newer rite wrote and this build does not
             // recognize: reserves the identity/session but never counts as
-            // attached. Without this arm the generator never exercises
-            // `is_unknown()`, so a bug that dropped it from a `reserved_*`
-            // predicate would pass unnoticed (found via mutation testing).
+            // attached, and only within its window (see `arb_ts_offset`).
+            // Without this arm the generator never exercises `is_unknown()`,
+            // so a bug that dropped it from a `reserved_*` predicate would
+            // pass unnoticed (found via mutation testing).
             1 => Just(SessionEvent::Unknown(serde_json::json!("suspended"))),
         ]
+    }
+
+    /// How far in the past (seconds) a generated record's `ts` sits, spanning
+    /// well inside and well outside `UNKNOWN_EVENT_WINDOW_SECS` so property
+    /// tests exercise both sides of the bound in `is_unknown_and_live`, not
+    /// just the "just now" case a plain `Utc::now()` would always hit.
+    fn arb_ts_offset() -> impl Strategy<Value = i64> {
+        0..(2 * UNKNOWN_EVENT_WINDOW_SECS)
     }
 
     fn arb_record() -> impl Strategy<Value = SessionRecord> {
@@ -797,10 +879,11 @@ mod proptests {
             "[a-z0-9]{1,8}",
             arb_kind(),
             arb_event(),
+            arb_ts_offset(),
         )
-            .prop_map(|(att, agent_idx, mask, harness, session, kind, event)| {
-                SessionRecord {
-                    ts: Utc::now(),
+            .prop_map(
+                |(att, agent_idx, mask, harness, session, kind, event, ts_offset)| SessionRecord {
+                    ts: Utc::now() - chrono::Duration::seconds(ts_offset),
                     attachment_id: attachment_id_for(att),
                     agent: recase(AGENTS[agent_idx], mask),
                     harness,
@@ -814,8 +897,8 @@ mod proptests {
                     adapter: None,
                     host_pid: None,
                     extra: UnknownFields::new(),
-                }
-            })
+                },
+            )
     }
 
     fn arb_records() -> impl Strategy<Value = Vec<SessionRecord>> {
@@ -904,6 +987,7 @@ mod proptests {
             mask_b in any::<u32>(),
         ) {
             let state = fold(&records);
+            let now = Utc::now();
             let query_a = recase(AGENTS[agent_idx], mask_a);
             let query_b = recase(AGENTS[agent_idx], mask_b);
 
@@ -911,11 +995,11 @@ mod proptests {
             let active_b = active_for_agent(&state, &query_b).map(|r| r.attachment_id);
             prop_assert_eq!(active_a, active_b);
 
-            let reserved_a: Vec<Ulid> = reserved_for_agent(&state, &query_a)
+            let reserved_a: Vec<Ulid> = reserved_for_agent(&state, &query_a, now)
                 .iter()
                 .map(|r| r.attachment_id)
                 .collect();
-            let reserved_b: Vec<Ulid> = reserved_for_agent(&state, &query_b)
+            let reserved_b: Vec<Ulid> = reserved_for_agent(&state, &query_b, now)
                 .iter()
                 .map(|r| r.attachment_id)
                 .collect();
@@ -925,9 +1009,14 @@ mod proptests {
         /// `reserved_for_session` matches a plain linear-scan reference. The
         /// query is usually drawn from a session id actually present in
         /// `state`, so the "found" branch gets exercised, not just "absent".
+        /// `records` (via `arb_ts_offset`) spans both sides of
+        /// `UNKNOWN_EVENT_WINDOW_SECS`, so the reference and the real
+        /// function are compared on both an unknown event that still
+        /// reserves and one that no longer does.
         #[test]
         fn reserved_for_session_matches_reference(records in arb_records(), pick in 0..8usize) {
             let state = fold(&records);
+            let now = Utc::now();
             let session = state
                 .get(pick % state.len().max(1))
                 .map(|r| r.session.clone())
@@ -935,9 +1024,9 @@ mod proptests {
 
             let want = state.iter().find(|r| {
                 r.session == session
-                    && (r.is_attached() || r.is_unknown() || (r.is_pending() && !r.is_abandoned()))
+                    && (r.is_attached() || r.is_unknown_and_live(now) || (r.is_pending() && !r.is_abandoned()))
             });
-            let got = reserved_for_session(&state, &session);
+            let got = reserved_for_session(&state, &session, now);
             prop_assert_eq!(
                 got.map(|r| r.attachment_id),
                 want.map(|r| r.attachment_id)

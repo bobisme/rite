@@ -91,6 +91,16 @@
 //!   of at least 3600); here they are 1-2 ticks so that every expiry can land in every
 //!   gap. That is deliberate: it asks what happens if a process stalls for a
 //!   whole TTL at the worst moment (a laptop suspend, a SIGSTOP).
+//! - `SessionEvent::Unknown` — a record written by a newer rite this build
+//!   does not recognize — is not modelled. `Ev` has no such variant: every
+//!   process here runs the same (current) code, so none ever writes one.
+//!   `Sess::reserves` therefore mirrors only the `attached` and
+//!   `pending && !abandoned` arms of `reserved_for_agent` /
+//!   `reserved_for_session`; the third arm (an unknown event, live only
+//!   inside `UNKNOWN_EVENT_WINDOW_SECS` of its own `ts`, bn-285q) is outside
+//!   what this model checks, the same way a second pattern or a second agent
+//!   is. bn-3bv2 fixed the equivalent hazard for claims (`core::claims`'s
+//!   "Held" section), which has no Stateright model of its own to update.
 //!
 //! # Properties
 //!

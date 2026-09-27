@@ -451,12 +451,12 @@ fn reconcile(agent: &str) -> Result<()> {
     }
 
     let state = load_state()?;
-    let reserved: Vec<Ulid> = reserved_for_agent(&state, agent)
+    let now = Utc::now();
+    let reserved: Vec<Ulid> = reserved_for_agent(&state, agent, now)
         .into_iter()
         .map(|r| r.attachment_id)
         .collect();
     let pattern = occupancy_pattern(agent);
-    let now = Utc::now();
     let claims = latest_claims()?;
     for claim in claims.holders(&pattern, now) {
         let Some(owner) = claim.owner.as_deref().and_then(|o| o.parse::<Ulid>().ok()) else {
@@ -485,7 +485,7 @@ fn reconcile(agent: &str) -> Result<()> {
                 // have made this owner live since. Re-read right before
                 // acting, and leave a now-reserved owner alone.
                 let now_state = load_state()?;
-                if reserved_for_agent(&now_state, agent)
+                if reserved_for_agent(&now_state, agent, Utc::now())
                     .iter()
                     .any(|r| r.attachment_id == owner)
                 {
@@ -543,7 +543,8 @@ fn commit_fenced(
             return Ok(CommitOutcome::OccupancyLost);
         }
         let appended = append_session_if(bound, |s| {
-            reserved_for_session(s, &session_id).is_none_or(|r| r.attachment_id == attachment)
+            reserved_for_session(s, &session_id, Utc::now())
+                .is_none_or(|r| r.attachment_id == attachment)
                 && s.iter()
                     .any(|x| x.attachment_id == attachment && x.is_pending() && !x.is_abandoned())
         })?;
@@ -731,11 +732,11 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
         .with_adapter(options.adapter.clone());
     let agent_name = agent.clone();
     let reserved = append_session_if(&pending, |state| {
-        reserved_for_agent(state, &agent_name).is_empty()
+        reserved_for_agent(state, &agent_name, Utc::now()).is_empty()
     })?;
     if !reserved {
         let state = load_state()?;
-        let current = reserved_for_agent(&state, &agent);
+        let current = reserved_for_agent(&state, &agent, Utc::now());
         bail!(
             "{} is already reserved or attached{}",
             agent,
@@ -762,7 +763,7 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
                 &pending.detached(Some("occupancy refused".to_string())),
                 |s| {
                     s.iter()
-                        .any(|x| x.attachment_id == attachment && x.is_reserved())
+                        .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
                 },
             )?;
             return Err(error);
@@ -782,7 +783,7 @@ pub fn reserve(options: ReserveOptions) -> Result<()> {
             )),
             |s| {
                 s.iter()
-                    .any(|x| x.attachment_id == attachment && x.is_reserved())
+                    .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
             },
         )?;
         bail!(
@@ -918,7 +919,7 @@ fn bind_reservation(
     }
     if !committed {
         let state = load_state()?;
-        if let Some(existing) = reserved_for_session(&state, session) {
+        if let Some(existing) = reserved_for_session(&state, session, Utc::now()) {
             bail!(
                 "Session {} is already attached to {} as attachment {}",
                 session,
@@ -1038,10 +1039,10 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     let (session_id, agent_name) = (options.session.clone(), agent.clone());
     let replaced_record: std::cell::RefCell<Option<SessionRecord>> = std::cell::RefCell::new(None);
     let reserved = append_session_if(&pending, |state| {
-        if reserved_for_session(state, &session_id).is_some() {
+        if reserved_for_session(state, &session_id, Utc::now()).is_some() {
             return false;
         }
-        let others = reserved_for_agent(state, &agent_name);
+        let others = reserved_for_agent(state, &agent_name, Utc::now());
         match (others.as_slice(), replace) {
             ([], None) => true,
             // A replacement must name this agent's live attachment. With no
@@ -1058,7 +1059,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     if !reserved {
         // Explain from a fresh read; nothing was written.
         let state = load_state()?;
-        if let Some(existing) = reserved_for_session(&state, &options.session) {
+        if let Some(existing) = reserved_for_session(&state, &options.session, Utc::now()) {
             bail!(
                 "Session {} is already {} to {} as attachment {}. Detach it first: rite sessions detach --session {}",
                 options.session,
@@ -1072,7 +1073,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
                 options.session
             );
         }
-        let others = reserved_for_agent(&state, &agent);
+        let others = reserved_for_agent(&state, &agent, Utc::now());
         match (others.first(), replace) {
             (Some(current), Some(id)) => bail!(
                 "--replace names {}, but {}'s live attachment is {} (session {})",
@@ -1101,7 +1102,7 @@ pub fn attach(options: AttachOptions) -> Result<()> {
     let abort = |note: &str| -> Result<()> {
         append_session_if(&pending.detached(Some(note.to_string())), |s| {
             s.iter()
-                .any(|x| x.attachment_id == attachment && x.is_reserved())
+                .any(|x| x.attachment_id == attachment && x.is_reserved(Utc::now()))
         })?;
         Ok(())
     };
@@ -1246,15 +1247,16 @@ pub fn detach(
     format: OutputFormat,
 ) -> Result<()> {
     let state = load_state()?;
+    let now = Utc::now();
     let current = match (session.as_deref(), attachment.as_deref()) {
-        (Some(s), _) => reserved_for_session(&state, s),
+        (Some(s), _) => reserved_for_session(&state, s, now),
         (None, Some(a)) => {
             let id: Ulid = a
                 .parse()
                 .with_context(|| format!("'{a}' is not an attachment id"))?;
             state
                 .iter()
-                .find(|r| r.attachment_id == id && r.is_reserved())
+                .find(|r| r.attachment_id == id && r.is_reserved(now))
         }
         (None, None) => bail!("Pass --session <harness session id> or --attachment <id>"),
     }
@@ -1282,7 +1284,8 @@ pub fn detach(
         Some(current) => {
             let id = current.attachment_id;
             let retired = append_session_if(&current.detached(None), |s| {
-                s.iter().any(|x| x.attachment_id == id && x.is_reserved())
+                s.iter()
+                    .any(|x| x.attachment_id == id && x.is_reserved(Utc::now()))
             })?;
             if !retired {
                 DetachOutput {

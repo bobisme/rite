@@ -168,6 +168,17 @@ All notable changes to this project are documented here. This project adheres to
   claim); and a hook with a condition or claim-release kind this build does
   not recognize now reads and keeps firing on its other hooks, with the
   unrecognized condition simply never satisfied.
+- **An unrecognized session lifecycle event no longer reserves an agent's
+  identity forever (bn-285q).** `local/sessions.jsonl`'s `is_reserved`,
+  `reserved_for_agent` and `reserved_for_session` treated an attachment
+  whose latest event this build does not recognize (written by a newer
+  rite) as occupying `agent://<name>` unconditionally — the same hazard
+  bn-3bv2 fixed for claims. It now reserves the identity only for
+  `UNKNOWN_EVENT_WINDOW_SECS` (8 hours, matching the occupancy claim's
+  default `--ttl`) from the record's own timestamp; past that, `sessions
+  attach`/`reserve` for that agent or session id succeeds again instead of
+  failing forever, and hook admission no longer treats the identity as
+  reserved either.
 - **State files are written atomically, never truncated in place.**
   `state.json`, each agent's `state.json`, and the Telegram bridge config
   used to be rewritten by truncating the open file and writing the new

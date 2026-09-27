@@ -169,6 +169,9 @@ pub fn commit_files(data_dir: &Path, files: &[&str], message: &str) -> Result<()
         return Ok(());
     }
 
+    // Not while `sync pull` merges: the two would race on git's index.
+    let _fence = crate::storage::fence::shared_in(data_dir)?;
+
     // Git's own output must never reach the caller's stdout: auto-commit runs
     // inside `send` and `claims stake`, whose stdout is a structured envelope
     // under `--format json|toon`. Capture everything and report through
@@ -235,6 +238,9 @@ pub fn commit_all(data_dir: &Path, message: &str) -> Result<bool> {
     if !is_git_repo(data_dir) {
         bail!("Not a git repository. Run 'rite sync init' first.");
     }
+
+    // Not while `sync pull` merges (see storage::fence).
+    let _fence = crate::storage::fence::shared_in(data_dir)?;
 
     // Stage everything
     let status = Command::new("git")
@@ -439,6 +445,13 @@ pub fn pull(data_dir: &Path) -> Result<bool> {
             remote_local.join(", ")
         );
     }
+
+    // `git merge` replaces working-tree files rather than writing into
+    // them. Hold the data-directory fence exclusive from here until the
+    // merge (or its abort) and the quarantine are done, so no rite process
+    // has a data file open: an append through an fd on a replaced inode
+    // would be lost (see storage::fence).
+    let _fence = crate::storage::fence::exclusive_in(data_dir)?;
 
     // Merge with union strategy (configured in .gitattributes)
     let output = Command::new("git")

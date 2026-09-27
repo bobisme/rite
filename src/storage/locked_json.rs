@@ -15,7 +15,10 @@
 //! `<path>.lock` (created empty on first use and never removed) carries the
 //! lock: [`LockedJson::load`] takes it shared, [`LockedJson::save`] and
 //! [`LockedJson::update`] take it exclusive, and `update` holds it across
-//! the entire read-modify-write.
+//! the entire read-modify-write. For a file inside the data directory,
+//! every operation first holds the data-directory fence shared
+//! ([`crate::storage::fence`]), so `sync pull` cannot merge a new version in
+//! under a read-modify-write in flight.
 //!
 //! For compatibility with an older binary that still locks the data file
 //! in place (pre-`locked_json`, doing truncate-then-write under a lock on
@@ -123,6 +126,8 @@ where
     /// a shared lock on the data file's own fd, for the duration of the
     /// read.
     pub fn load(&self) -> Result<T> {
+        // Data-directory fence first, then the sidecar (see storage::fence).
+        let _fence = super::fence::shared_for(&self.path)?;
         if !self.path.exists() {
             return Ok(T::default());
         }
@@ -159,6 +164,8 @@ where
     /// Takes the sidecar lock exclusive, plus (for compat) an exclusive
     /// lock on the data file's own fd, for the duration of the write.
     pub fn save(&self, value: &T) -> Result<()> {
+        // Data-directory fence first, then the sidecar (see storage::fence).
+        let _fence = super::fence::shared_for(&self.path)?;
         ensure_parent_dir(&self.path)?;
 
         let sidecar = open_sidecar_lock(&self.path, self.unix_mode())?;
@@ -193,6 +200,8 @@ where
     where
         F: FnOnce(&mut T),
     {
+        // Data-directory fence first, then the sidecar (see storage::fence).
+        let _fence = super::fence::shared_for(&self.path)?;
         ensure_parent_dir(&self.path)?;
 
         let sidecar = open_sidecar_lock(&self.path, self.unix_mode())?;

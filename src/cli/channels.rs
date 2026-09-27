@@ -330,6 +330,15 @@ pub fn delete(channel: &str) -> Result<()> {
         anyhow::bail!("Confirmation did not match. Deletion aborted.");
     }
 
+    // Removing the file must not strand an append in flight: hold the
+    // data-directory fence exclusive until every step is done, so no rite
+    // process has a data file open (see storage::fence). Taken after the
+    // prompt, never across it, and the file is checked again under it.
+    let _fence = crate::storage::fence::exclusive()?;
+    if !channel_file.exists() {
+        anyhow::bail!("Channel '{}' does not exist", channel);
+    }
+
     // Perform deletion in order: state → index → file
 
     // 1. Remove from state (read cursors, closed channels list). Uses
@@ -446,6 +455,19 @@ pub fn rename(old_name: &str, new_name: &str) -> Result<()> {
     let expected = format!("rename {} {}", old_name, new_name);
     if confirmation.trim() != expected {
         anyhow::bail!("Confirmation did not match. Rename aborted.");
+    }
+
+    // A send that opened the old file before the rename would land its
+    // message, stamped with the old name, in the renamed file. Hold the
+    // data-directory fence exclusive until every step is done, so no rite
+    // process has a data file open (see storage::fence). Taken after the
+    // prompt, never across it; the names are checked again under it.
+    let _fence = crate::storage::fence::exclusive()?;
+    if !old_file.exists() {
+        anyhow::bail!("Channel '{}' does not exist", old_name);
+    }
+    if new_file.exists() {
+        anyhow::bail!("Channel '{}' already exists", new_name);
     }
 
     // Perform rename in order: state → index → file

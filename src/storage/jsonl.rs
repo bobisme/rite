@@ -322,6 +322,8 @@ fn repair_torn_tail(file: &File) -> Result<()> {
 ///
 /// This ensures safe concurrent writes from multiple processes.
 pub fn append_record<T: Serialize>(path: &Path, record: &T) -> Result<()> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -358,6 +360,8 @@ pub fn append_record<T: Serialize>(path: &Path, record: &T) -> Result<()> {
 ///
 /// More efficient than calling `append_record` multiple times.
 pub fn append_records<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     if records.is_empty() {
         return Ok(());
     }
@@ -417,11 +421,16 @@ where
 /// an append to a *different* file. Nothing inside `f` may append to `path`
 /// itself; that would wait on this same lock. Callers keep lock order
 /// consistent (this file first, then any other) to stay deadlock-free.
+/// The data-directory fence ([`super::fence`]) comes before every file lock:
+/// this function takes it first, and a primitive called from `f` finds it
+/// already held on this thread instead of waiting for it.
 pub fn with_exclusive_read<T, R, F>(path: &Path, f: F) -> Result<R>
 where
     T: DeserializeOwned,
     F: FnOnce(&[T], &ScanIssues) -> Result<R>,
 {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -475,6 +484,8 @@ where
     T: Serialize + DeserializeOwned,
     F: FnOnce(&[T], &ScanIssues) -> bool,
 {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -588,6 +599,8 @@ fn scan_records<T: DeserializeOwned>(
     path: &Path,
     mut records: Option<&mut Vec<T>>,
 ) -> Result<ScanIssues> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let mut issues = ScanIssues::default();
 
     if !path.exists() {
@@ -802,6 +815,8 @@ pub fn read_records_continuing<T: DeserializeOwned>(
     path: &Path,
     from: Option<&Continuation>,
 ) -> Result<ContinuedRead<T>> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let file =
         File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
     file.lock_shared()
@@ -875,6 +890,8 @@ fn read_from_offset_inner<T: DeserializeOwned>(
     offset: u64,
     limit: Option<usize>,
 ) -> Result<OffsetRead<T>> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     let empty = |new_offset| OffsetRead {
         records: Vec::new(),
         new_offset,
@@ -929,6 +946,8 @@ fn read_from_offset_inner<T: DeserializeOwned>(
 
 /// Count the number of records in a JSONL file.
 pub fn count_records(path: &Path) -> Result<usize> {
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = super::fence::shared_for(path)?;
     if !path.exists() {
         return Ok(0);
     }

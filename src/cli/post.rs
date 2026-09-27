@@ -154,6 +154,9 @@ fn append(record: &Message, fenced: bool) -> Result<()> {
     // message by it. A reused id would make a new message invisible to every
     // follower that saw the first, so it is refused at the append, under the
     // destination's lock, and checked against every other channel first.
+    // Lock order: the data-directory fence, then the id fence, then the
+    // channel file (see storage::fence).
+    let _data_fence = crate::storage::fence::shared()?;
     let _fence = id_fence()?;
     refuse_known_id(channel, record.id)?;
     let appended = append_if(&path, record, |existing: &[Message]| {

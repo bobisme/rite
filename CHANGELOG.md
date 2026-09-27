@@ -28,6 +28,20 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **`rite sync pull` and channel rename/delete no longer lose concurrent
+  writes (bn-3hdk).** `git merge` and a channel rename replace files; a
+  `rite send` that had already opened the old file appended its message to
+  an orphaned inode. A data-directory fence, `<data>/.rite.lock`, now
+  orders them: every storage read or write holds it shared for the length
+  of that one operation, and `sync pull` (around the merge), `channels
+  rename` and `channels delete` (after the confirmation prompt) hold it
+  exclusive. Those commands now wait for in-flight reads and writes, and
+  reads and writes wait for them. Long-lived modes (`watch`, `wait`,
+  `mentions follow`, `history --follow`, `channel`, `ui`, `telegram`) hold
+  it only while an operation is in flight, never while idle. The file is
+  ignored by the `*.lock` rule that `sync init` writes. With an older
+  binary still running, that binary does not take the fence.
+
 - **State files are written atomically, never truncated in place.**
   `state.json`, each agent's `state.json`, and the Telegram bridge config
   used to be rewritten by truncating the open file and writing the new

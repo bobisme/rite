@@ -564,6 +564,8 @@ pub fn offset_after_message_id(path: &Path, id: &str) -> anyhow::Result<Option<u
     use anyhow::Context;
     use std::io::{BufRead, BufReader, Seek};
 
+    // Data-directory fence first, then the file's own lock (see storage::fence).
+    let _fence = crate::storage::fence::shared_for(path)?;
     if !path.exists() {
         return Ok(None);
     }

@@ -6,6 +6,7 @@ pub mod claims;
 pub mod flags;
 pub mod follow;
 pub mod hook;
+pub mod hooks;
 pub mod identity;
 pub mod message;
 pub mod names;

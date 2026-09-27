@@ -40,6 +40,21 @@ All notable changes to this project are documented here. This project adheres to
   commit (message `undo unpushed rotation of <logs> before merging a
   remote one`).
 
+- **The hooks log rotates too** (bn-wh5m). Every `rite send` folded the
+  whole of `hooks.jsonl` to evaluate hooks (7.3k records, 4.5 MB, ~18 ms,
+  almost all of it `last_fired` bumps). Also **opt-in**: `rite hooks
+  compact` (same output shape as `claims compact`, with `removed_hooks`),
+  or `RITE_HOOKS_ROTATE_BYTES` (suggested 1048576) to rotate on any append
+  to the hooks log (a firing, `hooks add|set|remove`) past that size. The
+  whole log is sealed as `hooks.<n>.jsonl` and `hooks.jsonl` keeps, per
+  hook, the one or two records both this build's fold and older rites'
+  depend on, verbatim. Removed hooks are never dropped, only reduced to
+  their removal record, so no merge or late firing from another host can
+  bring one back. On the live log: 435 records, 245 KB; `rite send` and
+  `hooks list` ~18 ms -> ~2.4 ms, with identical `hooks list` output from
+  this build and 0.35.1. `rite sync` handles it as for claims and
+  statuses.
+
 - **Structured output for claims commands, and a JSON error envelope**
   (bn-bgb0, bn-1y27). Text output is unchanged.
   - `rite claims stake`, `refresh` and `release` honour `--format json`:

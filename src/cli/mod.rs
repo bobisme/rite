@@ -827,6 +827,11 @@ pub enum HooksCommands {
         #[arg(long)]
         all: bool,
     },
+
+    /// Seal hooks.jsonl into hooks.<n>.jsonl and keep only the records the
+    /// hooks still fold from (automatic past RITE_HOOKS_ROTATE_BYTES, off by
+    /// default)
+    Compact,
 }
 
 #[derive(Subcommand)]

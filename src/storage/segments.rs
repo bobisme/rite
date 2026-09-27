@@ -3,10 +3,10 @@
 //! A log `name.jsonl` may have sealed segments `name.<n>.jsonl`, `n` from 1
 //! up. A segment is written once, complete, and never again. What goes into
 //! a segment and what stays in the log is the caller's policy; see
-//! [`crate::core::claims`] ("Rotation") for claims and
-//! [`crate::core::statuses`] for statuses. [`ROTATABLE_LOGS`] lists every
-//! log that rotates, for the code that must treat them all alike (`rite
-//! sync pull`, auto-commit).
+//! [`crate::core::claims`] ("Rotation") for claims,
+//! [`crate::core::statuses`] for statuses and [`crate::core::hooks`] for
+//! hooks. [`ROTATABLE_LOGS`] lists every log that rotates, for the code
+//! that must treat them all alike (`rite sync pull`, auto-commit).
 //!
 //! [`rotate`] is the shared driver: under [`replace`] it asks the caller's
 //! policy for the active log's new content, seals the whole old log, and
@@ -45,7 +45,7 @@ use super::locked_json::{fsync_parent_dir, unique_tmp_path};
 /// lines satisfy the argument in `core::claims` ("Rotation", "Git sync"):
 /// its fold over the kept lines equals its fold over the whole log, for
 /// every build, and re-appending kept lines changes nothing.
-pub const ROTATABLE_LOGS: &[&str] = &["claims.jsonl", "statuses.jsonl"];
+pub const ROTATABLE_LOGS: &[&str] = &["claims.jsonl", "statuses.jsonl", "hooks.jsonl"];
 
 /// How long [`salvage`] leaves the old inode's flock free for a waiting
 /// pre-fence writer to take it, each round.

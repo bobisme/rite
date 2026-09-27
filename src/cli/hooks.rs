@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{info, instrument, warn};
 
@@ -16,10 +16,12 @@ use crate::core::flags::HookFlags;
 use crate::core::hook::{
     ClaimRelease, Hook, HookCondition, HookFiring, QueuedTrigger, SpawnLease, shell_display,
 };
+use crate::core::hooks as hooks_log;
+pub(crate) use crate::core::hooks::build_active_hooks;
 use crate::core::message::{Message, MessageMeta, SystemEvent};
 use crate::core::presence::{self, PRESENCE_TTL_SECS};
 use crate::env::Env;
-use crate::storage::jsonl::{append_computed, append_record, read_records};
+use crate::storage::jsonl::{append_record, read_records};
 
 /// Reject a claim pattern a hook would otherwise store unchecked.
 ///
@@ -32,6 +34,15 @@ use crate::storage::jsonl::{append_computed, append_record, read_records};
 fn validate_claim_pattern(pattern: &str) -> Result<()> {
     claim_pattern::validate(pattern)
         .map_err(|e| anyhow::anyhow!("Invalid claim pattern {pattern:?}: {e}"))
+}
+
+/// Every hook id that appears anywhere in `records`, active or removed. New
+/// ids must avoid all of them: a removed id stays removed for good.
+fn used_hook_ids(records: &[Hook]) -> Vec<String> {
+    let mut ids: Vec<String> = records.iter().map(|h| h.id.clone()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Parse a cooldown duration string (e.g., "30s", "5m", "1h").
@@ -162,7 +173,7 @@ pub fn add(
     // list and collide.
     let mut converged_name: Option<String> = None;
     let mut changed: Vec<String> = Vec::new();
-    let hook = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
+    let hook = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active_hooks = build_active_hooks(records);
 
         // A named hook that already exists on this channel is converged, not
@@ -210,7 +221,11 @@ pub fn add(
         // Otherwise create a brand-new hook. The id comes from this locked
         // snapshot's ids, not a copy read before the lock — see the comment
         // above this call.
-        let existing_ids: Vec<String> = active_hooks.values().map(|h| h.id.clone()).collect();
+        // Every id the log has ever used, removed ones included. Removal is
+        // sticky (bn-1ojx: any inactive record of an id removes it), so a
+        // new hook that reused a removed hook's id would be invisible from
+        // the moment it was created.
+        let existing_ids = used_hook_ids(records);
 
         // Set claim_release when --claim is used (required for claim hooks, optional otherwise)
         let claim_release = if has_claim {
@@ -699,7 +714,7 @@ pub fn set(env: &Env, hook_id: String, edit: &HookEdit, format: OutputFormat) ->
     // would otherwise be silently overwritten by this stale copy. See
     // `bump_last_fired` for the same shape on the firing path.
     let mut changed: Vec<String> = Vec::new();
-    let updated = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
+    let updated = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         let Some(hook) = active.get(&hook_id) else {
             return Ok(None);
@@ -740,7 +755,7 @@ pub fn remove(env: &Env, hook_id: String, format: OutputFormat) -> Result<()> {
     // set` landing on `hook_id` in between would otherwise be reverted by
     // this stale copy. See `bump_last_fired` for the same shape on the
     // firing path.
-    append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
+    hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         Ok(active.get(&hook_id).map(|hook| {
             let mut deactivated = hook.clone();
@@ -900,7 +915,7 @@ pub fn rename_channel_in_hooks(env: &Env, old_name: &str, new_name: &str) -> Res
 
     let mut update_count = 0;
     for id in candidate_ids {
-        let appended = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
+        let appended = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
             let active = build_active_hooks(records);
             Ok(active.get(&id).filter(|h| h.channel == old_name).map(|h| {
                 let mut updated = h.clone();
@@ -1047,76 +1062,81 @@ pub fn test(env: &Env, hook_id: String, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-/// Build a map of active hooks, folding every record of an id to one hook.
-///
-/// hooks.jsonl is append-only and, since bn-10ov's data dir sync work, not
-/// guaranteed to be in causal order: a `git merge` of two hosts' logs can
-/// put this host's older line after a remote's newer one. Plain "last line
-/// in the file wins" then picks the wrong record. hooks.jsonl has no
-/// per-record revision field (unlike `core::claims`, which folds by `(ts,
-/// event rank)` since bn-10ov — see that module), so a fully order-independent
-/// fold is not possible here yet; that needs a format change and is tracked
-/// by bn-2mn0. Two fields *can* be made order-independent without one,
-/// because of properties that hold for every writer:
-///
-/// - **Removal is sticky.** No command ever flips a hook back to
-///   `active: true` — `hooks add --name` only converges onto an *active*
-///   hook (a removed one falls through to creating a fresh id), and
-///   `hooks set` never touches `active` at all (see `apply_edit`). So a
-///   hook is removed if *any* of its records says `active: false`,
-///   regardless of file position. This is what stops a remote's stale
-///   "still active" bump (last_fired, or any other field) — appended after
-///   a local `hooks remove` by a merge — from resurrecting the hook.
-/// - **`last_fired` is monotone under a max fold.** Every writer only ever
-///   bumps it forward (to "now" at firing time) or copies it unchanged
-///   (`set`/`remove`/rename), so the true last-fired time is the max over
-///   all records of the id, independent of order.
-///
-/// Every other field keeps last-line-wins (latest record by file
-/// position). That is still order-dependent: a remote's stale `hooks set`
-/// bump landing after a local edit, by merge order rather than causally,
-/// wins and silently reverts the local edit. Fixing that needs each config
-/// record to carry its own `updated_at` so it can be folded by `(updated_at,
-/// file position)` like claims — tracked by bn-2mn0, which also moves
-/// `last_fired` out of the config record entirely.
-///
-/// O(n) in the number of records: one pass to fold, one pass over the
-/// (much smaller) per-id map to assemble the result.
-pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
-    let mut latest: HashMap<&str, Hook> = HashMap::with_capacity(all_hooks.len());
-    let mut removed: HashSet<&str> = HashSet::new();
-    let mut max_last_fired: HashMap<&str, DateTime<Utc>> = HashMap::new();
+#[derive(Serialize)]
+struct CompactOutput {
+    rotated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_before: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_after: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_hooks: Option<usize>,
+}
 
-    for hook in all_hooks {
-        if !hook.active {
-            removed.insert(hook.id.as_str());
+/// `rite hooks compact`: rotate the hooks log now (see `core::hooks`,
+/// "Rotation"), waiting for the data directory if it is busy. Same shape
+/// as `rite claims compact`.
+pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
+    use crate::storage::segments::Rotated;
+    let dir = env.paths.data_dir().to_path_buf();
+    let rotated = hooks_log::rotate(&env.paths.hooks_path(), hooks_log::Wait::Block, || {
+        hooks_log::sync_anchor(&dir)
+    })?;
+    let output = match &rotated {
+        Rotated::Done(r) => {
+            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
+            CompactOutput {
+                rotated: true,
+                reason: None,
+                segment: Some(r.segment.display().to_string()),
+                records_before: Some(r.plan.records_before),
+                records_after: Some(r.plan.records_after),
+                bytes_before: Some(r.bytes_before),
+                bytes_after: Some(r.bytes_after),
+                removed_hooks: Some(r.plan.removed_hooks),
+            }
         }
-        if let Some(last_fired) = hook.last_fired {
-            max_last_fired
-                .entry(hook.id.as_str())
-                .and_modify(|max| {
-                    if last_fired > *max {
-                        *max = last_fired;
-                    }
-                })
-                .or_insert(last_fired);
-        }
-        // Last line wins for everything else, including `active` on the
-        // hook that turns out to be the survivor: since removal is sticky,
-        // a surviving id has no `active: false` record anywhere, so its
-        // latest record's `active` field is already `true`.
-        latest.insert(hook.id.as_str(), hook.clone());
+        Rotated::Busy | Rotated::Skipped(_) => CompactOutput {
+            rotated: false,
+            reason: Some(match &rotated {
+                Rotated::Skipped(reason) => reason.clone(),
+                _ => "the data directory is busy".to_string(),
+            }),
+            segment: None,
+            records_before: None,
+            records_after: None,
+            bytes_before: None,
+            bytes_after: None,
+            removed_hooks: None,
+        },
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&output)?),
+        _ => match &rotated {
+            Rotated::Done(r) => println!(
+                "Sealed {} records ({} bytes) as {}; hooks.jsonl keeps {} records ({} bytes), {} removed hooks among them as tombstones.",
+                r.plan.records_before,
+                r.bytes_before,
+                r.segment.display(),
+                r.plan.records_after,
+                r.bytes_after,
+                r.plan.removed_hooks
+            ),
+            _ => println!(
+                "Not rotated: {}.",
+                output.reason.as_deref().unwrap_or_default()
+            ),
+        },
     }
-
-    let mut map: HashMap<String, Hook> = HashMap::with_capacity(latest.len());
-    for (id, mut hook) in latest {
-        if removed.contains(id) {
-            continue;
-        }
-        hook.last_fired = max_last_fired.get(id).copied();
-        map.insert(id.to_string(), hook);
-    }
-    map
+    Ok(())
 }
 
 /// Bump `last_fired` on `hook_id` without losing a concurrent edit.
@@ -1138,7 +1158,7 @@ pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
 /// stamps `last_fired`: a failed bump must not fail the firing that already
 /// happened, and the next evaluation's cooldown/lease check is the backstop.
 fn bump_last_fired(env: &Env, hook_id: &str, now: DateTime<Utc>) {
-    let result = append_computed::<Hook, _>(&env.paths.hooks_path(), |records| {
+    let result = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         Ok(active.get(hook_id).map(|latest| {
             let mut updated = latest.clone();
@@ -2848,6 +2868,21 @@ mod tests {
             owner: None,
             extra: Default::default(),
         }
+    }
+
+    /// A removed hook's id is never handed to a new hook: removal is sticky,
+    /// so the new hook would be invisible from the moment it was created.
+    #[test]
+    fn new_hook_ids_avoid_removed_ones() {
+        let mut live = hook_fixture("hk-aaa");
+        live.active = true;
+        let mut removed = hook_fixture("hk-bbb");
+        removed.active = false;
+        let ids = used_hook_ids(&[live, removed.clone()]);
+        assert!(ids.contains(&"hk-bbb".to_string()));
+        assert!(ids.contains(&"hk-aaa".to_string()));
+        assert_ne!(Hook::generate_id(&ids), "hk-bbb");
+        assert_eq!(ids.len(), 2, "one entry per id");
     }
 
     #[test]

@@ -545,6 +545,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     discard,
                     all,
                 } => cli::hooks::drain(env, hook_id, dry_run, discard, all, format),
+                HooksCommands::Compact => cli::hooks::compact(env, format),
             }
         }
 

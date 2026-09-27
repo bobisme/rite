@@ -59,6 +59,20 @@ All commands support `--agent <name>` (or `RITE_AGENT` env var), `--format toon|
 | `claims list` | `rite claims list [--all] [--mine] [-n limit]` |
 | `claims refresh` | `rite claims refresh` — extend TTL |
 
+`claims check` exit codes:
+
+| exit | meaning |
+|------|---------|
+| 0 | safe: no active claim overlaps the path |
+| 1 | conflict: an active claim overlaps the path |
+| 2 | the claims log could not be read (an I/O or lock error, or a damaged record) -- rite cannot confirm the path is unclaimed |
+
+`2` is not `1`: it means rite could not tell, not that someone else has it.
+`claims check` is a safety gate, so it fails closed on a read error rather
+than reporting "safe" — treat a damaged record as a possible holder too, run
+`rite doctor`, repair the file, then retry rather than proceeding as if the
+path were free.
+
 #### What a claim covers
 
 A stake is refused when its pattern **overlaps** an active claim (your own

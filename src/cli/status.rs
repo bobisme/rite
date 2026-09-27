@@ -1,6 +1,6 @@
 //! Project status overview command.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Serialize;
@@ -185,7 +185,10 @@ fn collect_channels(current_agent: Option<&str>) -> Result<Vec<ChannelStatus>> {
 
 fn collect_claims(current_agent: Option<&str>) -> Result<(Vec<ClaimStatus>, Vec<ClaimStatus>)> {
     let now = Utc::now();
-    let all_claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
+    // An I/O or lock error must not read as "no claims" -- this overview is
+    // what agents check before assuming a path is free.
+    let all_claims: Vec<FileClaim> = read_records(&claims_path())
+        .with_context(|| format!("Failed to read {}", claims_path().display()))?;
 
     // Build active claims (latest state per ID, not expired, still active)
     let mut active: HashMap<ulid::Ulid, FileClaim> = HashMap::new();

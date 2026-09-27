@@ -235,7 +235,7 @@ fn main() -> Result<()> {
                 ClaimsCommands::Check { path } => {
                     let safe = cli::claim::check_claim(path, format, cli.agent.as_deref())?;
                     if !safe {
-                        std::process::exit(1);
+                        std::process::exit(cli::claim::EXIT_CONFLICT);
                     }
                     Ok(())
                 }

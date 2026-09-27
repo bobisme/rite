@@ -357,3 +357,214 @@ fn test_refresh_takes_several_patterns() {
         .run(&["claims", "refresh", "a.rs", "b.rs"])
         .assert_stdout_contains("Extended 2 claim");
 }
+
+// bn-209m: `claims check` is a safety gate other commands script against, so
+// an unreadable claims log must fail closed rather than report "unclaimed".
+
+/// A claims log this build cannot even open (I/O or lock error) must report
+/// failure with a distinct exit code, not the conflict exit and not success.
+#[test]
+fn test_check_fails_closed_when_claims_log_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut project = TestProject::with_name("check-unreadable");
+    let holder = project.agent("Holder");
+    let checker = project.agent("Checker");
+
+    // Create claims.jsonl so there is a file to lock down.
+    holder.claim(&["src/**"]).assert_success();
+
+    let claims_file = project.data_path().join("claims.jsonl");
+    std::fs::set_permissions(&claims_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&claims_file).is_ok() {
+        // Running with privileges that ignore the mode (e.g. root): nothing
+        // to prove here.
+        std::fs::set_permissions(&claims_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+
+    let output = checker.run(&["claims", "check", "src/main.rs"]);
+    std::fs::set_permissions(&claims_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    output.assert_failure();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected the read-error exit code (2), distinct from the conflict \
+         exit code (1); got {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        output.stdout_str(),
+        output.stderr_str()
+    );
+    assert!(
+        !output.stdout_contains("unclaimed"),
+        "must not report the path unclaimed on a read error: {}",
+        output.stdout_str()
+    );
+    assert!(
+        output.stderr_contains("cannot confirm"),
+        "expected an explanation that the path could not be confirmed unclaimed, got: {}",
+        output.stderr_str()
+    );
+}
+
+/// Write a raw line straight into `claims.jsonl`, bypassing `rite claims
+/// stake` -- used to simulate a torn or corrupted record still on disk.
+fn append_raw_claims_line(project: &TestProject, line: &str) {
+    use std::io::Write;
+    let path = project.data_path().join("claims.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// A claims log that opens fine but has a line this build cannot deserialize
+/// (e.g. a torn write) must also fail closed: the damaged record could be
+/// hiding an active claim, so it is treated as a possible holder rather than
+/// silently skipped.
+#[test]
+fn test_check_fails_closed_on_a_damaged_claims_record() {
+    let mut project = TestProject::with_name("check-damaged");
+    let checker = project.agent("Checker");
+
+    // A line that is valid JSON but not a valid `FileClaim` (missing every
+    // required field) -- read_records_reporting skips it as unreadable.
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+
+    let output = checker.run(&["claims", "check", "src/main.rs"]);
+
+    output.assert_failure();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected the read-error exit code (2); got {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        output.stdout_str(),
+        output.stderr_str()
+    );
+    assert!(
+        !output.stdout_contains("unclaimed"),
+        "must not report the path unclaimed while a record is unreadable: {}",
+        output.stdout_str()
+    );
+    assert!(
+        output.stderr_contains("unreadable record"),
+        "expected mention of the unreadable record, got: {}",
+        output.stderr_str()
+    );
+}
+
+// bn-mdm4: since bn-2tsg a directory is stored with a trailing `/` only once
+// it exists on disk, so the same claim can be recorded with or without one
+// depending on when it was staked. `release` must match its own claim either
+// way, without matching by overlap.
+
+/// A directory claimed before it existed is stored without a trailing `/`;
+/// once the directory exists, `release` (which now expands it with a `/`)
+/// must still find and release that claim -- and must leave an unrelated
+/// sibling claim alone.
+#[test]
+fn test_release_matches_directory_claimed_before_it_existed() {
+    let mut project = TestProject::with_name("release-slash-forward");
+    let alpha = project.agent("Alpha");
+
+    // Claimed while `newdir` does not exist: stored without a trailing `/`.
+    alpha.claim(&["newdir"]).assert_success();
+    let staked = project.active_claims();
+    let stored_pattern = staked[0]
+        .get("patterns")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        !stored_pattern.ends_with('/'),
+        "expected no trailing slash before the directory exists: {stored_pattern}"
+    );
+
+    // An unrelated claim that must survive the release below.
+    alpha.claim(&["other.rs"]).assert_success();
+
+    std::fs::create_dir_all(project.work_dir().join("newdir")).unwrap();
+
+    // Release now expands "newdir" with a trailing `/` (the directory
+    // exists), which must still match the claim stored without one.
+    alpha.run(&["claims", "release", "newdir"]).assert_success();
+
+    let remaining = project.active_claims();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "expected only the unrelated claim to remain: {:?}",
+        remaining
+    );
+    let patterns: Vec<&str> = remaining[0]
+        .get("patterns")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|p| p.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        patterns.iter().any(|p| p.ends_with("other.rs")),
+        "expected the unrelated claim to survive, got: {:?}",
+        patterns
+    );
+}
+
+/// A directory claimed while it existed is stored with a trailing `/`; if it
+/// is later removed, `release` (which can then no longer detect it as a
+/// directory) expands the same typed path without a `/` and must still match.
+#[test]
+fn test_release_matches_directory_claimed_before_it_was_removed() {
+    let mut project = TestProject::with_name("release-slash-reverse");
+    let alpha = project.agent("Alpha");
+
+    std::fs::create_dir_all(project.work_dir().join("gonedir")).unwrap();
+    alpha.claim(&["gonedir"]).assert_success();
+    let staked = project.active_claims();
+    let stored_pattern = staked[0]
+        .get("patterns")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        stored_pattern.ends_with('/'),
+        "expected a trailing slash while the directory exists: {stored_pattern}"
+    );
+
+    std::fs::remove_dir(project.work_dir().join("gonedir")).unwrap();
+
+    alpha
+        .run(&["claims", "release", "gonedir"])
+        .assert_success();
+    assert!(
+        project.active_claims().is_empty(),
+        "release should have matched the claim stored with a trailing slash"
+    );
+}
+
+/// Matching modulo a trailing slash is not overlap: releasing a directory
+/// pattern must not release a claim on a file inside it.
+#[test]
+fn test_release_directory_does_not_release_file_inside_it() {
+    let mut project = TestProject::with_name("release-slash-no-overlap");
+    std::fs::create_dir_all(project.work_dir().join("src")).unwrap();
+    let alpha = project.agent("Alpha");
+
+    alpha.claim(&["src/a.rs"]).assert_success();
+    alpha.run(&["claims", "release", "src/"]).assert_success();
+
+    let remaining = project.active_claims();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "releasing a directory pattern must not release a claim on a file inside it: {:?}",
+        remaining
+    );
+}

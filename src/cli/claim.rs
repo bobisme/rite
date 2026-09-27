@@ -12,7 +12,7 @@ use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
 use crate::core::project::{channel_path, claims_path, data_dir};
-use crate::storage::jsonl::{append_if, append_record, read_records};
+use crate::storage::jsonl::{append_if, append_record, read_records, read_records_reporting};
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
 /// Expand a claim pattern to an absolute, canonicalized path.
@@ -98,6 +98,22 @@ fn expand_valid_pattern(pattern: &str) -> Result<String> {
     claim_pattern::validate(&expanded)
         .with_context(|| format!("Invalid claim pattern {expanded:?}"))?;
     Ok(expanded)
+}
+
+/// Whether `claimed` (a pattern already on a claim) is the pattern `release`
+/// was asked to release, treating one trailing `/` as insignificant.
+///
+/// A directory expands with a trailing `/` only once it exists on disk (see
+/// `expand_pattern`), so the very same claim can be stored with or without
+/// one depending on whether the directory existed at stake time. `release`
+/// must match its own claim either way. This is intentionally narrower than
+/// `claim_pattern::overlap`: `src/` and `src/a.rs` differ by more than a
+/// trailing slash, so releasing a directory never releases a claim on a file
+/// inside it.
+fn same_claim_pattern(claimed: &str, release: &str) -> bool {
+    claimed == release
+        || claimed.strip_suffix('/').unwrap_or(claimed)
+            == release.strip_suffix('/').unwrap_or(release)
 }
 
 /// Display a claim pattern as-is (absolute paths for clarity).
@@ -704,10 +720,20 @@ pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) ->
             continue;
         }
 
-        // Check if we should release this one
+        // Check if we should release this one. Matching is exact modulo one
+        // trailing `/`, not overlap: a directory is stored with a trailing
+        // `/` only once it exists (see `expand_pattern`), so the same claim
+        // can be recorded with or without one depending on when it was
+        // staked. `release src/` must still not release a claim on
+        // `src/a.rs` -- that is an overlap, not the same pattern.
         let should_release = release_all
             || expanded_patterns.is_empty()
-            || expanded_patterns.iter().any(|p| claim.patterns.contains(p));
+            || expanded_patterns.iter().any(|p| {
+                claim
+                    .patterns
+                    .iter()
+                    .any(|claimed| same_claim_pattern(claimed, p))
+            });
 
         if should_release {
             let release_record = claim.release();
@@ -774,9 +800,68 @@ pub struct ClaimConflict {
     pub stale: bool,
 }
 
+/// Exit status when the path is safe to edit (no active claim overlaps it).
+pub const EXIT_SAFE: i32 = 0;
+/// Exit status when an active claim overlaps the path.
+pub const EXIT_CONFLICT: i32 = 1;
+/// Exit status when the claims log could not be read: an I/O or lock error,
+/// or a record this build could not read cleanly. Distinct from
+/// [`EXIT_CONFLICT`] on purpose -- `claims check` is a safety gate other
+/// commands script against, and a caller must be able to tell "rite could
+/// not tell" from "someone else has it" apart. See AGENTS.md's `claims
+/// check` exit codes.
+pub const EXIT_READ_ERROR: i32 = 2;
+
+/// Report that the claims log could not be read cleanly, and exit
+/// [`EXIT_READ_ERROR`].
+///
+/// This is not an anyhow error because the exit status carries meaning (see
+/// [`EXIT_READ_ERROR`]) and must not collapse into `main`'s generic exit `1`
+/// for an `Err` -- that is [`EXIT_CONFLICT`]'s code, and a caller must be
+/// able to tell "rite could not tell" from "someone else has it" apart.
+/// `problem` describes what went wrong: either an I/O or lock error opening
+/// or reading the file, or -- a damaged record is not itself an `Err` from
+/// `read_records_reporting`, it comes back as `Ok` with issues attached,
+/// same as `sessions::ensure_readable` treats it -- a summary of what was
+/// unreadable.
+fn unreadable_claims_log(problem: &str, checked_path: &str, format: OutputFormat) -> ! {
+    let human = format!(
+        "{problem}; cannot confirm {checked_path} is unclaimed. Inspect with `rite doctor`, repair the file, then retry."
+    );
+    match format {
+        OutputFormat::Json => {
+            #[derive(Serialize)]
+            struct ErrorOutput<'a> {
+                path: &'a str,
+                safe: Option<bool>,
+                error: String,
+            }
+            let output = ErrorOutput {
+                path: checked_path,
+                safe: None,
+                error: human.clone(),
+            };
+            match serde_json::to_string_pretty(&output) {
+                Ok(text) => println!("{}", text),
+                Err(_) => eprintln!("{}", human),
+            }
+        }
+        OutputFormat::Pretty => {
+            eprintln!("{} {}", "Error:".red().bold(), human);
+        }
+        OutputFormat::Text => {
+            eprintln!("error  {}  \"{}\"", checked_path, human);
+        }
+    }
+    std::process::exit(EXIT_READ_ERROR);
+}
+
 /// Check if a file/pattern conflicts with existing claims.
 /// Returns Ok(true) if safe, Ok(false) if conflict exists.
-/// Exits with code 1 on conflict for easy shell scripting.
+/// Exits with code [`EXIT_CONFLICT`] on conflict for easy shell scripting,
+/// and with [`EXIT_READ_ERROR`] if the claims log cannot be read cleanly --
+/// this is a safety gate, so it fails closed rather than reporting "safe" on
+/// an I/O or lock error or a damaged record.
 pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> Result<bool> {
     let current_agent = resolve_agent(agent).unwrap_or_default();
     let now = Utc::now();
@@ -784,7 +869,30 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     // Expand path to absolute for matching against stored claims
     let expanded_path = expand_valid_pattern(&path)?;
 
-    let all_claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
+    // Fail closed: an I/O or lock error must not read as "no claims", and a
+    // damaged record must not read as "no holder" -- either could hide an
+    // active claim this path would otherwise collide with. Both branches
+    // below exit directly rather than propagating an `Err`, since `main`'s
+    // generic handling of a propagated `Err` would exit `1` -- the same
+    // code as [`EXIT_CONFLICT`].
+    let all_claims = match read_records_reporting::<FileClaim>(&claims_path()) {
+        Ok((records, issues)) if issues.is_empty() => records,
+        Ok((_, issues)) => unreadable_claims_log(
+            &format!(
+                "{} has {} unreadable record(s) and {} damaged field(s)",
+                claims_path().display(),
+                issues.skipped.len(),
+                issues.damaged.len(),
+            ),
+            &path,
+            format,
+        ),
+        Err(e) => unreadable_claims_log(
+            &format!("Failed to read {}: {e:#}", claims_path().display()),
+            &path,
+            format,
+        ),
+    };
 
     // Build active claims map
     let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =

@@ -902,7 +902,8 @@ pub fn test(hook_id: String, format: OutputFormat) -> Result<()> {
     // firing channel, so this is the template rather than the only lease.
     let (lease_pattern, lease_free, pending) = if hook.uses_lease() {
         let pattern = hook.lease_pattern(&hook.channel);
-        let claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
+        let claims: Vec<FileClaim> = read_records(&claims_path())
+            .with_context(|| format!("Failed to read {}", claims_path().display()))?;
         let free = lease_available(&pattern, &claims, now);
         let pending = pending_for(&hook.id, &hook.channel).len();
         (Some(pattern), Some(free), pending)
@@ -1055,7 +1056,12 @@ fn is_claim_available(pattern: &str) -> Result<bool> {
             return Ok(false);
         }
     }
-    let all_claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
+    // Fail closed: this gates whether a hook fires (and, with no claim
+    // release strategy, is the *only* check -- nothing else stakes a claim
+    // afterwards). An I/O or lock error here must not read as "nobody holds
+    // it".
+    let all_claims: Vec<FileClaim> = read_records(&claims_path())
+        .with_context(|| format!("Failed to read {}", claims_path().display()))?;
     let now = Utc::now();
     Ok(!is_pattern_held(pattern, &all_claims, now))
 }

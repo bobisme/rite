@@ -5,6 +5,26 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **Claim overlap is exact.** Stake, check, refresh, hook claims and spawn
+  leases now share one decision procedure (an automaton intersection) instead
+  of a text heuristic. Two globs that share a path conflict even when neither
+  matches the other's text (`a/x*.rs` and `a/*y.rs` were both granted); a
+  literal URI covers what is beneath it only at a `/` boundary
+  (`bead://p/bd-1` no longer blocks `bead://p/bd-12`); a literal file path
+  claims exactly itself, and a directory claims its subtree (`src/foo` no
+  longer blocks `src/foobar.rs`, `src/a.rs` does not block `src/*.md`); and
+  `claims check` now reports exactly what `claims stake` would refuse. Globs
+  that do not parse are rejected instead of silently matching nothing.
+- **Directory claims are marked with a trailing `/`.** Expanding a path that
+  is an existing directory, or one typed with a trailing `/`, stores it with
+  the `/`, and only such a pattern claims a subtree. A directory claim staked
+  by an earlier rite has no `/` and claims only the directory path itself
+  until it expires or is re-staked.
+- **`claims refresh a b` refreshes claims matching either pattern.** It used
+  to join them into the single pattern `a b`.
+
 ## [0.35.1] - 2026-09-18
 
 ### Changed

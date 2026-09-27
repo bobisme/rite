@@ -59,6 +59,32 @@ All commands support `--agent <name>` (or `RITE_AGENT` env var), `--format toon|
 | `claims list` | `rite claims list [--all] [--mine] [-n limit]` |
 | `claims refresh` | `rite claims refresh` — extend TTL |
 
+#### What a claim covers
+
+A stake is refused when its pattern **overlaps** an active claim (your own
+included): some path or URI is covered by both. `claims check` applies the
+same test, so it predicts the stake exactly; `claims refresh` selects your
+claims with it too. The check is exact (`src/core/claim_pattern.rs`), not a
+text heuristic.
+
+- **Globs** use globset's default dialect: `*` and `?` **cross `/`**
+  (`a/x*.rs` covers `a/x/y.rs`), `**` as a whole segment is recursive,
+  `[ax]`, `[!a]`, `{a,b}`, and `\` escapes.
+- **A literal file path** (no glob syntax) covers exactly itself:
+  `src/a.rs` does not meet `src/*.md`.
+- **A directory** is a literal path ending in `/`. rite adds the `/` when the
+  path is an existing directory, and keeps one you type (`newdir/`). It covers
+  itself and everything beneath it **at a `/` boundary**: `src/foo/` covers
+  `src/foo` and `src/foo/x.rs`, not `src/foobar.rs`.
+- **A literal URI** covers itself and everything beneath it at a `/`
+  boundary: `bone://p` covers `bone://p/bn-1`; `bone://p/bn-1` does not cover
+  `bone://p/bn-12`.
+- **URIs** only meet URIs of the same scheme; paths never meet URIs.
+- **`agent://`** is exact: `agent://lead` and `agent://lead/worker` coexist,
+  and nothing in an `agent://` pattern is a wildcard.
+- **Invalid globs** (unclosed `[` or `{`, bad range, non-ASCII class member)
+  are rejected at stake and check time.
+
 #### Claim URI conventions
 
 A claim pattern is any string. That is the design, and the cost is that two

@@ -59,6 +59,7 @@ use super::OutputFormat;
 use super::format::format_output;
 use super::mentions::MentionFilter;
 use crate::core::claim::{ClaimEvent, FileClaim};
+use crate::core::claim_pattern;
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::Message;
 use crate::core::project::{adapters_path, claims_path, data_dir, local_dir, sessions_path};
@@ -213,7 +214,13 @@ fn holder_of(
 ) -> Option<FileClaim> {
     claims
         .values()
-        .find(|c| c.active && c.expires_at > now && c.patterns.iter().any(|p| p == pattern))
+        .find(|c| {
+            c.active
+                && c.expires_at > now
+                && c.patterns
+                    .iter()
+                    .any(|p| claim_pattern::overlap(p, pattern))
+        })
         .cloned()
 }
 
@@ -449,7 +456,10 @@ fn reconcile(agent: &str) -> Result<()> {
     let now = Utc::now();
     for claim in latest_claims()?.values() {
         if !(claim.active && claim.expires_at > now)
-            || !claim.patterns.iter().any(|p| p == &pattern)
+            || !claim
+                .patterns
+                .iter()
+                .any(|p| claim_pattern::overlap(p, &pattern))
         {
             continue;
         }

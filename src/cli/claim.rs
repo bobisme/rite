@@ -1,34 +1,19 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
-use globset::{Glob, GlobSetBuilder};
 use serde::Serialize;
 use std::path::Path;
 use tracing::instrument;
 
 use super::OutputFormat;
 use crate::core::claim::FileClaim;
+use crate::core::claim_pattern::{self, is_uri};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
 use crate::core::project::{channel_path, claims_path, data_dir};
 use crate::storage::jsonl::{append_if, append_record, read_records};
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
-
-/// Check if a pattern looks like a URI (has a scheme like "bead://", "db://", etc.)
-fn is_uri(pattern: &str) -> bool {
-    // URIs have a scheme followed by "://"
-    // Common schemes: bead://, db://, port://, file://, http://, etc.
-    if let Some(colon_pos) = pattern.find(':') {
-        // Check that scheme is alphanumeric and followed by //
-        let scheme = &pattern[..colon_pos];
-        let after_colon = &pattern[colon_pos..];
-        return !scheme.is_empty()
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric())
-            && after_colon.starts_with("://");
-    }
-    false
-}
 
 /// Expand a claim pattern to an absolute, canonicalized path.
 /// Relative patterns are expanded from current working directory.
@@ -60,28 +45,59 @@ fn expand_pattern(pattern: &str) -> String {
         (pattern, "")
     };
 
-    // Build absolute base path
-    let abs_base = if base.starts_with('/') {
-        Path::new(base).to_path_buf()
+    // Build absolute base path. Characters that came from the filesystem
+    // (the cwd, or a path that canonicalizes, so it exists) are literal and
+    // are escaped: a checkout under `~/src/[wip]/` must not turn into a
+    // character class. Characters the user typed keep their glob meaning.
+    let (abs_base, typed) = if base.starts_with('/') {
+        (Path::new(base).to_path_buf(), base)
     } else if base.is_empty() {
-        cwd.clone()
+        (cwd.clone(), "")
     } else {
-        cwd.join(base)
+        (cwd.join(base), base)
     };
 
     // Try to canonicalize the base path (resolve symlinks, normalize ..)
-    // If it fails (e.g., path doesn't exist yet), just use the cleaned absolute path
-    let canonical_base = abs_base.canonicalize().unwrap_or_else(|_| abs_base.clone());
+    // If it fails (e.g., path doesn't exist yet), keep the cleaned absolute
+    // path and escape only the cwd prefix that came from the filesystem.
+    let canonical = abs_base.canonicalize();
+    let is_dir = canonical.as_ref().is_ok_and(|c| c.is_dir());
+    let escaped_base = match canonical {
+        Ok(canonical) => claim_pattern::escape(&canonical.to_string_lossy()),
+        Err(_) if typed.starts_with('/') => typed.to_string(),
+        Err(_) if typed.is_empty() => claim_pattern::escape(&cwd.to_string_lossy()),
+        Err(_) => {
+            let cwd = claim_pattern::escape(&cwd.to_string_lossy());
+            format!("{}/{}", cwd.trim_end_matches('/'), typed)
+        }
+    };
 
     // Recombine with glob suffix
     if suffix.is_empty() {
-        canonical_base.to_string_lossy().to_string()
+        // A literal claims its subtree only when it ends in `/` (see
+        // `claim_pattern`). Mark directories that exist, and keep a slash
+        // the user typed, which canonicalization strips. A file stays exact,
+        // so `src/a.rs` never collides with `src/*.md` via `src/a.rs/x.md`.
+        let mut expanded = escaped_base;
+        if (is_dir || pattern.ends_with('/')) && !expanded.ends_with('/') {
+            expanded.push('/');
+        }
+        expanded
     } else {
-        let base_str = canonical_base.to_string_lossy();
-        let base_str = base_str.trim_end_matches('/');
+        let base_str = escaped_base.trim_end_matches('/');
         let suffix_str = suffix.trim_start_matches('/');
         format!("{}/{}", base_str, suffix_str)
     }
+}
+
+/// Expand a pattern and refuse one that does not parse. A stored invalid
+/// pattern would overlap everything in its namespace (see
+/// `claim_pattern`), so it is rejected here rather than written.
+fn expand_valid_pattern(pattern: &str) -> Result<String> {
+    let expanded = expand_pattern(pattern);
+    claim_pattern::validate(&expanded)
+        .with_context(|| format!("Invalid claim pattern {expanded:?}"))?;
+    Ok(expanded)
 }
 
 /// Display a claim pattern as-is (absolute paths for clarity).
@@ -96,7 +112,7 @@ pub struct ClaimOptions {
     pub ttl: u64,
     pub message: Option<String>,
     /// Extend TTL on existing claims matching this pattern
-    pub extend: Option<String>,
+    pub extend: Option<Vec<String>>,
     pub agent: Option<String>,
 }
 
@@ -106,14 +122,27 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
     let agent_name = require_agent(options.agent.as_deref())?;
 
     // Handle --extend option: extend TTL on existing claims
-    if let Some(extend_pattern) = &options.extend {
-        let expanded = expand_pattern(extend_pattern);
+    if let Some(extend_patterns) = &options.extend {
+        // No pattern means the current directory, as it always has.
+        let default = [String::new()];
+        let requested = if extend_patterns.is_empty() {
+            &default[..]
+        } else {
+            &extend_patterns[..]
+        };
+        let expanded: Vec<String> = requested
+            .iter()
+            .map(|p| expand_valid_pattern(p))
+            .collect::<Result<_>>()?;
         return extend_claims(&expanded, options.ttl, &agent_name);
     }
 
     // Expand patterns to absolute paths
-    let expanded_patterns: Vec<String> =
-        options.patterns.iter().map(|p| expand_pattern(p)).collect();
+    let expanded_patterns: Vec<String> = options
+        .patterns
+        .iter()
+        .map(|p| expand_valid_pattern(p))
+        .collect::<Result<_>>()?;
 
     // Create the claim with expanded (absolute) patterns and optional message
     let claim = FileClaim::with_message(
@@ -146,7 +175,7 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
             // Check for pattern overlap
             for new_pat in &patterns_for_check {
                 for existing_pat in &c.patterns {
-                    if patterns_overlap(new_pat, existing_pat) {
+                    if claim_pattern::overlap(new_pat, existing_pat) {
                         return false; // Conflict - don't append
                     }
                 }
@@ -260,7 +289,7 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
 }
 
 /// Extend TTL on existing claims matching the given pattern.
-fn extend_claims(pattern: &str, ttl: u64, agent_name: &str) -> Result<()> {
+fn extend_claims(patterns: &[String], ttl: u64, agent_name: &str) -> Result<()> {
     let all_claims: Vec<FileClaim> = read_records(&claims_path())?;
     let now = Utc::now();
 
@@ -296,13 +325,10 @@ fn extend_claims(pattern: &str, ttl: u64, agent_name: &str) -> Result<()> {
             continue;
         }
 
-        // Check if any pattern matches
-        let matches = claim.patterns.iter().any(|p| {
-            p == pattern
-                || p.contains(pattern)
-                || pattern.contains(p)
-                || patterns_overlap(p, pattern)
-        });
+        let matches = claim
+            .patterns
+            .iter()
+            .any(|p| patterns.iter().any(|q| claim_pattern::overlap(p, q)));
 
         if matches {
             // Create extended claim (new record with same ID but new expiry)
@@ -756,7 +782,7 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     let now = Utc::now();
 
     // Expand path to absolute for matching against stored claims
-    let expanded_path = expand_pattern(&path);
+    let expanded_path = expand_valid_pattern(&path)?;
 
     let all_claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
 
@@ -780,9 +806,10 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
             continue;
         }
 
-        // Check if our path matches any of their patterns
+        // Exactly the test `claims stake` applies, so a check predicts the
+        // stake: a directory is not safe while a claim covers anything in it.
         for pattern in &claim.patterns {
-            if path_matches_pattern(&expanded_path, pattern) {
+            if claim_pattern::overlap(&expanded_path, pattern) {
                 conflicts.push(ClaimConflict {
                     agent: claim.agent.clone(),
                     pattern: display_pattern(pattern), // Show relative when possible
@@ -847,75 +874,6 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     Ok(safe)
 }
 
-/// Check if a specific path/URI matches a glob pattern.
-/// For URIs, uses prefix matching with wildcard support.
-fn path_matches_pattern(path: &str, pattern: &str) -> bool {
-    // Handle URI patterns
-    if is_uri(pattern) || is_uri(path) {
-        return uri_matches_pattern(path, pattern);
-    }
-
-    // Try glob matching for file paths
-    if let Ok(glob) = Glob::new(pattern) {
-        let mut builder = GlobSetBuilder::new();
-        builder.add(glob);
-        if let Ok(set) = builder.build()
-            && set.is_match(path)
-        {
-            return true;
-        }
-    }
-
-    // Also check prefix matching for directory patterns
-    let pattern_base = pattern
-        .split("**")
-        .next()
-        .unwrap_or(pattern)
-        .trim_end_matches('/');
-    if !pattern_base.is_empty() && path.starts_with(pattern_base) {
-        return true;
-    }
-
-    false
-}
-
-/// Check if a URI matches a URI pattern.
-/// Supports exact match and wildcard suffix (e.g., "bead://project/*" matches "bead://project/bd-123")
-fn uri_matches_pattern(uri: &str, pattern: &str) -> bool {
-    // Exact match
-    if uri == pattern {
-        return true;
-    }
-
-    // Wildcard pattern: "scheme://path/*" matches "scheme://path/anything"
-    if pattern.ends_with("/*") {
-        let prefix = &pattern[..pattern.len() - 1]; // Remove trailing *
-        if uri.starts_with(prefix) {
-            return true;
-        }
-    }
-
-    // Also support "**" suffix for consistency with file globs
-    if pattern.ends_with("/**") {
-        let prefix = &pattern[..pattern.len() - 2]; // Remove trailing **
-        if uri.starts_with(prefix) {
-            return true;
-        }
-    }
-
-    // Prefix matching: if pattern is a prefix of URI (without wildcards)
-    // e.g., "bead://project" matches "bead://project/bd-123"
-    if !pattern.contains('*') && uri.starts_with(pattern) {
-        // Ensure we're matching at a boundary (/ or end)
-        let remainder = &uri[pattern.len()..];
-        if remainder.is_empty() || remainder.starts_with('/') {
-            return true;
-        }
-    }
-
-    false
-}
-
 /// Check for conflicts including the agent's own claims.
 /// Used when we want to fail if ANY claim (including our own) holds the pattern.
 fn check_conflicts_including_self(
@@ -941,7 +899,7 @@ fn check_conflicts_including_self(
         // Check for overlaps (including our own claims)
         for new_pat in new_patterns {
             for existing_pat in &claim.patterns {
-                if patterns_overlap(new_pat, existing_pat) {
+                if claim_pattern::overlap(new_pat, existing_pat) {
                     conflicts.push((new_pat.clone(), claim.agent.clone(), claim.expires_at));
                 }
             }
@@ -949,92 +907,6 @@ fn check_conflicts_including_self(
     }
 
     conflicts
-}
-
-fn patterns_overlap(a: &str, b: &str) -> bool {
-    // Handle URI patterns
-    if is_uri(a) || is_uri(b) {
-        return uri_patterns_overlap(a, b);
-    }
-
-    // Build glob matchers for file patterns
-    let mut builder_a = GlobSetBuilder::new();
-    let mut builder_b = GlobSetBuilder::new();
-
-    if let Ok(glob) = Glob::new(a) {
-        builder_a.add(glob);
-    }
-    if let Ok(glob) = Glob::new(b) {
-        builder_b.add(glob);
-    }
-
-    let set_a = builder_a.build().ok();
-    let set_b = builder_b.build().ok();
-
-    // Simple heuristic: if either pattern matches the other as a path, they overlap
-    // This is not perfect but handles common cases
-
-    // Check if b matches a as a literal path
-    if let Some(ref set) = set_b
-        && set.is_match(a)
-    {
-        return true;
-    }
-
-    // Check if a matches b as a literal path
-    if let Some(ref set) = set_a
-        && set.is_match(b)
-    {
-        return true;
-    }
-
-    // Check for common prefix (simple heuristic)
-    let a_base = a.split("**").next().unwrap_or(a).trim_end_matches('/');
-    let b_base = b.split("**").next().unwrap_or(b).trim_end_matches('/');
-
-    if !a_base.is_empty()
-        && !b_base.is_empty()
-        && (a_base.starts_with(b_base) || b_base.starts_with(a_base))
-    {
-        return true;
-    }
-
-    false
-}
-
-/// Check if two URI patterns overlap.
-fn uri_patterns_overlap(a: &str, b: &str) -> bool {
-    // Different schemes can't overlap
-    let scheme_a = a.split("://").next().unwrap_or("");
-    let scheme_b = b.split("://").next().unwrap_or("");
-    if scheme_a != scheme_b {
-        return false;
-    }
-
-    // agent:// claims use hierarchy for parent/subagent relationships.
-    // agent://root and agent://root/sub are distinct presence claims that coexist.
-    // Only exact matches conflict (handled below via uri_matches_pattern).
-    if scheme_a == "agent" {
-        return a == b;
-    }
-
-    // Check if either matches the other
-    if uri_matches_pattern(a, b) || uri_matches_pattern(b, a) {
-        return true;
-    }
-
-    // Check prefix overlap (without wildcards)
-    let base_a = a.trim_end_matches('*').trim_end_matches('/');
-    let base_b = b.trim_end_matches('*').trim_end_matches('/');
-
-    if !base_a.is_empty()
-        && !base_b.is_empty()
-        && (base_a.starts_with(base_b) || base_b.starts_with(base_a))
-    {
-        return true;
-    }
-
-    false
 }
 
 fn format_duration(secs: u64) -> String {
@@ -1050,21 +922,6 @@ fn format_duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_patterns_overlap() {
-        assert!(patterns_overlap("src/**/*.rs", "src/main.rs"));
-        assert!(patterns_overlap("src/auth/**", "src/auth/login.rs"));
-        assert!(!patterns_overlap("src/api/**", "tests/**"));
-    }
-
-    #[test]
-    fn test_path_matches_pattern() {
-        assert!(path_matches_pattern("src/main.rs", "src/**"));
-        assert!(path_matches_pattern("src/auth/login.rs", "src/auth/**"));
-        assert!(path_matches_pattern("Cargo.toml", "*.toml"));
-        assert!(!path_matches_pattern("tests/foo.rs", "src/**"));
-    }
 
     #[test]
     fn test_expand_pattern() {
@@ -1101,24 +958,6 @@ mod tests {
         );
     }
 
-    // === URI claim tests ===
-
-    #[test]
-    fn test_is_uri() {
-        // Valid URIs
-        assert!(is_uri("bead://project/bd-123"));
-        assert!(is_uri("db://myapp/users"));
-        assert!(is_uri("port://8080"));
-        assert!(is_uri("file:///home/user/file.txt"));
-        assert!(is_uri("http://example.com"));
-
-        // Not URIs (file paths)
-        assert!(!is_uri("src/main.rs"));
-        assert!(!is_uri("/home/user/src/**"));
-        assert!(!is_uri("*.toml"));
-        assert!(!is_uri("src:file.rs")); // No ://
-    }
-
     #[test]
     fn test_expand_pattern_uri() {
         // URIs pass through unchanged
@@ -1132,84 +971,6 @@ mod tests {
         // URIs display as-is
         assert_eq!(display_pattern("bead://rite/bd-123"), "bead://rite/bd-123");
         assert_eq!(display_pattern("db://myapp/*"), "db://myapp/*");
-    }
-
-    #[test]
-    fn test_uri_matches_pattern() {
-        // Exact match
-        assert!(uri_matches_pattern(
-            "bead://rite/bd-123",
-            "bead://rite/bd-123"
-        ));
-
-        // Wildcard suffix
-        assert!(uri_matches_pattern("bead://rite/bd-123", "bead://rite/*"));
-        assert!(uri_matches_pattern("db://myapp/users", "db://myapp/*"));
-
-        // Double-star wildcard
-        assert!(uri_matches_pattern("bead://rite/bd-123", "bead://rite/**"));
-
-        // Prefix matching
-        assert!(uri_matches_pattern("bead://rite/bd-123", "bead://rite"));
-
-        // Non-matches
-        assert!(!uri_matches_pattern("bead://other/bd-123", "bead://rite/*"));
-        assert!(!uri_matches_pattern("db://myapp/users", "bead://myapp/*"));
-    }
-
-    #[test]
-    fn test_uri_patterns_overlap() {
-        // Same URI
-        assert!(uri_patterns_overlap(
-            "bead://rite/bd-123",
-            "bead://rite/bd-123"
-        ));
-
-        // Wildcard overlaps specific
-        assert!(uri_patterns_overlap("bead://rite/*", "bead://rite/bd-123"));
-        assert!(uri_patterns_overlap("bead://rite/bd-123", "bead://rite/*"));
-
-        // Different schemes don't overlap
-        assert!(!uri_patterns_overlap(
-            "bead://rite/bd-123",
-            "db://rite/bd-123"
-        ));
-
-        // Different paths don't overlap
-        assert!(!uri_patterns_overlap(
-            "bead://project-a/bd-123",
-            "bead://project-b/bd-456"
-        ));
-
-        // agent:// claims: parent and subagent don't overlap
-        assert!(!uri_patterns_overlap(
-            "agent://leader",
-            "agent://leader/worker-1"
-        ));
-        assert!(!uri_patterns_overlap(
-            "agent://leader/worker-1",
-            "agent://leader"
-        ));
-
-        // agent:// claims: different subagents don't overlap
-        assert!(!uri_patterns_overlap(
-            "agent://leader/worker-1",
-            "agent://leader/worker-2"
-        ));
-
-        // agent:// claims: exact match still overlaps
-        assert!(uri_patterns_overlap("agent://leader", "agent://leader"));
-        assert!(uri_patterns_overlap(
-            "agent://leader/worker-1",
-            "agent://leader/worker-1"
-        ));
-    }
-
-    #[test]
-    fn test_path_matches_pattern_mixed() {
-        // File paths don't match URIs
-        assert!(!path_matches_pattern("src/main.rs", "bead://rite/*"));
-        assert!(!path_matches_pattern("bead://rite/bd-123", "src/**"));
     }
 
     // Integration tests that need project setup are moved to tests/integration/

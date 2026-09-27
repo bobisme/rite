@@ -219,7 +219,7 @@ fn main() -> Result<()> {
                         patterns: vec![],
                         ttl,
                         message: None,
-                        extend: Some(patterns.join(" ")),
+                        extend: Some(patterns),
                         agent: cli.agent,
                     })
                 }

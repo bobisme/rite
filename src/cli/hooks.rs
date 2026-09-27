@@ -10,6 +10,7 @@ use tracing::{info, instrument, warn};
 
 use super::OutputFormat;
 use crate::core::claim::FileClaim;
+use crate::core::claim_pattern;
 use crate::core::flags::HookFlags;
 use crate::core::hook::{
     ClaimRelease, Hook, HookCondition, HookFiring, QueuedTrigger, SpawnLease, shell_display,
@@ -999,9 +1000,16 @@ fn is_pattern_held(pattern: &str, existing_claims: &[FileClaim], now: DateTime<U
         active.insert(claim.id, claim);
     }
 
-    // Check if ANY active, non-expired claim holds this exact pattern
+    // Held means any active, non-expired claim overlaps it: the same test
+    // `claims stake` applies, so a hook never stakes beside a conflicting
+    // claim. For `agent://` that is exact equality.
     active.values().any(|claim| {
-        claim.active && claim.expires_at > now && claim.patterns.iter().any(|p| p == pattern)
+        claim.active
+            && claim.expires_at > now
+            && claim
+                .patterns
+                .iter()
+                .any(|p| claim_pattern::overlap(p, pattern))
     })
 }
 
@@ -1090,7 +1098,10 @@ fn lease_available(pattern: &str, existing_claims: &[FileClaim], now: DateTime<U
     !active.values().any(|claim| {
         claim.active
             && claim.expires_at > now
-            && claim.patterns.iter().any(|p| p == pattern)
+            && claim
+                .patterns
+                .iter()
+                .any(|p| claim_pattern::overlap(p, pattern))
             && lease_blocks(claim, now)
     })
 }
@@ -2344,6 +2355,23 @@ mod tests {
             lease_blocks(&claim, Utc::now()),
             "unknown presence must never be read as 'holder is gone'"
         );
+    }
+
+    /// A hook's claim is held by any overlapping claim, the same test
+    /// `claims stake` applies, and `agent://` stays exact.
+    #[test]
+    fn test_is_pattern_held_uses_overlap() {
+        let now = Utc::now();
+        let held = |existing: &str, pattern: &str| {
+            let claim = FileClaim::new("holder", vec![existing.to_string()], 600);
+            is_pattern_held(pattern, std::slice::from_ref(&claim), now)
+        };
+        assert!(held("bone://p/bn-1", "bone://p/*"));
+        assert!(held("bone://p", "bone://p/bn-1"));
+        assert!(!held("bone://p/bn-1", "bone://p/bn-12"));
+        assert!(held("agent://x", "agent://x"));
+        assert!(!held("agent://x", "agent://x/sub"));
+        assert!(!held("agent://*", "agent://x"));
     }
 
     #[test]

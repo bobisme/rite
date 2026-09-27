@@ -203,3 +203,157 @@ fn test_claims_listing() {
     assert!(stdout.contains("Agent1") || stdout.contains("src"));
     assert!(stdout.contains("Agent2") || stdout.contains("tests"));
 }
+
+// Regressions for the exact overlap check (bn-2tsg). Before it, overlap was a
+// heuristic: "does either pattern match the other as a path" plus a raw
+// string-prefix test, and `claims check` used a third matcher.
+
+/// Two globs that share a path conflict even though neither matches the
+/// other's text: both cover `a/xy.rs`.
+#[test]
+fn test_overlapping_globs_conflict() {
+    let mut project = TestProject::with_name("glob-overlap");
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["a/x*.rs"]).assert_success();
+    beta.claim(&["a/*y.rs"]).assert_failure();
+    // `*` crosses `/`, as it always has (globset's default dialect).
+    beta.claim(&["a/*/q/*y.rs"]).assert_failure();
+    // A glob that can never share a path is granted.
+    beta.claim(&["a/*.txt"]).assert_success();
+}
+
+/// An existing directory claims itself and what is beneath it, at a `/`
+/// boundary.
+#[test]
+fn test_directory_claim_stops_at_boundary() {
+    let mut project = TestProject::with_name("dir-boundary");
+    std::fs::create_dir_all(project.work_dir().join("src/foo")).unwrap();
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["src/foo"]).assert_success();
+    beta.claim(&["src/foobar.rs"]).assert_success();
+    beta.claim(&["src/foo/bar.rs"]).assert_failure();
+    beta.claim(&["src/foo/"]).assert_failure();
+}
+
+/// A trailing `/` the user types marks a directory even before it exists.
+#[test]
+fn test_typed_trailing_slash_claims_subtree() {
+    let mut project = TestProject::with_name("typed-slash");
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["newdir/"]).assert_success();
+    beta.claim(&["newdir/x.rs"]).assert_failure();
+    beta.claim(&["newdir"]).assert_failure();
+    beta.claim(&["newdirx.rs"]).assert_success();
+}
+
+/// A file claim is exact: it does not collide with a sibling glob through a
+/// path beneath the file, which cannot exist.
+#[test]
+fn test_file_claim_beside_sibling_glob() {
+    let mut project = TestProject::with_name("file-sibling-glob");
+    let src = project.work_dir().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.rs"), "").unwrap();
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["src/a.rs"]).assert_success();
+    beta.claim(&["src/*.md"]).assert_success();
+    beta.claim(&["src/*.rs"]).assert_failure();
+}
+
+/// The same boundary rule holds for URIs, and `claims check` agrees with
+/// `claims stake` on it.
+#[test]
+fn test_uri_claim_stops_at_boundary() {
+    let mut project = TestProject::with_name("uri-boundary");
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["bead://p/bd-1"]).assert_success();
+
+    let check = beta.run(&["claims", "check", "bead://p/bd-12"]);
+    check.assert_success();
+    check.assert_stdout_contains("unclaimed");
+    beta.claim(&["bead://p/bd-12"]).assert_success();
+
+    // The parent covers the child, both ways round.
+    let check = beta.run(&["claims", "check", "bead://p"]);
+    check.assert_failure();
+    beta.claim(&["bead://p"]).assert_failure();
+}
+
+/// `claims check` predicts `claims stake`: a directory with a claimed file in
+/// it is not safe, and staking it is refused.
+#[test]
+fn test_check_agrees_with_stake() {
+    let mut project = TestProject::with_name("check-agrees");
+    std::fs::create_dir_all(project.work_dir().join("src/foo")).unwrap();
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["src/foo/bar.rs"]).assert_success();
+
+    let check = beta.run(&["claims", "check", "src/foo"]);
+    check.assert_failure();
+    check.assert_stdout_contains("Alpha");
+    beta.claim(&["src/foo"]).assert_failure();
+
+    let check = beta.run(&["claims", "check", "src/foo/baz.rs"]);
+    check.assert_success();
+    beta.claim(&["src/foo/baz.rs"]).assert_success();
+}
+
+/// A pattern that does not parse is refused rather than stored, since a
+/// stored one would have to conflict with everything.
+#[test]
+fn test_invalid_pattern_rejected() {
+    let mut project = TestProject::with_name("invalid-pattern");
+    let alpha = project.agent("Alpha");
+
+    let output = alpha.claim(&["src/[ab"]);
+    output.assert_failure();
+    output.assert_stderr_contains("Invalid claim pattern");
+    assert!(project.active_claims().is_empty());
+
+    alpha
+        .run(&["claims", "check", "src/{a,b"])
+        .assert_stderr_contains("Invalid claim pattern");
+}
+
+/// `claims refresh` selects claims by the same overlap, not by substring.
+#[test]
+fn test_refresh_uses_overlap() {
+    let mut project = TestProject::with_name("refresh-overlap");
+    std::fs::create_dir_all(project.work_dir().join("src/foo")).unwrap();
+    let alpha = project.agent("Alpha");
+
+    alpha.claim(&["src/foo"]).assert_success();
+    alpha
+        .run(&["claims", "refresh", "src/foobar.rs"])
+        .assert_stdout_contains("No matching claims");
+    alpha
+        .run(&["claims", "refresh", "src/foo/x.rs"])
+        .assert_stdout_contains("Extended 1 claim");
+}
+
+/// `claims refresh a b` refreshes claims matching either pattern (it used to
+/// look for the single pattern "a b").
+#[test]
+fn test_refresh_takes_several_patterns() {
+    let mut project = TestProject::with_name("refresh-several");
+    let alpha = project.agent("Alpha");
+
+    alpha.claim(&["a.rs"]).assert_success();
+    alpha.claim(&["b.rs"]).assert_success();
+    alpha.claim(&["c.rs"]).assert_success();
+    alpha
+        .run(&["claims", "refresh", "a.rs", "b.rs"])
+        .assert_stdout_contains("Extended 2 claim");
+}

@@ -92,13 +92,23 @@ impl IndexSyncer {
             }
         }
 
+        // Index regular messages *before* applying deletions. A message and
+        // its tombstone can land in the same batch (post, then delete,
+        // before any sync ran) — deleting first is a no-op against an index
+        // that has never seen the message, and the insert that follows
+        // would resurrect exactly what the tombstone just buried. See
+        // bn-3far: the model-based test that compares this against
+        // `rebuild()` (which filters tombstones out before inserting
+        // anything, so it never had this ordering problem) caught this with
+        // its very first shrunk case: post an empty message, then delete it,
+        // with nothing synced in between.
+        let count = self.index.index_messages(&regular_messages)?;
+
         // Delete tombstoned messages from FTS index
         for id in &deleted_ids {
             self.index.delete_message(id)?;
         }
 
-        // Index remaining regular messages
-        let count = self.index.index_messages(&regular_messages)?;
         self.index.set_sync_offset(channel, new_offset)?;
 
         Ok(count)
@@ -370,5 +380,256 @@ mod tests {
 
         syncer.rebuild().unwrap();
         assert_eq!(syncer.index().reply_edge_count().unwrap(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Model-based property test (bn-3far)
+    //
+    // The example tests above check specific, hand-picked histories. This
+    // generalizes: a random sequence of channel operations (post, reply to
+    // an existing/missing/deleted/self message, tombstone, sync_channel,
+    // sync_all) is applied to real JSONL files under a temp `RITE_DATA_DIR`,
+    // interleaved with syncs on one long-lived `IndexSyncer`. After every
+    // sync, its index is compared against a *second*, freshly-rebuilt index
+    // reading the same channel files. The two must always agree, or
+    // `rite index rebuild` is not a safe way to recover from a stale index.
+    // ------------------------------------------------------------------
+
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    use ulid::Ulid;
+
+    const CHANNELS: [&str; 3] = ["general", "backend", "random"];
+    const AGENTS: [&str; 3] = ["alice", "bob", "carol"];
+
+    /// How a generated post anchors itself, mirroring what `rite reply`
+    /// (`src/cli/send.rs`) lets an agent do: reply to nothing, to a message
+    /// that exists (possibly one later tombstoned), to an id nobody ever
+    /// wrote (a typo, or a reply to a message from a channel this agent
+    /// never fetched), or to itself.
+    #[derive(Debug, Clone)]
+    enum ReplyChoice {
+        None,
+        Existing(usize),
+        Missing,
+        SelfRef,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        /// Post a message, matching `Message::new(..).with_reply_to(..)` —
+        /// the exact shape `src/cli/send.rs` writes.
+        Post {
+            channel: usize,
+            agent: usize,
+            body: String,
+            reply: ReplyChoice,
+        },
+        /// Tombstone a previously-created record (message or, if picked
+        /// twice, a prior tombstone — a real race between two `rite
+        /// messages delete` calls on the same id can produce exactly this,
+        /// since the "already deleted?" check and the append are not
+        /// atomic). Written to the target's own channel with the tombstone
+        /// shape from `src/cli/messages.rs::delete`.
+        Delete {
+            agent: usize,
+            target: usize,
+        },
+        SyncChannel(usize),
+        SyncAll,
+    }
+
+    fn reply_choice_strategy() -> impl Strategy<Value = ReplyChoice> {
+        prop_oneof![
+            3 => Just(ReplyChoice::None),
+            3 => (0usize..64).prop_map(ReplyChoice::Existing),
+            1 => Just(ReplyChoice::Missing),
+            1 => Just(ReplyChoice::SelfRef),
+        ]
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            5 => (
+                0..CHANNELS.len(),
+                0..AGENTS.len(),
+                "[a-zA-Z0-9 ]{0,12}",
+                reply_choice_strategy(),
+            )
+                .prop_map(|(channel, agent, body, reply)| Op::Post {
+                    channel,
+                    agent,
+                    body,
+                    reply,
+                }),
+            2 => (0..AGENTS.len(), 0usize..64)
+                .prop_map(|(agent, target)| Op::Delete { agent, target }),
+            2 => (0..CHANNELS.len()).prop_map(Op::SyncChannel),
+            2 => Just(Op::SyncAll),
+        ]
+    }
+
+    fn ops_strategy() -> impl Strategy<Value = Vec<Op>> {
+        prop::collection::vec(op_strategy(), 1..24)
+    }
+
+    /// Default to a cheap case count for plain `cargo test`; `just verify`
+    /// (and anyone else) can raise it with `PROPTEST_CASES`, same as the
+    /// crate-wide convention.
+    fn case_count() -> u32 {
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+    }
+
+    fn to_tc(e: anyhow::Error) -> TestCaseError {
+        TestCaseError::fail(format!("{e:#}"))
+    }
+
+    /// Build a fresh `IndexSyncer` over a brand new sqlite file and rebuild
+    /// it from whatever is currently on disk under the process's
+    /// `RITE_DATA_DIR`, then compare its tables against `incremental`'s.
+    ///
+    /// Constructing `IndexSyncer` directly (rather than via `new()`, which
+    /// always opens the one fixed `index_path()`) is what lets this be a
+    /// *second*, independent index over the *same* channel files.
+    ///
+    /// `channel`, when given, restricts the comparison to that one channel.
+    /// `rebuild()` always processes every channel file, but a lone
+    /// `sync_channel(x)` only catches `incremental` up on `x` — other
+    /// channels it has written but not yet synced are expected to be
+    /// (correctly) missing from `incremental` and present in the rebuild.
+    /// That is a sync being behind, not a divergence, so an unscoped
+    /// comparison right after a single-channel sync would be testing the
+    /// wrong thing. A comparison after `sync_all()` needs no such scoping:
+    /// every channel is caught up by then.
+    fn assert_matches_fresh_rebuild(
+        incremental: &mut IndexSyncer,
+        channel: Option<&str>,
+    ) -> Result<(), TestCaseError> {
+        let rebuild_scratch = TempDir::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let index =
+            SearchIndex::open(&rebuild_scratch.path().join("rebuild.sqlite")).map_err(to_tc)?;
+        let mut rebuilt = IndexSyncer { index };
+        rebuilt.rebuild().map_err(to_tc)?;
+
+        let inc_messages = incremental.index().dump_messages(channel).map_err(to_tc)?;
+        let inc_edges = incremental
+            .index()
+            .dump_reply_edges(channel)
+            .map_err(to_tc)?;
+        let rebuilt_messages = rebuilt.index().dump_messages(channel).map_err(to_tc)?;
+        let rebuilt_edges = rebuilt.index().dump_reply_edges(channel).map_err(to_tc)?;
+
+        // `sync_state` (offsets + `last_sync`) is deliberately excluded from
+        // this comparison:
+        // - `offset` should coincide once both indexes are caught up (both
+        //   land on the channel file's current length), but is not itself
+        //   part of the derived content this bone is about — it is
+        //   recovery bookkeeping, not search/thread data.
+        // - `last_sync` is a wall-clock `Utc::now()` written at whichever
+        //   moment each run happened to execute, so it is *never* expected
+        //   to match between the two indexes.
+        prop_assert_eq!(
+            inc_messages,
+            rebuilt_messages,
+            "FTS content diverged from a fresh rebuild"
+        );
+        prop_assert_eq!(
+            inc_edges,
+            rebuilt_edges,
+            "reply edges diverged from a fresh rebuild"
+        );
+        Ok(())
+    }
+
+    fn run_case(ops: &[Op]) -> Result<(), TestCaseError> {
+        let _env = TestEnv::new();
+
+        // Every record ever appended (messages and tombstones alike), so
+        // later ops can target one: (id, channel it was written to).
+        let mut created: Vec<(Ulid, String)> = Vec::new();
+        let mut incremental = IndexSyncer::new().map_err(to_tc)?;
+
+        for op in ops {
+            match op {
+                Op::Post {
+                    channel,
+                    agent,
+                    body,
+                    reply,
+                } => {
+                    let ch = CHANNELS[channel % CHANNELS.len()];
+                    let ag = AGENTS[agent % AGENTS.len()];
+                    let mut msg = Message::new(ag, ch, body.clone());
+
+                    match reply {
+                        ReplyChoice::None => {}
+                        ReplyChoice::Existing(idx) => {
+                            if !created.is_empty() {
+                                let (target, _) = &created[idx % created.len()];
+                                msg = msg.with_reply_to(*target);
+                            }
+                        }
+                        ReplyChoice::Missing => {
+                            msg = msg.with_reply_to(Ulid::new());
+                        }
+                        ReplyChoice::SelfRef => {
+                            let id = msg.id;
+                            msg = msg.with_reply_to(id);
+                        }
+                    }
+
+                    append_record(&channel_path(ch), &msg).map_err(to_tc)?;
+                    created.push((msg.id, ch.to_string()));
+                }
+                Op::Delete { agent, target } => {
+                    if created.is_empty() {
+                        continue;
+                    }
+                    let ag = AGENTS[agent % AGENTS.len()];
+                    let (target_id, ch) = created[target % created.len()].clone();
+                    let tombstone = Message::new(ag, ch.as_str(), "[message deleted]").with_meta(
+                        MessageMeta::Deleted {
+                            target_id,
+                            deleted_by: ag.to_string(),
+                            deleted_at: Utc::now(),
+                        },
+                    );
+                    append_record(&channel_path(&ch), &tombstone).map_err(to_tc)?;
+                    created.push((tombstone.id, ch));
+                }
+                Op::SyncChannel(channel) => {
+                    let ch = CHANNELS[channel % CHANNELS.len()];
+                    incremental.sync_channel(ch).map_err(to_tc)?;
+                    assert_matches_fresh_rebuild(&mut incremental, Some(ch))?;
+                }
+                Op::SyncAll => {
+                    incremental.sync_all().map_err(to_tc)?;
+                    assert_matches_fresh_rebuild(&mut incremental, None)?;
+                }
+            }
+        }
+
+        // Land on a synced state even when the last op wasn't a sync, so
+        // every case ends with a comparison.
+        incremental.sync_all().map_err(to_tc)?;
+        assert_matches_fresh_rebuild(&mut incremental, None)
+    }
+
+    /// The property: after any sync, incremental and rebuilt indexes agree.
+    #[test]
+    #[serial]
+    fn incremental_sync_matches_rebuild_after_any_operation_sequence() {
+        let config = ProptestConfig {
+            cases: case_count(),
+            ..ProptestConfig::default()
+        };
+        let mut runner = TestRunner::new(config);
+        let result = runner.run(&ops_strategy(), |ops| run_case(&ops));
+        if let Err(e) = result {
+            panic!("{e}");
+        }
     }
 }

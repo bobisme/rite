@@ -50,6 +50,16 @@ pub struct SearchIndex {
     conn: Connection,
 }
 
+/// One canonical `messages_fts` row: `(id, channel, agent, body, ts)`. Used by
+/// [`SearchIndex::dump_messages`], a test-only helper.
+#[cfg(test)]
+pub(crate) type MessageRow = (String, String, String, String, String);
+
+/// One canonical `message_replies` row: `(id, reply_to, channel, ts)`. Used
+/// by [`SearchIndex::dump_reply_edges`], a test-only helper.
+#[cfg(test)]
+pub(crate) type ReplyEdgeRow = (String, String, String, String);
+
 impl SearchIndex {
     /// Open or create a search index at the given path.
     pub fn open(path: &Path) -> Result<Self> {
@@ -324,6 +334,62 @@ impl SearchIndex {
             .execute("DELETE FROM message_replies", [])
             .with_context(|| "Failed to clear reply edges")?;
         Ok(())
+    }
+
+    /// Dump FTS rows in canonical (id-ascending) order, optionally
+    /// restricted to one channel.
+    ///
+    /// For the model-based test in `sync::tests` that checks an incrementally
+    /// synced index against a fresh `rebuild()`: both must produce identical
+    /// rows here, in the same order, or one of the two paths is wrong. The
+    /// channel filter lets that test check a single `sync_channel(x)` call
+    /// against a full rebuild without the comparison being spoiled by other
+    /// channels the incremental syncer hasn't caught up on yet. Not for
+    /// production use — it walks `messages_fts` directly rather than going
+    /// through the ranked `search` API.
+    #[cfg(test)]
+    pub(crate) fn dump_messages(&self, channel: Option<&str>) -> Result<Vec<MessageRow>> {
+        let sql = match channel {
+            Some(_) => {
+                "SELECT id, channel, agent, body, ts FROM messages_fts WHERE channel = ?1 ORDER BY id"
+            }
+            None => "SELECT id, channel, agent, body, ts FROM messages_fts ORDER BY id",
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mapper = |row: &rusqlite::Row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        };
+        let rows: rusqlite::Result<Vec<_>> = match channel {
+            Some(ch) => stmt.query_map(params![ch], mapper)?.collect(),
+            None => stmt.query_map([], mapper)?.collect(),
+        };
+        rows.with_context(|| "Failed to dump messages_fts")
+    }
+
+    /// Dump reply edges in canonical (id-ascending) order, optionally
+    /// restricted to one channel (the replying message's channel — see
+    /// [`index_reply_edge`]). Same rationale as [`Self::dump_messages`].
+    #[cfg(test)]
+    pub(crate) fn dump_reply_edges(&self, channel: Option<&str>) -> Result<Vec<ReplyEdgeRow>> {
+        let sql = match channel {
+            Some(_) => {
+                "SELECT id, reply_to, channel, ts FROM message_replies WHERE channel = ?1 ORDER BY id"
+            }
+            None => "SELECT id, reply_to, channel, ts FROM message_replies ORDER BY id",
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mapper = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        let rows: rusqlite::Result<Vec<_>> = match channel {
+            Some(ch) => stmt.query_map(params![ch], mapper)?.collect(),
+            None => stmt.query_map([], mapper)?.collect(),
+        };
+        rows.with_context(|| "Failed to dump message_replies")
     }
 }
 

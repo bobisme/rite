@@ -37,6 +37,12 @@
 //!   fence across any of those would starve `sync pull`. Taking it per
 //!   operation, these modes hold it only while a read or write is in flight.
 //!
+//! Which fence: the one of the data directory the path is in, found from the
+//! path itself by its nearest ancestor holding a fence file (see
+//! [`root_for`]), not from `RITE_DATA_DIR`. Code handed an
+//! [`crate::env::Env`] over another directory is fenced there, like the
+//! process's own data directory is.
+//!
 //! The few writes that do not go through a primitive take it explicitly:
 //! git auto-commit and `sync commit` ([`crate::sync::git`]), and the
 //! `--id` send fence in `cli::send`.
@@ -201,15 +207,64 @@ pub fn try_exclusive_in(data_dir: &Path) -> Result<Option<FenceGuard>> {
     acquire_with(data_dir, FenceMode::Exclusive, false)
 }
 
-/// Hold the fence shared for an operation on `path`: the current data
-/// directory's fence when `path` is inside it, nothing otherwise. This is
-/// what the storage primitives call first.
+/// Hold the fence shared for an operation on `path`: the fence of the data
+/// directory `path` is in (see [`root_for`]), nothing when it is in none.
+/// This is what the storage primitives call first.
 pub fn shared_for(path: &Path) -> Result<FenceGuard> {
-    let dir = data_dir();
-    if !path.starts_with(&dir) {
-        return Ok(FenceGuard::none());
+    match root_for(path) {
+        Some(dir) => acquire(&dir, FenceMode::Shared),
+        None => Ok(FenceGuard::none()),
     }
-    acquire(&dir, FenceMode::Shared)
+}
+
+/// How many ancestors of a path [`root_for`] looks at for the marker. Every
+/// file rite keeps is at most this deep below its data directory
+/// (`channels/<name>.jsonl`, `local/sessions.jsonl`; the test
+/// `every_data_file_is_within_the_marker_walk` pins that down), and the
+/// bound keeps a path outside any data directory, such as the telegram
+/// config in the cache directory, from costing a stat per level up to `/`.
+const MARKER_WALK: usize = 3;
+
+/// The data directory `path` belongs to, if any: the nearest of its
+/// ancestors (up to [`MARKER_WALK`] levels) that holds a fence file, else
+/// the process data directory when `path` is inside it.
+///
+/// The root comes from the path, not from `RITE_DATA_DIR`, so code handed a
+/// [`crate::env::Env`] over some other directory is fenced in *that*
+/// directory (bn-947g). Before, such code (a test with an `Env` over a temp
+/// dir) took no fence at all, and nothing could catch a fence deadlock or
+/// ordering bug through it.
+///
+/// Why the fence file is a sound marker: nothing can hold a fence without
+/// having created its file ([`open_fence`] creates it before locking), so a
+/// directory without one has no holder to wait for. Every command creates
+/// it at startup ([`crate::core::project::Paths::ensure_data_dir`]); the
+/// fallback to the process data directory keeps fenced everything that was
+/// fenced before, including a directory an older rite, or a fresh `git
+/// clone`, left without the file (the first acquire creates it).
+///
+/// The walk is a stat per level (two for a channel file), no cache: a
+/// cache would have to be invalidated when a directory becomes, or stops
+/// being, a data directory, and a stat is small next to the open and
+/// flock the fence itself costs.
+pub fn root_for(path: &Path) -> Option<PathBuf> {
+    for dir in path.ancestors().skip(1).take(MARKER_WALK) {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if fence_path(dir).exists() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    let dir = data_dir();
+    path.starts_with(&dir).then_some(dir)
+}
+
+/// Create `data_dir`'s fence file if it is missing, so that paths inside it
+/// resolve to it ([`root_for`]) before anything has taken its fence. Does
+/// not lock anything.
+pub fn mark(data_dir: &Path) -> Result<()> {
+    open_fence(&fence_path(data_dir)).map(drop)
 }
 
 /// How this thread holds `data_dir`'s fence, if at all.
@@ -491,7 +546,12 @@ mod tests {
         /// exclusive; once `op` is parked on a lock, run `meanwhile`, then
         /// release and let `op` finish.
         fn race(op: impl FnOnce() + Send + 'static, meanwhile: impl FnOnce()) {
-            let fence = exclusive().unwrap();
+            race_in(&data_dir(), op, meanwhile)
+        }
+
+        /// [`race`] over the fence of `dir`.
+        fn race_in(dir: &Path, op: impl FnOnce() + Send + 'static, meanwhile: impl FnOnce()) {
+            let fence = exclusive_in(dir).unwrap();
             assert!(fence.is_held());
 
             let (tx, rx) = std::sync::mpsc::channel();
@@ -600,6 +660,61 @@ mod tests {
 
             let doc: Doc = LockedJson::new(&path).load().unwrap();
             assert_eq!(doc.n, 11, "the update was applied to a stale read");
+        }
+
+        /// bn-947g: a data directory that is not `RITE_DATA_DIR` (an `Env`
+        /// over a temp dir) is fenced too, found from the path. No
+        /// `set_var`, so no `#[serial]`.
+        #[test]
+        fn a_marked_directory_is_fenced_without_the_env_var() {
+            let temp = TempDir::new().unwrap();
+            let paths = crate::core::project::Paths::new(temp.path().join("data"));
+            let root = paths.ensure_data_dir().unwrap();
+            let path = paths.channel_path("general");
+            std::fs::write(&path, line("base")).unwrap();
+
+            let p = path.clone();
+            race_in(
+                &root,
+                move || append_record(&p, &Rec { v: "local".into() }).unwrap(),
+                || replace(&path, &format!("{}{}", line("base"), line("remote"))),
+            );
+
+            let got: Vec<Rec> = read_records(&path).unwrap();
+            let got: Vec<&str> = got.iter().map(|r| r.v.as_str()).collect();
+            assert_eq!(got, ["base", "remote", "local"]);
+        }
+
+        /// The marker walk is bounded; every file rite keeps must be within
+        /// it, or it would silently go unfenced outside the process data
+        /// directory.
+        #[test]
+        fn every_data_file_is_within_the_marker_walk() {
+            let temp = TempDir::new().unwrap();
+            let paths = crate::core::project::Paths::new(temp.path().join("data"));
+            let root = paths.ensure_data_dir().unwrap();
+            for p in [
+                paths.channel_path("general"),
+                paths.sessions_path(),
+                paths.adapters_path(),
+                paths.claims_path(),
+                paths.statuses_path(),
+                paths.state_path(),
+                paths.index_path(),
+                paths.hooks_path(),
+                paths.hooks_audit_path(),
+                paths.hook_queue_path(),
+                paths.local_dir().join("send-id.lock"),
+            ] {
+                assert_eq!(root_for(&p), Some(root.clone()), "{}", p.display());
+            }
+
+            // An unmarked directory is not a data directory.
+            let bare = TempDir::new().unwrap();
+            assert_eq!(
+                root_for(&bare.path().join("channels").join("x.jsonl")),
+                None
+            );
         }
 
         #[test]

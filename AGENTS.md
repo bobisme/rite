@@ -354,6 +354,10 @@ the channel the trigger came from (not whichever channel was busy),
 `RITE_MESSAGE_ID` is the newest queued trigger, and `RITE_BATCH_MESSAGE_IDS` is
 chronological with that anchor last.
 
+Every hook spawn, and every push adapter, also has `RITE_DATA_DIR` set to the
+data directory that fired it, so a `rite` call from the hook or adapter works on
+that store whether or not the parent had the variable set.
+
 Two things bound it. The spawn lease is taken exactly as a message would take
 it, so a sweep can no more double-spawn than a message can; and a hook is swept
 at most once a minute, because a spawn that fails leaves its batch queued and

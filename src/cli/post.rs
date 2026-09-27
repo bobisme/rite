@@ -19,6 +19,7 @@ use ulid::Ulid;
 
 use crate::core::message::Message;
 use crate::core::post::{Draft, Effect, Planned, follow_on_effects, prepare};
+use crate::core::project::DATA_DIR_ENV_VAR;
 use crate::env::Env;
 use crate::storage::jsonl::{append_if, append_record, read_records};
 use crate::sync::auto_commit::auto_commit_after_send;
@@ -82,7 +83,7 @@ pub fn post_detached(env: &Env, draft: Draft) -> Result<Message> {
     if rest.is_empty() {
         return Ok(record);
     }
-    if let Err(error) = spawn_effects_child(&record, no_hooks) {
+    if let Err(error) = spawn_effects_child(env, &record, no_hooks) {
         // Never lose the effects outright: fall back to a thread, which runs
         // them unless the caller exits first.
         warn!(%error, "could not hand post effects to a child; running them in-process");
@@ -99,24 +100,9 @@ pub fn post_detached(env: &Env, draft: Draft) -> Result<Message> {
 /// Start `rite post-effects` for `record`, detached from the caller's
 /// terminal and process group so it survives the caller exiting or being
 /// interrupted.
-fn spawn_effects_child(record: &Message, no_hooks: bool) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
+fn spawn_effects_child(env: &Env, record: &Message, no_hooks: bool) -> Result<()> {
     let exe = std::env::current_exe().context("Failed to locate the rite binary")?;
-    let id = record.id.to_string();
-    let mut command = Command::new(exe);
-    command
-        .args(["--agent", &record.agent, "post-effects"])
-        .args(["--channel", &record.channel, "--id", &id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    if no_hooks {
-        command.arg("--no-hooks");
-    }
-    let mut child = command
+    let mut child = effects_command(env, exe, record, no_hooks)
         .spawn()
         .context("Failed to start rite post-effects")?;
     // Reap it if the caller is still around when it finishes; if the caller
@@ -125,6 +111,34 @@ fn spawn_effects_child(record: &Message, no_hooks: bool) -> Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// The `rite post-effects` command for `record`. The child is pointed at
+/// `env`'s data directory explicitly: the message is there, which need not
+/// be the directory this process's `RITE_DATA_DIR` names (bn-947g).
+fn effects_command(
+    env: &Env,
+    exe: std::path::PathBuf,
+    record: &Message,
+    no_hooks: bool,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let id = record.id.to_string();
+    let mut command = Command::new(exe);
+    command
+        .args(["--agent", &record.agent, "post-effects"])
+        .args(["--channel", &record.channel, "--id", &id])
+        .env(DATA_DIR_ENV_VAR, env.paths.data_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if no_hooks {
+        command.arg("--no-hooks");
+    }
+    command
 }
 
 /// `rite post-effects`: apply the follow-on effects of a message that is
@@ -226,4 +240,27 @@ fn refuse_known_id(env: &Env, channel: &str, id: Ulid) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Clock;
+
+    /// bn-947g: the effects child works on the `Env`'s data directory, not
+    /// whatever `RITE_DATA_DIR` the parent process has.
+    #[test]
+    fn the_effects_child_is_pointed_at_the_env_data_dir() {
+        let env = Env::new(Clock::System, "/nonexistent/rite-post-effects");
+        let record = Message::new("alice", "general", "hi", env.now());
+        let command = effects_command(&env, "rite".into(), &record, false);
+        let data_dir = command
+            .get_envs()
+            .find(|(k, _)| *k == DATA_DIR_ENV_VAR)
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            data_dir,
+            Some(std::ffi::OsStr::new("/nonexistent/rite-post-effects"))
+        );
+    }
 }

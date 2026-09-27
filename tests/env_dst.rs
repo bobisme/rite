@@ -184,6 +184,10 @@ impl World {
     }
 
     fn add_worker_hook(&self, cwd: &Path) {
+        self.add_hook(cwd, vec!["true".to_string()]);
+    }
+
+    fn add_hook(&self, cwd: &Path, command: Vec<String>) {
         hooks::add(
             &self.env,
             Some("general".to_string()),
@@ -191,7 +195,7 @@ impl World {
             None,
             cwd.to_path_buf(),
             Some("0".to_string()),
-            vec!["true".to_string()],
+            command,
             Some(HOOK_TTL as u64),
             false,
             Some(WORKER.to_string()),
@@ -447,4 +451,111 @@ fn a_claim_blocks_until_its_ttl_then_another_agent_stakes() {
     assert!(stake("bob").is_err(), "alice's claim is still held");
     world.clock.advance(Duration::seconds(1));
     stake("bob").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The Env's data directory is a real one: fenced, and inherited by children
+// (bn-947g). Before, an Env over a temp dir took no fence at all (the fence
+// root came from RITE_DATA_DIR), and a child rite used the process's store.
+// ---------------------------------------------------------------------------
+
+/// Run `op` on another thread while this thread holds the fence of `world`'s
+/// data directory exclusive: it must park on the fence, and finish once the
+/// fence is released.
+#[cfg(target_os = "linux")]
+fn waits_for_the_fence(world: &World, what: &str, op: impl FnOnce() + Send) {
+    use std::time::{Duration as StdDuration, Instant};
+
+    let fence = rite::storage::fence::exclusive_in(world.env.paths.data_dir()).unwrap();
+    assert!(fence.is_held());
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || {
+            tx.send(unsafe { libc::gettid() }).unwrap();
+            op();
+        });
+        let wchan = format!("/proc/self/task/{}/wchan", rx.recv().unwrap());
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while !std::fs::read_to_string(&wchan).is_ok_and(|w| w.contains("lock")) {
+            assert!(
+                !worker.is_finished(),
+                "{what} ran while the Env's data directory was fenced exclusive"
+            );
+            assert!(Instant::now() < deadline, "{what} never waited");
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+        assert!(!worker.is_finished());
+        drop(fence);
+        worker.join().unwrap();
+    });
+}
+
+/// A sync pull or channel rename in the Env's data directory (an exclusive
+/// fence holder) holds off a post and a stake made through that Env.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_env_data_dir_fence_holds_off_a_post_and_a_stake() {
+    let world = World::new();
+    world.add_worker_hook(world._temp.path());
+
+    waits_for_the_fence(&world, "a post", || {
+        assert_eq!(world.send("while fenced"), 1);
+    });
+    waits_for_the_fence(&world, "a stake", || {
+        claim::claim(
+            &world.env,
+            claim::ClaimOptions {
+                patterns: vec!["bone://p/bn-1".to_string()],
+                ttl: 60,
+                message: None,
+                extend: None,
+                agent: Some("alice".to_string()),
+                format: OutputFormat::Text,
+            },
+        )
+        .unwrap();
+    });
+}
+
+/// A hook's command that calls rite writes to the Env's data directory. The
+/// child's XDG data home is a scratch directory, so a child that fell back
+/// to the default store would write there, never to the user's.
+#[test]
+fn a_hook_child_writes_to_the_env_data_dir() {
+    use std::time::{Duration as StdDuration, Instant};
+
+    let world = World::new();
+    let xdg = world._temp.path().join("xdg");
+    world.add_hook(
+        world._temp.path(),
+        vec![
+            "env".to_string(),
+            format!("XDG_DATA_HOME={}", xdg.display()),
+            env!("CARGO_BIN_EXE_rite").to_string(),
+            "--agent".to_string(),
+            WORKER.to_string(),
+            "send".to_string(),
+            "replies".to_string(),
+            "from the hook".to_string(),
+        ],
+    );
+    assert_eq!(world.send("wake up"), 1);
+
+    let replies = world.env.paths.channel_path("replies");
+    let deadline = Instant::now() + StdDuration::from_secs(30);
+    loop {
+        let got: Vec<rite::Message> = read_records(&replies).unwrap_or_default();
+        if got.iter().any(|m| m.body == "from the hook") {
+            break;
+        }
+        assert!(
+            !xdg.join("rite").exists(),
+            "the hook's rite wrote to the default data dir, not the Env's"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the hook's reply never reached the Env's data dir"
+        );
+        std::thread::sleep(StdDuration::from_millis(20));
+    }
 }

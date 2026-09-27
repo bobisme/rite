@@ -1467,6 +1467,10 @@ fn spawn_hook(
         .env("RITE_MESSAGE_ID", message_id)
         .env("RITE_AGENT", command_agent)
         .env("RITE_HOOK_ID", &hook.id)
+        // The Env's data directory, so a hook command that calls rite works
+        // on the store that fired it, even when that is not this process's
+        // `RITE_DATA_DIR` (bn-947g).
+        .env(crate::core::project::DATA_DIR_ENV_VAR, env.paths.data_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

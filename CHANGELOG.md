@@ -79,6 +79,16 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Changed
 
+- **Hook commands and push adapters always see `RITE_DATA_DIR`** (bn-947g).
+  It is set to the data directory that fired them. Before, a hook saw it
+  only if the parent had it set, and a push adapter (whose environment is
+  cleared) never saw `XDG_DATA_HOME`, so an adapter calling `rite` under a
+  custom `XDG_DATA_HOME` used the wrong store. `rite ui`'s detached
+  `post-effects` child gets it too. The storage fence now finds its data
+  directory from the path it guards (the nearest ancestor holding
+  `.rite.lock`, which every command now creates at startup), falling back
+  to `RITE_DATA_DIR` as before; nothing that was fenced stops being fenced.
+
 - **`rite claims check --format json` read errors use the error object**
   (bn-bgb0). On exit 2 the `error` field was a string; it is now
   `{"kind": "damaged_log"|"io", "message", "exit_code": 2}`. `path` and

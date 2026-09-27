@@ -60,6 +60,7 @@ use crate::core::claim::{ClaimEvent, FileClaim};
 use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::Message;
+use crate::core::project::DATA_DIR_ENV_VAR;
 use crate::core::session::{AdapterTable, builtin_adapters, host_pid};
 use crate::core::session::{
     SessionKind, SessionRecord, active_for_agent, fold, occupancy_pattern, reserved_for_agent,
@@ -1952,12 +1953,33 @@ fn spawn_push(
     route: &str,
     session: &str,
 ) -> std::result::Result<PushChild, PushError> {
+    let Some((program, _)) = args.split_first() else {
+        return Err(PushError::failed("empty push command"));
+    };
+    let mut cmd = push_command(env, args, msg, channel, reply_target, route, session);
+    let child = cmd
+        .spawn()
+        .map_err(|e| PushError::failed(format!("could not run {}: {}", program, e)))?;
+    Ok(PushChild {
+        child,
+        program: program.to_string(),
+    })
+}
+
+/// The command [`spawn_push`] runs for a non-empty `args`.
+fn push_command(
+    env: &Env,
+    args: &[String],
+    msg: &Message,
+    channel: &str,
+    reply_target: &str,
+    route: &str,
+    session: &str,
+) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let Some((program, rest)) = args.split_first() else {
-        return Err(PushError::failed("empty push command"));
-    };
+    let (program, rest) = args.split_first().expect("a non-empty push command");
     let mut cmd = Command::new(program);
     cmd.args(rest)
         .env_clear()
@@ -1977,19 +1999,14 @@ fn spawn_push(
             cmd.env(key, v);
         }
     }
-    if let Ok(dir) = std::env::var("RITE_DATA_DIR") {
-        cmd.env("RITE_DATA_DIR", dir);
-    }
+    // The Env's data directory, not the process's: an adapter that calls
+    // back into rite (to reply, to renew) must land where this delivery
+    // decided (bn-947g). Always set, so an adapter also finds the store when
+    // the parent used the XDG default.
+    cmd.env(DATA_DIR_ENV_VAR, env.paths.data_dir());
     let _ = std::fs::create_dir_all(env.paths.local_dir());
     cmd.current_dir(env.paths.local_dir());
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| PushError::failed(format!("could not run {}: {}", program, e)))?;
-    Ok(PushChild {
-        child,
-        program: program.to_string(),
-    })
+    cmd
 }
 
 /// A spawned adapter, handed from [`spawn_push`] (under the claims lock) to
@@ -2177,5 +2194,34 @@ mod legacy_differential {
             candidates.sort();
             prop_assert_eq!(holders, candidates);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Clock;
+
+    /// bn-947g: a push adapter is pointed at the `Env`'s data directory, not
+    /// at whatever `RITE_DATA_DIR` the parent process has (or lacks).
+    #[test]
+    fn a_push_adapter_is_pointed_at_the_env_data_dir() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let env = Env::new(Clock::System, temp.path().join("data"));
+        let msg = Message::new("alice", "general", "hi", env.now());
+        let command = push_command(
+            &env,
+            &["true".to_string()],
+            &msg,
+            "general",
+            "general",
+            "channel",
+            "sid",
+        );
+        let data_dir = command
+            .get_envs()
+            .find(|(k, _)| *k == DATA_DIR_ENV_VAR)
+            .and_then(|(_, v)| v);
+        assert_eq!(data_dir, Some(temp.path().join("data").as_os_str()));
     }
 }

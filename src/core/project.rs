@@ -146,6 +146,7 @@ impl Paths {
     /// Creates:
     /// - Data directory (with restricted permissions: 0700 on Unix)
     /// - Channels subdirectory
+    /// - The data-directory fence file (`storage::fence`)
     ///
     /// # Security
     /// The data directory is created with restrictive permissions (owner-only)
@@ -169,6 +170,11 @@ impl Paths {
         let channels = self.channels_dir();
         fs::create_dir_all(&channels)
             .with_context(|| format!("Failed to create channels dir: {}", channels.display()))?;
+
+        // The fence file marks this as a data directory, so storage calls on
+        // paths inside it take its fence even when it is not the process's
+        // `RITE_DATA_DIR` (see `storage::fence::root_for`).
+        crate::storage::fence::mark(&dir)?;
         Ok(dir)
     }
 

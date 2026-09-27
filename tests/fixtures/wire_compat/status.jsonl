@@ -1,0 +1,2 @@
+{"ts":"2025-01-01T00:00:00Z","agent":"agent-a","message":"heads down","expires_at":"2025-01-01T01:00:00Z","active":true}
+{"ts":"2025-01-01T00:05:00Z","agent":"agent-a","message":"","expires_at":"2025-01-01T00:05:00Z","active":false}

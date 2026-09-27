@@ -423,6 +423,9 @@ pub fn list(owner: Option<&str>, format: OutputFormat) -> Result<()> {
                         HookCondition::MentionReceived { agent } => {
                             println!("    if-mention-received: @{}", agent);
                         }
+                        HookCondition::Unknown(_) => {
+                            println!("    if: <condition from a newer rite>");
+                        }
                     }
                     if let Some(ref owner) = h.claim_owner {
                         println!("    claim-owner: {}", owner);
@@ -441,6 +444,7 @@ pub fn list(owner: Option<&str>, format: OutputFormat) -> Result<()> {
                 let event = match &h.condition {
                     HookCondition::ClaimAvailable { .. } => "claim-available",
                     HookCondition::MentionReceived { .. } => "mention",
+                    HookCondition::Unknown(_) => "unknown",
                 };
                 let command_str = shell_display(&h.command);
                 let desc_str = h.description.as_deref().unwrap_or("");
@@ -1507,7 +1511,9 @@ fn sweep_candidates<'a>(
 fn implied_mentions(hook: &Hook) -> Vec<String> {
     match &hook.condition {
         HookCondition::MentionReceived { agent } => vec![agent.clone()],
-        HookCondition::ClaimAvailable { .. } => Vec::new(),
+        // A condition from a newer rite never queues on a mention this build
+        // recognizes — it can't fire here anyway (`evaluate_condition`).
+        HookCondition::ClaimAvailable { .. } | HookCondition::Unknown(_) => Vec::new(),
     }
 }
 
@@ -1808,6 +1814,11 @@ fn record_firing(
 }
 
 /// Outcome of a hook's condition and claim acquisition.
+///
+/// One evaluation per hook per firing, never stored in a collection, so the
+/// size gap between `Ready` and the other variants (widened by `FileClaim`
+/// growing a catch-all for bn-3bv2) costs nothing worth boxing around.
+#[allow(clippy::large_enum_variant)]
 enum HookGate {
     /// Fire, holding these claims.
     Ready {
@@ -1849,7 +1860,11 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
                         },
                     }
                 }
-                Some(ClaimRelease::OnExit) => {
+                // A release strategy this build has never heard of is treated
+                // like `OnExit`: stake with the same sentinel TTL and never
+                // attempt a release mechanism we cannot interpret. See
+                // `ClaimRelease::Unknown`'s docs.
+                Some(ClaimRelease::OnExit) | Some(ClaimRelease::Unknown(_)) => {
                     // Large sentinel TTL; released explicitly after the command exits
                     match stake_hook_claim(pattern, claim_agent, 86400) {
                         Some(claim) => HookGate::Ready {
@@ -1900,7 +1915,9 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
             let claim_agent = hook.claim_owner.as_deref().unwrap_or(agent);
             let (ttl, reported_ttl) = match release {
                 ClaimRelease::Ttl { secs } => (*secs, Some(*secs)),
-                ClaimRelease::OnExit => (86400, None),
+                // See the `Some(ClaimRelease::OnExit) | Some(ClaimRelease::Unknown(_))`
+                // arm above: same conservative fallback.
+                ClaimRelease::OnExit | ClaimRelease::Unknown(_) => (86400, None),
             };
 
             match stake_hook_claim(pattern, claim_agent, ttl) {
@@ -1915,6 +1932,11 @@ fn evaluate_gate(hook: &Hook, agent: &str, mentions: &[String]) -> HookGate {
                 },
             }
         }
+        // A condition kind this build does not recognize is never satisfied:
+        // executing a command on a condition we cannot interpret is the
+        // riskier failure mode, unlike claims/sessions where the
+        // conservative choice is to treat the unknown case as still held.
+        HookCondition::Unknown(_) => HookGate::ConditionFailed,
     }
 }
 
@@ -1923,6 +1945,8 @@ fn evaluate_condition(condition: &HookCondition, mentions: &[String]) -> Result<
     match condition {
         HookCondition::ClaimAvailable { pattern } => is_claim_available(pattern),
         HookCondition::MentionReceived { agent } => Ok(mentions.iter().any(|m| m == agent)),
+        // Never satisfied — see `evaluate_gate`'s `HookCondition::Unknown` arm.
+        HookCondition::Unknown(_) => Ok(false),
     }
 }
 
@@ -2331,6 +2355,19 @@ mod tests {
         let result = is_claim_available("agent://nonexistent-test-pattern-12345");
         assert!(result.is_ok());
         assert!(result.unwrap());
+    }
+
+    /// A condition kind this build does not recognize (`HookCondition::Unknown`)
+    /// must never be satisfied — the conservative direction for a hook,
+    /// which executes a command, in contrast to claims/sessions where the
+    /// conservative direction is "still held". See `HookCondition`'s docs.
+    #[test]
+    fn test_unknown_condition_never_satisfied() {
+        let unknown = HookCondition::Unknown(serde_json::json!({"type": "time_of_day"}));
+        assert!(!evaluate_condition(&unknown, &[]).unwrap());
+
+        // True regardless of what the mentions list contains.
+        assert!(!evaluate_condition(&unknown, &["anyone".to_string()]).unwrap());
     }
 
     #[test]

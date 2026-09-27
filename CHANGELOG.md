@@ -95,6 +95,22 @@ All notable changes to this project are documented here. This project adheres to
   ignored by the `*.lock` rule that `sync init` writes. With an older
   binary still running, that binary does not take the fence.
 
+- **A record from a newer rite no longer poisons `claims.jsonl`,
+  `hooks.jsonl`, or `local/sessions.jsonl` for an older one** (bn-3bv2).
+  `FileClaim` and `local/sessions.jsonl`'s `SessionRecord` now carry the same
+  unknown-field catch-all `Hook` already had (bn-14o5), so `claims
+  release|extend|refresh`, hook admission and `rite sessions attach
+  --replace`/`detach` no longer drop a field they don't recognize when they
+  rewrite a record. `ClaimEvent`, `HookCondition` and `ClaimRelease` now
+  tolerate an unrecognized variant the way `SessionEvent`/`SessionKind`
+  already did, instead of failing to parse the whole record. Two behaviour
+  changes follow: a claim whose latest event this build cannot read is now
+  treated as **held** (previously the unreadable record made the whole
+  claims log read as damaged, and since claims decisions fail closed on
+  damage — bn-14u3 — that refused every claim operation, not just the one
+  claim); and a hook with a condition or claim-release kind this build does
+  not recognize now reads and keeps firing on its other hooks, with the
+  unrecognized condition simply never satisfied.
 - **State files are written atomically, never truncated in place.**
   `state.json`, each agent's `state.json`, and the Telegram bridge config
   used to be rewritten by truncating the open file and writing the new

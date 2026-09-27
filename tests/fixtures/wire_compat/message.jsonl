@@ -1,0 +1,4 @@
+{"ts":"2025-01-01T00:00:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5F21","agent":"agent-a","channel":"general","body":"hello"}
+{"ts":"2025-01-01T00:01:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5F22","agent":"agent-b","channel":"general","body":"reply","reply_to":"01ARZ3NDEKTSV4RRFFQ69G5F21","labels":["bug"],"attachments":[{"name":"f","type":"file","path":"src/x.rs"}]}
+{"ts":"2025-01-01T00:02:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5F23","agent":"agent-c","channel":"general","body":"future","meta":{"type":"reaction","emoji":"+1"}}
+{"ts":"2025-01-01T00:03:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5F24","agent":"agent-d","channel":"general","body":"clip","attachments":[{"name":"clip","type":"video","stream_id":"abc"}]}

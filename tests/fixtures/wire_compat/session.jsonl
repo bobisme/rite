@@ -1,0 +1,4 @@
+{"ts":"2025-01-01T00:00:00Z","attachment_id":"01ARZ3NDEKTSV4RRFFQ69G5F11","agent":"agent-a","harness":"claude","session":"sess-1","kind":"push","event":"attaching","claim_id":"01ARZ3NDEKTSV4RRFFQ69G5F12"}
+{"ts":"2025-01-01T00:01:00Z","attachment_id":"01ARZ3NDEKTSV4RRFFQ69G5F11","agent":"agent-a","harness":"claude","session":"sess-1","kind":"push","event":"attached","claim_id":"01ARZ3NDEKTSV4RRFFQ69G5F12","steer_mode":"inject"}
+{"ts":"2025-01-01T00:02:00Z","attachment_id":"01ARZ3NDEKTSV4RRFFQ69G5F13","agent":"agent-b","harness":"codex","session":"sess-2","kind":"teleport","event":"attached"}
+{"ts":"2025-01-01T00:03:00Z","attachment_id":"01ARZ3NDEKTSV4RRFFQ69G5F14","agent":"agent-c","harness":"codex","session":"sess-3","kind":"pull","event":"suspended"}

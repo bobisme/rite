@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use ulid::Ulid;
 
+use crate::core::wire::{self, ForwardCompatible};
+
 /// Fields a build did not recognise, kept verbatim so a rewrite re-emits them.
 ///
 /// `hooks.jsonl` and `hook-queue.jsonl` are append-only with
@@ -272,23 +274,116 @@ pub struct Hook {
 }
 
 /// How to release the claim acquired when a hook fires.
+///
+/// Lives inside `Hook::claim_release`, so `Hook::extra`'s top-level catch-all
+/// does not cover a variant this build has never heard of — the field itself
+/// is required to parse before flatten ever gets a look. Same
+/// forward-compatibility contract as `crate::core::message::AttachmentContent`:
+/// an unrecognized `type` becomes [`ClaimRelease::Unknown`] rather than
+/// failing the whole hook's read; a recognized `type` with a broken body is
+/// corruption and still fails loudly (see `crate::core::wire`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum ClaimRelease {
     /// Hold claim for a fixed duration (seconds).
     Ttl { secs: u64 },
     /// Release claim when the spawned command exits.
     OnExit,
+    /// A release strategy written by a newer rite, kept verbatim. Callers
+    /// that stake a claim for a hook carrying this treat it like `OnExit`
+    /// with the same sentinel TTL: conservative in the direction of holding
+    /// the claim longer, never in attempting a release mechanism this build
+    /// does not understand. See `crate::cli::hooks::evaluate_gate`.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
+}
+
+impl ForwardCompatible for ClaimRelease {
+    const WIRE_NAME: &'static str = "claim release";
+    const KNOWN_TAGS: &'static [&'static str] = &["ttl", "on_exit"];
+
+    fn tag(value: &serde_json::Value) -> Option<&str> {
+        wire::internal_tag(value, "type")
+    }
+
+    fn parse_known(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
+        ClaimRelease::deserialize(value)
+    }
+
+    fn unknown(value: serde_json::Value) -> Self {
+        ClaimRelease::Unknown(value)
+    }
+
+    fn is_unknown(&self) -> bool {
+        matches!(self, ClaimRelease::Unknown(_))
+    }
+}
+
+impl Serialize for ClaimRelease {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ClaimRelease::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClaimRelease {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        wire::deserialize(deserializer)
+    }
 }
 
 /// Condition that must be met for a hook to fire.
+///
+/// Same forward-compatibility contract as [`ClaimRelease`]: an unrecognized
+/// `type` becomes [`HookCondition::Unknown`] instead of failing the hook's
+/// read. Callers that decide whether a hook fires
+/// (`crate::cli::hooks::evaluate_gate`, `evaluate_condition`) treat an unknown
+/// condition as never satisfied — the conservative choice for something that
+/// executes a command, in contrast to claims and sessions, where the
+/// conservative choice is to treat the unknown case as still held/reserved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum HookCondition {
     /// Fire when no active claim holds the given pattern.
     ClaimAvailable { pattern: String },
     /// Fire when a message contains a specific @mention.
     MentionReceived { agent: String },
+    /// A condition kind written by a newer rite, kept verbatim. Never
+    /// satisfied by this build — see the type docs.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
+}
+
+impl ForwardCompatible for HookCondition {
+    const WIRE_NAME: &'static str = "hook condition";
+    const KNOWN_TAGS: &'static [&'static str] = &["claim_available", "mention_received"];
+
+    fn tag(value: &serde_json::Value) -> Option<&str> {
+        wire::internal_tag(value, "type")
+    }
+
+    fn parse_known(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
+        HookCondition::deserialize(value)
+    }
+
+    fn unknown(value: serde_json::Value) -> Self {
+        HookCondition::Unknown(value)
+    }
+
+    fn is_unknown(&self) -> bool {
+        matches!(self, HookCondition::Unknown(_))
+    }
+}
+
+impl Serialize for HookCondition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        HookCondition::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HookCondition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        wire::deserialize(deserializer)
+    }
 }
 
 /// Audit record for a hook evaluation.
@@ -505,6 +600,112 @@ mod tests {
         assert!(json.contains("\"type\":\"on_exit\""));
         let parsed: ClaimRelease = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, ClaimRelease::OnExit));
+    }
+
+    /// A release strategy added by a newer rite must parse into `Unknown`
+    /// and round-trip verbatim rather than failing the whole hook's read.
+    #[test]
+    fn test_unknown_claim_release_round_trips() {
+        let future = r#"{"type":"pause_until","until":"2026-06-01T00:00:00Z"}"#;
+        let release: ClaimRelease =
+            serde_json::from_str(future).expect("unknown release type must not fail parsing");
+        assert!(matches!(release, ClaimRelease::Unknown(_)));
+        assert_eq!(
+            serde_json::to_value(&release).unwrap(),
+            serde_json::from_str::<serde_json::Value>(future).unwrap()
+        );
+    }
+
+    /// A `type` this build knows, carrying a body it cannot read, is
+    /// corruption and must not degrade to `Unknown`.
+    #[test]
+    fn test_corrupt_known_claim_release_is_an_error() {
+        // `ttl` is known but `secs` is missing.
+        assert!(serde_json::from_str::<ClaimRelease>(r#"{"type":"ttl"}"#).is_err());
+        // The same shape with an unrecognized type stays benign.
+        assert!(matches!(
+            serde_json::from_str::<ClaimRelease>(r#"{"type":"pause_until"}"#).unwrap(),
+            ClaimRelease::Unknown(_)
+        ));
+    }
+
+    /// A condition type added by a newer rite must parse into `Unknown` and
+    /// round-trip verbatim, and a hook that carries one must still read.
+    #[test]
+    fn test_unknown_hook_condition_round_trips() {
+        let future = r#"{"type":"time_of_day","from":"09:00","to":"17:00"}"#;
+        let condition: HookCondition =
+            serde_json::from_str(future).expect("unknown condition type must not fail parsing");
+        assert!(matches!(condition, HookCondition::Unknown(_)));
+        assert_eq!(
+            serde_json::to_value(&condition).unwrap(),
+            serde_json::from_str::<serde_json::Value>(future).unwrap()
+        );
+
+        let json = format!(
+            r#"{{"id":"hk-fut2","channel":"test","condition":{future},"command":["echo"],"cwd":"/tmp","cooldown_secs":30,"created_at":"2025-01-01T00:00:00Z","active":true}}"#
+        );
+        let hook: Hook = serde_json::from_str(&json)
+            .expect("an unknown condition must not fail the hook's read");
+        assert!(matches!(hook.condition, HookCondition::Unknown(_)));
+    }
+
+    #[test]
+    fn test_corrupt_known_hook_condition_is_an_error() {
+        // `claim_available` is known but `pattern` is missing.
+        assert!(serde_json::from_str::<HookCondition>(r#"{"type":"claim_available"}"#).is_err());
+        assert!(matches!(
+            serde_json::from_str::<HookCondition>(r#"{"type":"time_of_day"}"#).unwrap(),
+            HookCondition::Unknown(_)
+        ));
+    }
+
+    /// Guard against `KNOWN_TAGS` drifting away from the variants for both
+    /// enums. Exhaustive matches fail to compile until a new variant is
+    /// listed here too.
+    #[test]
+    fn test_hook_condition_and_claim_release_known_tags_match_variants() {
+        fn condition_tag(c: &HookCondition) -> Option<&'static str> {
+            match c {
+                HookCondition::ClaimAvailable { .. } => Some("claim_available"),
+                HookCondition::MentionReceived { .. } => Some("mention_received"),
+                HookCondition::Unknown(_) => None,
+            }
+        }
+        fn release_tag(r: &ClaimRelease) -> Option<&'static str> {
+            match r {
+                ClaimRelease::Ttl { .. } => Some("ttl"),
+                ClaimRelease::OnExit => Some("on_exit"),
+                ClaimRelease::Unknown(_) => None,
+            }
+        }
+
+        let conditions = [
+            HookCondition::ClaimAvailable {
+                pattern: "a".to_string(),
+            },
+            HookCondition::MentionReceived {
+                agent: "a".to_string(),
+            },
+        ];
+        assert_eq!(conditions.len(), HookCondition::KNOWN_TAGS.len());
+        for c in &conditions {
+            let tag = condition_tag(c).unwrap();
+            assert!(HookCondition::KNOWN_TAGS.contains(&tag));
+            let value = serde_json::to_value(c).unwrap();
+            assert_eq!(HookCondition::tag(&value), Some(tag));
+            assert!(!HookCondition::parse_known(&value).unwrap().is_unknown());
+        }
+
+        let releases = [ClaimRelease::Ttl { secs: 1 }, ClaimRelease::OnExit];
+        assert_eq!(releases.len(), ClaimRelease::KNOWN_TAGS.len());
+        for r in &releases {
+            let tag = release_tag(r).unwrap();
+            assert!(ClaimRelease::KNOWN_TAGS.contains(&tag));
+            let value = serde_json::to_value(r).unwrap();
+            assert_eq!(ClaimRelease::tag(&value), Some(tag));
+            assert!(!ClaimRelease::parse_known(&value).unwrap().is_unknown());
+        }
     }
 
     fn lease_hook(lease: Option<SpawnLease>) -> Hook {
@@ -809,9 +1010,7 @@ mod tests {
             HookCondition::ClaimAvailable { pattern } => {
                 assert_eq!(pattern, "agent://test");
             }
-            HookCondition::MentionReceived { .. } => {
-                panic!("Expected ClaimAvailable, got MentionReceived");
-            }
+            other => panic!("Expected ClaimAvailable, got {other:?}"),
         }
     }
 
@@ -828,9 +1027,7 @@ mod tests {
             HookCondition::MentionReceived { agent } => {
                 assert_eq!(agent, "security-reviewer");
             }
-            HookCondition::ClaimAvailable { .. } => {
-                panic!("Expected MentionReceived, got ClaimAvailable");
-            }
+            other => panic!("Expected MentionReceived, got {other:?}"),
         }
     }
 

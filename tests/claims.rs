@@ -458,6 +458,48 @@ fn test_check_fails_closed_on_a_damaged_claims_record() {
     );
 }
 
+/// bn-3bv2: a `ClaimEvent` this build has never heard of must not read as
+/// damage the way the record above does. Before the fix, an unrecognized
+/// event tag failed the parse of the *whole* record — and since bn-14u3
+/// makes claims decisions fail closed on any unreadable line, one new event
+/// variant from a newer rite would have refused every claim operation on an
+/// older binary. It must instead parse (as `ClaimEvent::Unknown`) and, since
+/// the newer semantics behind it are unknown, the claim is treated as held
+/// regardless of what `active`/`expires_at` on that same record say.
+#[test]
+fn test_unknown_claim_event_is_held_not_damaged() {
+    let mut project = TestProject::with_name("claim-unknown-event");
+    let checker = project.agent("Checker");
+
+    // Written as a newer rite might: an event kind this build does not
+    // know and `active: false` — the flag an older build would (wrongly)
+    // trust if it fell open instead. It has not expired yet.
+    append_raw_claims_line(
+        &project,
+        r#"{"ts":"2026-01-01T00:00:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","agent":"future-agent","patterns":["agent://future-agent"],"expires_at":"2099-01-01T00:00:00Z","active":false,"event":"suspended"}"#,
+    );
+
+    let output = checker.run(&["claims", "check", "agent://future-agent"]);
+
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "an unrecognized event must not read as a damaged record: {}",
+        output.stderr_str()
+    );
+    output.assert_failure(); // exit 1: a conflict, because the claim is held.
+    assert!(
+        output.stdout_contains("has conflicts") || output.stdout_contains("future-agent"),
+        "a claim whose latest event is unrecognized must be reported as held: {}",
+        output.stdout_str()
+    );
+    assert!(
+        !output.stdout_contains("is safe to edit"),
+        "must not report the pattern safe while its latest event is unrecognized: {}",
+        output.stdout_str()
+    );
+}
+
 // bn-mdm4: since bn-2tsg a directory is stored with a trailing `/` only once
 // it exists on disk, so the same claim can be recorded with or without one
 // depending on when it was staked. `release` must match its own claim either

@@ -1,0 +1,2 @@
+{"ts":"2025-01-01T00:00:00Z","hook_id":"hk-abc","channel":"general","message_id":"01ABC","condition_result":true,"executed":true}
+{"ts":"2025-01-01T00:01:00Z","hook_id":"hk-abc","channel":"general","message_id":"01ABD","condition_result":false,"executed":false,"reason":"cooldown"}

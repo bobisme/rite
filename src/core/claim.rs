@@ -1,6 +1,10 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ulid::Ulid;
+
+use crate::core::hook::UnknownFields;
+use crate::core::wire::{self, ForwardCompatible};
 
 /// A claim on files/patterns for editing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +41,16 @@ pub struct FileClaim {
     /// checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+
+    /// Claim fields this build does not know, preserved across every rewrite
+    /// of the record (`release`, `extend`, `expire`, and the session re-tag
+    /// in `rite sessions attach --replace`). See [`UnknownFields`] and
+    /// `crate::core::hook`, whose `Hook::extra` this mirrors.
+    ///
+    /// Keep this field last, and add new named fields *above* it, so a claim
+    /// with nothing unknown still serializes exactly as it did before.
+    #[serde(flatten)]
+    pub extra: UnknownFields,
 }
 
 impl FileClaim {
@@ -63,6 +77,7 @@ impl FileClaim {
             event: ClaimEvent::Created,
             message,
             owner: None,
+            extra: UnknownFields::new(),
         }
     }
 
@@ -84,6 +99,7 @@ impl FileClaim {
             event: ClaimEvent::Released,
             message: self.message.clone(),
             owner: self.owner.clone(),
+            extra: self.extra.clone(),
         }
     }
 
@@ -99,6 +115,7 @@ impl FileClaim {
             event: ClaimEvent::Expired,
             message: self.message.clone(),
             owner: self.owner.clone(),
+            extra: self.extra.clone(),
         }
     }
 
@@ -115,17 +132,65 @@ impl FileClaim {
             event: ClaimEvent::Extended,
             message: self.message.clone(),
             owner: self.owner.clone(),
+            extra: self.extra.clone(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+/// Why a [`FileClaim`] record was written.
+///
+/// Same forward-compatibility contract as `crate::core::session::SessionEvent`:
+/// an event kind this build does not recognize becomes [`ClaimEvent::Unknown`]
+/// rather than failing the read of the whole claims log. Before this, an
+/// unrecognized event failed the parse of the *whole record* — and since
+/// bn-14u3 made claims decisions fail closed on any unreadable line, one new
+/// `ClaimEvent` variant from a newer rite would stop every claim operation
+/// (`claims stake|check|release|refresh`, hook admission, `rite sessions`) on
+/// an older binary. See [`crate::core::claims::is_active`] for how a claim
+/// whose latest record carries `Unknown` is treated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case", remote = "Self")]
 pub enum ClaimEvent {
     Created,
     Released,
     Expired,
     Extended,
+    /// An event kind written by a newer rite, kept verbatim.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+impl ForwardCompatible for ClaimEvent {
+    const WIRE_NAME: &'static str = "claim event";
+    const KNOWN_TAGS: &'static [&'static str] = &["created", "released", "expired", "extended"];
+
+    fn tag(value: &Value) -> Option<&str> {
+        wire::external_tag(value)
+    }
+
+    fn parse_known(value: &Value) -> Result<Self, serde_json::Error> {
+        ClaimEvent::deserialize(value)
+    }
+
+    fn unknown(value: Value) -> Self {
+        ClaimEvent::Unknown(value)
+    }
+
+    fn is_unknown(&self) -> bool {
+        matches!(self, ClaimEvent::Unknown(_))
+    }
+}
+
+impl Serialize for ClaimEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ClaimEvent::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClaimEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        wire::deserialize(deserializer)
+    }
 }
 
 /// Represents a conflict between claims.
@@ -176,5 +241,104 @@ mod tests {
 
         assert!(is_expired(&claim, now));
         assert!(!is_active(&claim, now));
+    }
+
+    /// A field this build has never heard of must survive `release`,
+    /// `extend`, and `expire` — the same guarantee `Hook::extra` gives a
+    /// firing's rewrite (bn-14o5), now for the record every claim mutation
+    /// rewrites.
+    #[test]
+    fn test_unknown_field_survives_every_rewrite() {
+        let json = r#"{"ts":"2026-01-01T00:00:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","agent":"a","patterns":["src/**"],"expires_at":"2026-01-01T01:00:00Z","active":true,"event":"created","priority":"high"}"#;
+        let claim: FileClaim =
+            serde_json::from_str(json).expect("unknown field must not fail the parse");
+        assert_eq!(claim.extra.get("priority").unwrap(), "high");
+
+        for rewritten in [claim.release(), claim.expire(), claim.extend(60)] {
+            let value: Value = serde_json::to_value(&rewritten).unwrap();
+            assert_eq!(
+                value["priority"], "high",
+                "an unknown field must survive the rewrite: {value}"
+            );
+            assert!(
+                value.get("extra").is_none(),
+                "the catch-all must flatten, never appear as a key: {value}"
+            );
+        }
+    }
+
+    /// An event kind added by a newer rite must parse into `Unknown` and
+    /// round-trip verbatim instead of failing the whole record's read — the
+    /// bn-14u3 interaction this bone exists to close.
+    #[test]
+    fn test_unknown_claim_event_round_trips() {
+        let json = r#"{"ts":"2026-01-01T00:00:00Z","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","agent":"a","patterns":["src/**"],"expires_at":"2026-01-01T01:00:00Z","active":false,"event":"suspended"}"#;
+        let claim: FileClaim =
+            serde_json::from_str(json).expect("unknown event must not fail parsing");
+        assert!(matches!(claim.event, ClaimEvent::Unknown(_)));
+
+        assert_eq!(
+            serde_json::to_value(&claim).unwrap(),
+            serde_json::from_str::<Value>(json).unwrap()
+        );
+
+        let known: ClaimEvent = serde_json::from_str(r#""created""#).unwrap();
+        assert!(matches!(known, ClaimEvent::Created));
+    }
+
+    /// A recognized event kind with a damaged body is corruption, not a
+    /// future format, and must fail the parse rather than degrading to
+    /// `Unknown` — the same distinction `SessionEvent`/`AgentEvent` draw.
+    #[test]
+    fn test_corrupt_known_claim_event_is_an_error() {
+        // "created" carries no payload, so the shape it can be damaged into is
+        // a struct-style variant with the same name; use an object form.
+        let error = serde_json::from_str::<ClaimEvent>(r#"{"created":{}}"#)
+            .expect_err("a damaged known variant must not deserialize");
+        assert!(error.to_string().contains("corrupt"), "{}", error);
+
+        // The identical shape with an unrecognized kind stays benign.
+        assert!(matches!(
+            serde_json::from_str::<ClaimEvent>(r#"{"suspended":{}}"#).unwrap(),
+            ClaimEvent::Unknown(_)
+        ));
+    }
+
+    /// Guard against `KNOWN_TAGS` drifting away from the variants. The match
+    /// is exhaustive, so adding a variant fails to compile until it is
+    /// listed here too.
+    #[test]
+    fn test_claim_event_known_tags_match_variants() {
+        fn tag_of(event: &ClaimEvent) -> Option<&'static str> {
+            match event {
+                ClaimEvent::Created => Some("created"),
+                ClaimEvent::Released => Some("released"),
+                ClaimEvent::Expired => Some("expired"),
+                ClaimEvent::Extended => Some("extended"),
+                ClaimEvent::Unknown(_) => None,
+            }
+        }
+
+        let samples = [
+            ClaimEvent::Created,
+            ClaimEvent::Released,
+            ClaimEvent::Expired,
+            ClaimEvent::Extended,
+        ];
+        assert_eq!(samples.len(), ClaimEvent::KNOWN_TAGS.len());
+
+        for sample in &samples {
+            let tag = tag_of(sample).expect("samples are known variants");
+            assert!(
+                ClaimEvent::KNOWN_TAGS.contains(&tag),
+                "missing tag: {}",
+                tag
+            );
+
+            let value = serde_json::to_value(sample).unwrap();
+            assert_eq!(ClaimEvent::tag(&value), Some(tag));
+            let parsed: ClaimEvent = serde_json::from_value(value).unwrap();
+            assert!(!parsed.is_unknown(), "{} fell into the fallback", tag);
+        }
     }
 }

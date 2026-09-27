@@ -254,9 +254,11 @@ fn test_cooldown_only_hook_is_unchanged_after_a_fire_except_last_fired() {
 /// descriptions and command arguments are stable synthetic stand-ins, and only
 /// the structure, arity and JSON types are real.
 ///
-/// The last two records are synthetic rather than historical: a lease-bearing
-/// hook, and a record as a *newer* rite would write it, carrying fields this
-/// build has never heard of.
+/// The last four records are synthetic rather than historical: a lease-bearing
+/// hook, a record as a *newer* rite would write it (carrying fields this
+/// build has never heard of), and one each with a `condition` and a
+/// `claim_release` type this build does not recognize (bn-3bv2) —
+/// `HookCondition::Unknown` and `ClaimRelease::Unknown`.
 fn fixture_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks_compat.jsonl")
 }
@@ -351,6 +353,14 @@ fn test_hook_records_round_trip_without_loss() {
     assert!(
         has(&|r| r.get("steer_mode").is_some()),
         "the corpus must keep a record written by a newer rite"
+    );
+    assert!(
+        has(&|r| r["condition"]["type"] == "time_of_day"),
+        "the corpus must keep a condition type this build does not recognize"
+    );
+    assert!(
+        has(&|r| r["claim_release"]["type"] == "pause_until"),
+        "the corpus must keep a claim_release type this build does not recognize"
     );
 
     let unique_key_sets: std::collections::HashSet<Vec<&String>> = records

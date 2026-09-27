@@ -22,7 +22,7 @@
 //! Expiry is applied by the queries, each of which takes `now` as a
 //! parameter. Nothing in this module reads the clock.
 //!
-//! # Held: one expiry boundary
+//! # Held: one expiry boundary, plus one unconditional case
 //!
 //! A claim is *held* at `now` when its latest record is `active` and
 //! `expires_at > now` ([`is_active`]). At `expires_at == now` it has expired.
@@ -32,6 +32,19 @@
 //! model (`tests/session_model.rs`) are proved against, so it is the one
 //! kept. `active` stays `true` on an expired record: expiry is decided by the
 //! clock, not by a record.
+//!
+//! One exception overrides `active`: a claim whose latest record carries a
+//! [`ClaimEvent::Unknown`] is held until its `expires_at`, whatever `active`
+//! says. The event was written by a newer rite; this build cannot tell what
+//! it means, and `active` is exactly the flag a newer semantics might use
+//! differently (an event that means "suspended, resume later" could ship
+//! with `active: false`). Treating it as authoritative risks reporting a
+//! still-live claim as free — the reasoning `crate::core::session` applies
+//! to an unknown latest session event. The TTL still bounds it: every claim
+//! record carries `expires_at`, and ignoring it too would let one record
+//! from a newer build lock a pattern for every older build forever, with no
+//! way back short of editing the log. A bounded hold is the conservative
+//! choice that cannot become a permanent outage.
 //!
 //! # Owner: once bound, only replaced, never erased
 //!
@@ -100,7 +113,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use ulid::Ulid;
 
-use crate::core::claim::FileClaim;
+use crate::core::claim::{ClaimEvent, FileClaim};
 use crate::core::claim_pattern;
 use crate::storage::jsonl::{
     ScanIssues, append_if_reporting, read_records, read_records_reporting,
@@ -112,9 +125,12 @@ pub fn is_expired(claim: &FileClaim, now: DateTime<Utc>) -> bool {
 }
 
 /// Whether `claim` (a folded, latest record) is held at `now`: active and
-/// `expires_at > now`. The only expiry boundary in rite's claims.
+/// `expires_at > now` — the only expiry boundary in rite's claims. A claim
+/// whose event this build does not recognize ignores `active` and is held
+/// until it expires; see the module docs' "Held" section.
 pub fn is_active(claim: &FileClaim, now: DateTime<Utc>) -> bool {
-    claim.active && !is_expired(claim, now)
+    let unknown = matches!(claim.event, ClaimEvent::Unknown(_));
+    (claim.active || unknown) && !is_expired(claim, now)
 }
 
 /// The latest state of every claim in a claims log.
@@ -432,6 +448,7 @@ pub(crate) mod testgen {
                     },
                     message: r.message.then(|| format!("m{i}")),
                     owner: owner.map(|o| OWNERS[o].to_string()),
+                    extra: Default::default(),
                 }
             })
             .collect()
@@ -603,6 +620,7 @@ mod tests {
             event: crate::core::claim::ClaimEvent::Created,
             message: None,
             owner: owner.map(str::to_string),
+            extra: Default::default(),
         }
     }
 
@@ -628,6 +646,29 @@ mod tests {
         let mut released = c.clone();
         released.active = false;
         assert!(!is_active(&released, t0() - Duration::seconds(5)));
+    }
+
+    /// A claim whose latest event this build does not recognize is held
+    /// whatever `active` says, but only until it expires: one record from a
+    /// newer rite must never lock a pattern for older builds forever.
+    #[test]
+    fn unknown_latest_event_ignores_active_but_not_expiry() {
+        let mut c = claim(1, None, 5);
+        c.event = ClaimEvent::Unknown(serde_json::json!("suspended"));
+        c.active = false;
+        assert!(
+            is_active(&c, t0()),
+            "an unknown event holds even when the record itself says inactive"
+        );
+        assert!(
+            !is_active(&c, t0() + Duration::seconds(5)),
+            "an unknown event still expires at its expires_at"
+        );
+
+        // Folded into a set, an unknown-latest claim is a holder like any
+        // other active one while it lasts.
+        let set = ClaimSet::fold(&[claim(1, None, 1), c]);
+        assert!(set.holder_of("agent://x", t0()).is_some());
     }
 
     #[test]

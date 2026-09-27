@@ -791,7 +791,12 @@ fn check_hooks_claim_patterns(report: &mut DoctorReport) {
     for hook in active.values() {
         let pattern = match &hook.condition {
             HookCondition::ClaimAvailable { pattern } => Some(pattern),
-            HookCondition::MentionReceived { .. } => hook.claim_pattern.as_ref(),
+            // A mention hook's pattern is the explicit `--claim` one, if any;
+            // a condition this build does not recognize might carry one the
+            // same way, so check there too rather than skipping the hook.
+            HookCondition::MentionReceived { .. } | HookCondition::Unknown(_) => {
+                hook.claim_pattern.as_ref()
+            }
         };
         let Some(pattern) = pattern else { continue };
         if let Err(err) = claim_pattern::validate(pattern) {

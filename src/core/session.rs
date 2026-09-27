@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ulid::Ulid;
 
+use crate::core::hook::UnknownFields;
 use crate::core::wire::{self, ForwardCompatible};
 
 /// How long an `attaching` record may stay uncommitted before any session
@@ -101,6 +102,17 @@ pub struct SessionRecord {
     /// which forbids the takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_pid: Option<u32>,
+
+    /// Session fields this build does not know, preserved across every
+    /// rewrite of the record (`committed`, `detached`, `replacing` all read
+    /// an existing record and append a modified copy). See
+    /// `crate::core::hook::UnknownFields`, whose `Hook::extra` this mirrors.
+    ///
+    /// Keep this field last, and add new named fields *above* it, so a
+    /// record with nothing unknown still serializes exactly as it did
+    /// before.
+    #[serde(flatten)]
+    pub extra: UnknownFields,
 }
 
 /// The pid of the harness process this process runs under, on this
@@ -184,6 +196,7 @@ impl SessionRecord {
             pending_until: None,
             adapter: None,
             host_pid: None,
+            extra: UnknownFields::new(),
         }
     }
 
@@ -268,6 +281,7 @@ impl SessionRecord {
             pending_until: None,
             adapter: None,
             host_pid: None,
+            extra: UnknownFields::new(),
         }
     }
 
@@ -682,6 +696,35 @@ mod tests {
         assert!(reserved_for_session(&state, "").is_none());
         assert!(active_for_session(&state, "").is_none());
     }
+
+    /// A field this build has never heard of must survive `committed` and
+    /// `detached` — both read an existing record and append a modified copy,
+    /// exactly the rewrite that dropped a field before `Hook::extra` existed
+    /// (bn-14o5). `SessionRecord::extra` gives attachments the same
+    /// guarantee.
+    #[test]
+    fn unknown_field_survives_commit_and_detach() {
+        let json = r#"{"ts":"2026-01-01T00:00:00Z","attachment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","agent":"a","harness":"codex","session":"s","kind":"push","event":"attaching","steer_mode":"inject"}"#;
+        let pending: SessionRecord =
+            serde_json::from_str(json).expect("unknown field must not fail the parse");
+        assert_eq!(
+            pending.extra.get("steer_mode").unwrap(),
+            "inject",
+            "unknown field must be captured"
+        );
+
+        for rewritten in [pending.committed(), pending.detached(None)] {
+            let value = serde_json::to_value(&rewritten).unwrap();
+            assert_eq!(
+                value["steer_mode"], "inject",
+                "an unknown field must survive the rewrite: {value}"
+            );
+            assert!(
+                value.get("extra").is_none(),
+                "the catch-all must flatten, never appear as a key: {value}"
+            );
+        }
+    }
 }
 
 /// Property tests over randomly generated session logs.
@@ -770,6 +813,7 @@ mod proptests {
                     pending_until: None,
                     adapter: None,
                     host_pid: None,
+                    extra: UnknownFields::new(),
                 }
             })
     }
@@ -795,6 +839,7 @@ mod proptests {
             && a.replaces == b.replaces
             && a.pending_until == b.pending_until
             && a.host_pid == b.host_pid
+            && a.extra == b.extra
     }
 
     fn same_records(a: &[SessionRecord], b: &[SessionRecord]) -> bool {

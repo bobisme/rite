@@ -11,6 +11,7 @@ use tracing::{info, instrument, warn};
 use super::OutputFormat;
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern;
+use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::flags::HookFlags;
 use crate::core::hook::{
     ClaimRelease, Hook, HookCondition, HookFiring, QueuedTrigger, SpawnLease, shell_display,
@@ -20,7 +21,7 @@ use crate::core::presence::{self, PRESENCE_TTL_SECS};
 use crate::core::project::{
     channel_path, claims_path, hook_queue_path, hooks_audit_path, hooks_path,
 };
-use crate::storage::jsonl::{append_if, append_record, read_records};
+use crate::storage::jsonl::{append_record, read_records};
 
 /// Reject a claim pattern a hook would otherwise store unchecked.
 ///
@@ -902,8 +903,8 @@ pub fn test(hook_id: String, format: OutputFormat) -> Result<()> {
     // firing channel, so this is the template rather than the only lease.
     let (lease_pattern, lease_free, pending) = if hook.uses_lease() {
         let pattern = hook.lease_pattern(&hook.channel);
-        let claims: Vec<FileClaim> = read_records(&claims_path())
-            .with_context(|| format!("Failed to read {}", claims_path().display()))?;
+        // Reporting a lease free is a decision: a damaged log is an error.
+        let claims = claimset::read_for_decision(&claims_path())?;
         let free = lease_available(&pattern, &claims, now);
         let pending = pending_for(&hook.id, &hook.channel).len();
         (Some(pattern), Some(free), pending)
@@ -1018,26 +1019,11 @@ pub(crate) fn build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
     map
 }
 
-/// Check if a pattern is held by any active claim in the given claims list.
-/// This properly deduplicates claims by ID (latest state wins) before checking.
-fn is_pattern_held(pattern: &str, existing_claims: &[FileClaim], now: DateTime<Utc>) -> bool {
-    // Build active claims map (latest state per ID wins)
-    let mut active: HashMap<ulid::Ulid, &FileClaim> = HashMap::new();
-    for claim in existing_claims {
-        active.insert(claim.id, claim);
-    }
-
-    // Held means any active, non-expired claim overlaps it: the same test
-    // `claims stake` applies, so a hook never stakes beside a conflicting
-    // claim. For `agent://` that is exact equality.
-    active.values().any(|claim| {
-        claim.active
-            && claim.expires_at > now
-            && claim
-                .patterns
-                .iter()
-                .any(|p| claim_pattern::overlap(p, pattern))
-    })
+/// Whether any claim held at `now` overlaps `pattern`: the same test
+/// `claims stake` applies, so a hook never stakes beside a conflicting
+/// claim. For `agent://` that is exact equality.
+fn is_pattern_held(pattern: &str, claims: &ClaimSet, now: DateTime<Utc>) -> bool {
+    claims.holder_of(pattern, now).is_some()
 }
 
 /// Check if a claim pattern has NO active holder.
@@ -1058,12 +1044,10 @@ fn is_claim_available(pattern: &str) -> Result<bool> {
     }
     // Fail closed: this gates whether a hook fires (and, with no claim
     // release strategy, is the *only* check -- nothing else stakes a claim
-    // afterwards). An I/O or lock error here must not read as "nobody holds
-    // it".
-    let all_claims: Vec<FileClaim> = read_records(&claims_path())
-        .with_context(|| format!("Failed to read {}", claims_path().display()))?;
-    let now = Utc::now();
-    Ok(!is_pattern_held(pattern, &all_claims, now))
+    // afterwards). Neither an I/O or lock error nor a damaged record may
+    // read as "nobody holds it".
+    let claims = claimset::read_for_decision(&claims_path())?;
+    Ok(!is_pattern_held(pattern, &claims, Utc::now()))
 }
 
 /// Hard cap on queued-but-undelivered triggers per (hook, channel).
@@ -1120,22 +1104,19 @@ fn lease_blocks(claim: &FileClaim, now: DateTime<Utc>) -> bool {
 }
 
 /// Whether `pattern` is free for a new spawn lease.
-fn lease_available(pattern: &str, existing_claims: &[FileClaim], now: DateTime<Utc>) -> bool {
-    // Latest record per claim ID wins, same as `is_pattern_held`.
-    let mut active: HashMap<ulid::Ulid, &FileClaim> = HashMap::new();
-    for claim in existing_claims {
-        active.insert(claim.id, claim);
-    }
+fn lease_available(pattern: &str, claims: &ClaimSet, now: DateTime<Utc>) -> bool {
+    lease_available_by(pattern, claims, now, |claim| lease_blocks(claim, now))
+}
 
-    !active.values().any(|claim| {
-        claim.active
-            && claim.expires_at > now
-            && claim
-                .patterns
-                .iter()
-                .any(|p| claim_pattern::overlap(p, pattern))
-            && lease_blocks(claim, now)
-    })
+/// [`lease_available`] with the presence judgement as a parameter, so the
+/// claims side can be tested without a data directory.
+fn lease_available_by(
+    pattern: &str,
+    claims: &ClaimSet,
+    now: DateTime<Utc>,
+    blocks: impl Fn(&FileClaim) -> bool,
+) -> bool {
+    !claims.holders(pattern, now).any(blocks)
 }
 
 /// Atomically take the spawn lease for a (hook, channel), or report it held.
@@ -1146,9 +1127,10 @@ fn acquire_lease(pattern: &str, owner: &str, ttl_secs: u64) -> Option<FileClaim>
         ttl_secs,
         Some("hook spawn lease".to_string()),
     );
-    let pattern = pattern.to_string();
-    let acquired = append_if(&claims_path(), &claim, |existing| {
-        lease_available(&pattern, existing, Utc::now())
+    // An I/O error or a damaged log refuses the lease: the spawn does not
+    // happen, and the storage layer has already warned about the damage.
+    let acquired = claimset::append_if(&claims_path(), &claim, |claims| {
+        lease_available(pattern, claims, Utc::now())
     })
     .unwrap_or(false);
 
@@ -1170,8 +1152,8 @@ fn stake_hook_claim(pattern: &str, agent: &str, ttl_secs: u64) -> Option<FileCla
         crate::cli::sessions::reconcile_best_effort(name);
     }
     let claim = FileClaim::new(agent, vec![pattern.to_string()], ttl_secs);
-    let pattern = pattern.to_string();
-    let acquired = append_if(&claims_path(), &claim, |existing| {
+    // An I/O error or a damaged log refuses the stake, as for leases.
+    let acquired = claimset::append_if(&claims_path(), &claim, |claims| {
         // Read the session reservation *inside* the claims lock. `rite
         // sessions` reserves the identity first and then occupies it under
         // this same lock, so a reservation made before we took the lock is
@@ -1182,7 +1164,7 @@ fn stake_hook_claim(pattern: &str, agent: &str, ttl_secs: u64) -> Option<FileCla
         {
             return false;
         }
-        !is_pattern_held(&pattern, existing, Utc::now())
+        !is_pattern_held(pattern, claims, Utc::now())
     })
     .unwrap_or(false);
 
@@ -1577,11 +1559,13 @@ pub(crate) fn sweep_stranded_queues(
             };
 
             if dry_run {
-                let claims: Vec<FileClaim> = read_records(&claims_path()).unwrap_or_default();
-                swept.push(report(if lease_available(&pattern, &claims, now) {
-                    "would spawn"
-                } else {
-                    "lease held"
+                // "would spawn" says the lease is free, so it is decided as
+                // the real sweep decides it: an unreadable or damaged log
+                // never reports a spawn.
+                swept.push(report(match claimset::read_for_decision(&claims_path()) {
+                    Ok(claims) if lease_available(&pattern, &claims, now) => "would spawn",
+                    Ok(_) => "lease held",
+                    Err(_) => "claims log unreadable",
                 }));
                 continue;
             }
@@ -2396,7 +2380,7 @@ mod tests {
         let now = Utc::now();
         let held = |existing: &str, pattern: &str| {
             let claim = FileClaim::new("holder", vec![existing.to_string()], 600);
-            is_pattern_held(pattern, std::slice::from_ref(&claim), now)
+            is_pattern_held(pattern, &ClaimSet::fold(std::slice::from_ref(&claim)), now)
         };
         assert!(held("bone://p/bn-1", "bone://p/*"));
         assert!(held("bone://p", "bone://p/bn-1"));
@@ -2414,24 +2398,32 @@ mod tests {
         let mut expired = FileClaim::new("holder", vec![pattern.to_string()], 600);
         expired.expires_at = now - chrono::Duration::seconds(1);
         assert!(
-            lease_available(pattern, std::slice::from_ref(&expired), now),
+            lease_available(
+                pattern,
+                &ClaimSet::fold(std::slice::from_ref(&expired)),
+                now
+            ),
             "an expired lease is the TTL backstop doing its job"
         );
 
         let live = FileClaim::new("holder", vec![pattern.to_string()], 600);
-        assert!(!lease_available(pattern, std::slice::from_ref(&live), now));
+        assert!(!lease_available(
+            pattern,
+            &ClaimSet::fold(std::slice::from_ref(&live)),
+            now
+        ));
 
         // Latest record per ID wins, so a release frees the pattern.
         assert!(lease_available(
             pattern,
-            &[live.clone(), live.release()],
+            &ClaimSet::fold(&[live.clone(), live.release()]),
             now
         ));
 
         // A lease on another channel is a different pattern entirely.
         assert!(lease_available(
             "spawn://hk-abc/other",
-            std::slice::from_ref(&live),
+            &ClaimSet::fold(std::slice::from_ref(&live)),
             now
         ));
     }
@@ -2538,5 +2530,78 @@ mod tests {
         assert_eq!(hooks_to_process[0].id, "hk-low");
         assert_eq!(hooks_to_process[1].id, "hk-mid");
         assert_eq!(hooks_to_process[2].id, "hk-high");
+    }
+}
+
+/// Differential tests: hook admission and leases on [`ClaimSet`] against the
+/// folds they replaced (bn-14u3), transcribed from 0307d18. Neither read
+/// `owner`, and both already used `expires_at > now`, so on undamaged input
+/// they must agree.
+#[cfg(test)]
+mod legacy_differential {
+    use super::*;
+    use crate::core::claims::testgen::*;
+    use proptest::prelude::*;
+
+    fn legacy_is_pattern_held(
+        pattern: &str,
+        existing_claims: &[FileClaim],
+        now: DateTime<Utc>,
+    ) -> bool {
+        let mut active: HashMap<ulid::Ulid, &FileClaim> = HashMap::new();
+        for claim in existing_claims {
+            active.insert(claim.id, claim);
+        }
+        active.values().any(|claim| {
+            claim.active
+                && claim.expires_at > now
+                && claim
+                    .patterns
+                    .iter()
+                    .any(|p| claim_pattern::overlap(p, pattern))
+        })
+    }
+
+    fn legacy_lease_available(
+        pattern: &str,
+        existing_claims: &[FileClaim],
+        now: DateTime<Utc>,
+        lease_blocks: impl Fn(&FileClaim) -> bool,
+    ) -> bool {
+        let mut active: HashMap<ulid::Ulid, &FileClaim> = HashMap::new();
+        for claim in existing_claims {
+            active.insert(claim.id, claim);
+        }
+        !active.values().any(|claim| {
+            claim.active
+                && claim.expires_at > now
+                && claim
+                    .patterns
+                    .iter()
+                    .any(|p| claim_pattern::overlap(p, pattern))
+                && lease_blocks(claim)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn admission_and_leases_match_legacy(
+            log in arb_log(),
+            now in arb_now(),
+            pattern in arb_pattern(),
+            gone in proptest::sample::select(AGENTS),
+        ) {
+            let set = ClaimSet::fold(&log);
+            prop_assert_eq!(
+                is_pattern_held(&pattern, &set, now),
+                legacy_is_pattern_held(&pattern, &log, now)
+            );
+            // Stand-in for presence: one agent is "gone".
+            let blocks = |c: &FileClaim| c.agent != gone;
+            prop_assert_eq!(
+                lease_available_by(&pattern, &set, now, blocks),
+                legacy_lease_available(&pattern, &log, now, blocks)
+            );
+        }
     }
 }

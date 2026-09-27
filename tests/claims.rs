@@ -568,3 +568,117 @@ fn test_release_directory_does_not_release_file_inside_it() {
         remaining
     );
 }
+
+// bn-14u3: one claims model (`core::claims::ClaimSet`). Every decision that
+// grants, extends or releases a claim, or reports a path free, fails closed
+// on a damaged log; a listing shows what it could read.
+
+fn claims_log_lines(project: &TestProject) -> usize {
+    std::fs::read_to_string(project.data_path().join("claims.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// A stake used to skip an unreadable line and proceed, so a torn record
+/// hiding a conflicting claim could not stop it. It now refuses, and writes
+/// nothing.
+#[test]
+fn test_stake_fails_closed_on_a_damaged_claims_record() {
+    let mut project = TestProject::with_name("stake-damaged");
+    let alpha = project.agent("Alpha");
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+    let before = claims_log_lines(&project);
+
+    let output = alpha.claim(&["src/main.rs"]);
+    output.assert_failure();
+    assert!(
+        output.stderr_contains("unreadable record"),
+        "expected the damage to be named, got: {}",
+        output.stderr_str()
+    );
+    assert_eq!(claims_log_lines(&project), before, "nothing may be staked");
+}
+
+/// Release and refresh act on what the log says an agent owns; a damaged
+/// log could hide the record that bound a claim to a session.
+#[test]
+fn test_release_and_refresh_fail_closed_on_a_damaged_claims_record() {
+    let mut project = TestProject::with_name("release-damaged");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+    let before = claims_log_lines(&project);
+
+    let released = alpha.release_all();
+    released.assert_failure();
+    assert!(released.stderr_contains("unreadable record"));
+    let refreshed = alpha.run(&["claims", "refresh", "a.rs"]);
+    refreshed.assert_failure();
+    assert!(refreshed.stderr_contains("unreadable record"));
+    assert_eq!(claims_log_lines(&project), before, "nothing may be written");
+
+    // A listing still shows what it could read.
+    alpha
+        .run(&["claims", "list", "--format", "text"])
+        .assert_stdout_contains("a.rs");
+}
+
+/// `rite status` is what agents read before assuming a path is free, so a
+/// damaged claims log is an error there too, not an empty claims section.
+#[test]
+fn test_status_fails_closed_on_a_damaged_claims_record() {
+    let mut project = TestProject::with_name("status-damaged");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+    alpha.run(&["status"]).assert_success();
+    append_raw_claims_line(&project, r#"{"not":"a claim"}"#);
+
+    let output = alpha.run(&["status"]);
+    output.assert_failure();
+    assert!(
+        output.stderr_contains("unreadable record"),
+        "got: {}",
+        output.stderr_str()
+    );
+}
+
+/// A claim bound to a session attachment keeps its owner when a later
+/// record for it has none (what a rite that predates `owner` writes), so
+/// the generic `claims release` still leaves it alone.
+#[test]
+fn test_owner_survives_a_later_ownerless_record() {
+    let mut project = TestProject::with_name("owner-sticky");
+    let alpha = project.agent("Alpha");
+    alpha.claim(&["a.rs"]).assert_success();
+
+    let path = project.data_path().join("claims.jsonl");
+    let staked: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut owned = staked.clone();
+    owned["owner"] = serde_json::json!("01J0000000000000000000000A");
+    owned["event"] = serde_json::json!("extended");
+    append_raw_claims_line(&project, &owned.to_string());
+    let mut old_binary = staked;
+    old_binary["event"] = serde_json::json!("extended");
+    append_raw_claims_line(&project, &old_binary.to_string());
+
+    let released = alpha.release_all();
+    released.assert_success();
+    assert!(
+        released.stderr_contains("owned by session attachment 01J0000000000000000000000A"),
+        "expected the owned claim to be skipped, got: {}",
+        released.stderr_str()
+    );
+    assert_eq!(
+        project.active_claims().len(),
+        1,
+        "the owned claim must stay"
+    );
+}

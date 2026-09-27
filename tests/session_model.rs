@@ -14,9 +14,10 @@
 //!
 //! - **S** = `local/sessions.jsonl` (`SessionRecord`, folded latest-per-
 //!   attachment by `core::session::fold`).
-//! - **C** = `claims.jsonl` (`FileClaim`, folded latest-per-id by
-//!   `cli::sessions::fold_claims`; `holder_of` = the active claim on the
-//!   pattern with `expires_at > now`).
+//! - **C** = `claims.jsonl` (`FileClaim`, folded latest-per-id, `owner`
+//!   sticky, by `core::claims::ClaimSet::fold`; `ClaimSet::holder_of` = the
+//!   first claim in log order on the pattern that is active with
+//!   `expires_at > now`, `core::claims::is_active`).
 //!
 //! Primitives (`storage/jsonl.rs`): `append_if[_reporting]` takes the file's
 //! exclusive lock, reads, evaluates the predicate and appends under that one
@@ -157,8 +158,8 @@ struct Claim {
 type Sessions = [Option<Sess>; N];
 type Claims = [Option<Claim>; N];
 
-/// `holder_of`: the active claim with `expires_at > now`, if any. If the
-/// logs ever hold two, the first is returned and `one_holder` fails.
+/// `ClaimSet::holder_of`: the active claim with `expires_at > now`, if any.
+/// If the logs ever hold two, the first is returned and `one_holder` fails.
 fn holder(claims: &Claims, now: T) -> Option<(Id, Claim)> {
     claims
         .iter()

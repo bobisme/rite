@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 /// A claim on files/patterns for editing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileClaim {
     /// Timestamp when claim was created
     pub ts: DateTime<Utc>,
@@ -70,16 +70,6 @@ impl FileClaim {
     pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
         self.owner = Some(owner.into());
         self
-    }
-
-    /// Check if this claim has expired.
-    pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
-    }
-
-    /// Check if this claim is currently valid (active and not expired).
-    pub fn is_valid(&self) -> bool {
-        self.active && !self.is_expired()
     }
 
     /// Create a release event for this claim.
@@ -163,24 +153,28 @@ mod tests {
         assert_eq!(claim.patterns, parsed.patterns);
     }
 
+    // Whether a claim is held is `crate::core::claims::is_active`, tested
+    // there with the one expiry boundary.
     #[test]
     fn test_claim_validity() {
+        use crate::core::claims::is_active;
+        let now = Utc::now();
         let claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 3600);
-        assert!(claim.is_valid());
-        assert!(!claim.is_expired());
+        assert!(is_active(&claim, now));
 
         let released = claim.release();
-        assert!(!released.is_valid());
+        assert!(!is_active(&released, now));
         assert_eq!(released.event, ClaimEvent::Released);
     }
 
     #[test]
     fn test_claim_expiration() {
-        // Create a claim that's already expired
+        use crate::core::claims::{is_active, is_expired};
+        let now = Utc::now();
         let mut claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 0);
-        claim.expires_at = Utc::now() - Duration::seconds(1);
+        claim.expires_at = now - Duration::seconds(1);
 
-        assert!(claim.is_expired());
-        assert!(!claim.is_valid());
+        assert!(is_expired(&claim, now));
+        assert!(!is_active(&claim, now));
     }
 }

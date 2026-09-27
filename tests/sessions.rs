@@ -1062,6 +1062,46 @@ fn a_damaged_session_log_refuses_state_changes() {
 /// Round 3, risk:high: a replace that crashed after the claim changed hands
 /// but before the successor committed must give the claim back to the live
 /// predecessor when the successor is reconciled away.
+/// The same for a damaged claims log (bn-14u3): reconciling it decides which
+/// claims to release, so every state change refuses before it writes a
+/// session record. `detach` used to record the detach and only then refuse
+/// to release the claim, leaving a detached session still holding it.
+#[test]
+fn a_damaged_claims_log_refuses_state_changes() {
+    let mut project = TestProject::with_name("sessions-claims-damaged");
+    let agent = project.agent("codex-a");
+    agent
+        .run(&[
+            "sessions",
+            "attach",
+            "--harness",
+            "codex",
+            "--session",
+            "sid",
+        ])
+        .assert_success();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(project.data_path().join("claims.jsonl"))
+            .unwrap();
+        writeln!(f, r#"{{"not":"a claim"}}"#).unwrap();
+    }
+
+    let out =
+        project.run_rite_with_env(&["sessions", "detach", "--session", "sid"], Some("codex-a"));
+    out.assert_failure();
+    assert!(
+        out.stderr_str().contains("unreadable record"),
+        "{}",
+        out.stderr_str()
+    );
+
+    let listed = json(&agent.run(&["sessions", "list", "--all", "--format", "json"]));
+    assert_eq!(listed["sessions"][0]["state"], "attached", "{listed}");
+}
+
 #[test]
 fn an_abandoned_successor_hands_the_claim_back_to_its_live_predecessor() {
     let mut project = TestProject::with_name("sessions-replace-crash");

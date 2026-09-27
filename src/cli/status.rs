@@ -1,18 +1,18 @@
 //! Project status overview command.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Serialize;
 use std::collections::HashMap;
 
 use super::OutputFormat;
-use crate::core::claim::FileClaim;
+use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_messages};
 use crate::core::project::{channels_dir, claims_path, data_dir};
 use crate::storage::agent_state::AgentStateManager;
-use crate::storage::jsonl::{count_records, read_records};
+use crate::storage::jsonl::count_records;
 
 /// Status output for JSON serialization.
 #[derive(Debug, Serialize)]
@@ -41,7 +41,7 @@ pub struct ChannelStatus {
     pub last_activity: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct ClaimStatus {
     pub agent: String,
     pub patterns: Vec<String>,
@@ -184,26 +184,24 @@ fn collect_channels(current_agent: Option<&str>) -> Result<Vec<ChannelStatus>> {
 }
 
 fn collect_claims(current_agent: Option<&str>) -> Result<(Vec<ClaimStatus>, Vec<ClaimStatus>)> {
-    let now = Utc::now();
-    // An I/O or lock error must not read as "no claims" -- this overview is
-    // what agents check before assuming a path is free.
-    let all_claims: Vec<FileClaim> = read_records(&claims_path())
-        .with_context(|| format!("Failed to read {}", claims_path().display()))?;
+    // Neither an I/O or lock error nor a damaged record may read as "no
+    // claims" -- this overview is what agents check before assuming a path
+    // is free, so it is a decision, not a listing.
+    let claims = claimset::read_for_decision(&claims_path())?;
+    Ok(claim_statuses(&claims, current_agent, Utc::now()))
+}
 
-    // Build active claims (latest state per ID, not expired, still active)
-    let mut active: HashMap<ulid::Ulid, FileClaim> = HashMap::new();
-    for claim in all_claims {
-        active.insert(claim.id, claim);
-    }
-
+/// The held claims, split into `current_agent`'s and everyone else's, in
+/// log order.
+fn claim_statuses(
+    claims: &ClaimSet,
+    current_agent: Option<&str>,
+    now: DateTime<Utc>,
+) -> (Vec<ClaimStatus>, Vec<ClaimStatus>) {
     let mut my_claims = Vec::new();
     let mut other_claims = Vec::new();
 
-    for claim in active.into_values() {
-        if !claim.active || claim.expires_at < now {
-            continue;
-        }
-
+    for claim in claims.active(now) {
         let status = ClaimStatus {
             agent: claim.agent.clone(),
             patterns: claim.patterns.clone(),
@@ -217,7 +215,7 @@ fn collect_claims(current_agent: Option<&str>) -> Result<(Vec<ClaimStatus>, Vec<
         }
     }
 
-    Ok((my_claims, other_claims))
+    (my_claims, other_claims)
 }
 
 fn get_last_seen_times() -> HashMap<String, DateTime<Utc>> {
@@ -395,5 +393,70 @@ mod tests {
         assert_eq!(format_duration_short(30), "30s");
         assert_eq!(format_duration_short(120), "2m");
         assert_eq!(format_duration_short(7200), "2h");
+    }
+}
+
+/// Differential test: `claim_statuses` against the fold it replaced
+/// (bn-14u3), transcribed from 0307d18. The old code counted a claim held
+/// at `expires_at == now`; generated input never sits on that boundary.
+#[cfg(test)]
+mod legacy_differential {
+    use super::*;
+    use crate::core::claim::FileClaim;
+    use crate::core::claims::testgen::*;
+    use proptest::prelude::*;
+
+    type Split = (Vec<ClaimStatus>, Vec<ClaimStatus>);
+
+    fn legacy_collect_claims(
+        all_claims: Vec<FileClaim>,
+        current_agent: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Split {
+        let mut active: HashMap<ulid::Ulid, FileClaim> = HashMap::new();
+        for claim in all_claims {
+            active.insert(claim.id, claim);
+        }
+        let mut my_claims = Vec::new();
+        let mut other_claims = Vec::new();
+        for claim in active.into_values() {
+            if !claim.active || claim.expires_at < now {
+                continue;
+            }
+            let status = ClaimStatus {
+                agent: claim.agent.clone(),
+                patterns: claim.patterns.clone(),
+                expires_in_secs: (claim.expires_at - now).num_seconds(),
+            };
+            if current_agent.is_some_and(|a| a == claim.agent) {
+                my_claims.push(status);
+            } else {
+                other_claims.push(status);
+            }
+        }
+        (my_claims, other_claims)
+    }
+
+    fn key(v: Vec<ClaimStatus>) -> Vec<(String, Vec<String>, i64)> {
+        let mut v: Vec<_> = v
+            .into_iter()
+            .map(|c| (c.agent, c.patterns, c.expires_in_secs))
+            .collect();
+        v.sort();
+        v
+    }
+
+    proptest! {
+        #[test]
+        fn status_claims_match_legacy(
+            log in arb_log(),
+            now in arb_now(),
+            me in proptest::option::of(proptest::sample::select(AGENTS)),
+        ) {
+            let (mine, others) = claim_statuses(&ClaimSet::fold(&log), me, now);
+            let (old_mine, old_others) = legacy_collect_claims(log, me, now);
+            prop_assert_eq!(key(mine), key(old_mine));
+            prop_assert_eq!(key(others), key(old_others));
+        }
     }
 }

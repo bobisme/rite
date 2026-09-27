@@ -8,11 +8,12 @@ use tracing::instrument;
 use super::OutputFormat;
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern::{self, is_uri};
+use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
 use crate::core::project::{channel_path, claims_path, data_dir};
-use crate::storage::jsonl::{append_if, append_record, read_records, read_records_reporting};
+use crate::storage::jsonl::{append_record, read_records_reporting};
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
 /// Expand a claim pattern to an absolute, canonicalized path.
@@ -170,44 +171,19 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
 
     // Atomic check-and-stake: fail if ANY active claim (including our own) holds overlapping patterns
     // This prevents double-firing hooks and ensures claim semantics are strict
-    let patterns_for_check = expanded_patterns.clone();
-    let acquired = append_if(&claims_path(), &claim, |existing_claims| {
-        let now = Utc::now();
-
-        // Build active claims map (latest state per claim ID)
-        let mut active: std::collections::HashMap<ulid::Ulid, &FileClaim> =
-            std::collections::HashMap::new();
-        for c in existing_claims {
-            active.insert(c.id, c);
-        }
-
-        // Check for ANY overlapping active claim (including our own)
-        for c in active.values() {
-            // Skip inactive or expired
-            if !c.active || c.expires_at < now {
-                continue;
-            }
-
-            // Check for pattern overlap
-            for new_pat in &patterns_for_check {
-                for existing_pat in &c.patterns {
-                    if claim_pattern::overlap(new_pat, existing_pat) {
-                        return false; // Conflict - don't append
-                    }
-                }
-            }
-        }
-
-        true // No conflicts - safe to append
+    // A damaged log refuses the stake: the unreadable line could be the
+    // claim it would collide with.
+    let acquired = claimset::append_if(&claims_path(), &claim, |set| {
+        stake_conflicts(set, &expanded_patterns, Utc::now()).is_empty()
     })
     .with_context(|| "Failed to stake claim")?;
 
     if !acquired {
         // Re-read claims to provide helpful error message
-        let claims: Vec<FileClaim> = read_records(&claims_path())?;
-        let conflicts = check_conflicts_including_self(&expanded_patterns, &claims);
-
         let now = Utc::now();
+        let set = claimset::read_for_display(&claims_path())?;
+        let conflicts = stake_conflicts(&set, &expanded_patterns, now);
+
         eprintln!("{}", "Error: Conflict with existing claim(s)".red().bold());
         eprintln!();
 
@@ -306,68 +282,40 @@ pub fn claim(options: ClaimOptions) -> Result<()> {
 
 /// Extend TTL on existing claims matching the given pattern.
 fn extend_claims(patterns: &[String], ttl: u64, agent_name: &str) -> Result<()> {
-    let all_claims: Vec<FileClaim> = read_records(&claims_path())?;
+    // Extending grants time, so a damaged log refuses it.
+    let set = claimset::read_for_decision(&claims_path())?;
     let now = Utc::now();
 
-    // Build active claims map
-    let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =
-        std::collections::HashMap::new();
-    for claim in all_claims {
-        active.insert(claim.id, claim);
-    }
+    let selection = select_own(&set, agent_name, now, |claim| {
+        claim
+            .patterns
+            .iter()
+            .any(|p| patterns.iter().any(|q| claim_pattern::overlap(p, q)))
+    });
+    report_owned_skips(&selection.owned);
 
     let mut extended_count = 0;
 
-    for claim in active.values() {
-        // Only extend our own claims
-        if claim.agent != agent_name {
-            continue;
-        }
+    for claim in selection.chosen {
+        // Create extended claim (new record with same ID but new expiry)
+        let extended = claim.extend(ttl);
+        append_record(&claims_path(), &extended)?;
+        extended_count += 1;
 
-        // Skip inactive or expired
-        if !claim.active || claim.expires_at < now {
-            continue;
-        }
-
-        // A claim bound to a session attachment is mutated only by
-        // `rite sessions detach|renew` with the matching attachment id.
-        if let Some(owner) = &claim.owner {
-            eprintln!(
-                "{} {} is owned by session attachment {}; use rite sessions detach or renew",
-                "Skipped:".yellow(),
-                claim.patterns.join(", "),
-                owner
-            );
-            continue;
-        }
-
-        let matches = claim
-            .patterns
-            .iter()
-            .any(|p| patterns.iter().any(|q| claim_pattern::overlap(p, q)));
-
-        if matches {
-            // Create extended claim (new record with same ID but new expiry)
-            let extended = claim.extend(ttl);
-            append_record(&claims_path(), &extended)?;
-            extended_count += 1;
-
-            // Post system message for claim extension
-            let display_patterns: Vec<String> =
-                claim.patterns.iter().map(|p| display_pattern(p)).collect();
-            let body = format!(
-                "Claim extended: {} by {} (expires in {})",
-                display_patterns.join(", "),
-                agent_name,
-                format_duration(ttl)
-            );
-            let msg =
-                Message::new(agent_name, "claims", &body).with_meta(MessageMeta::ClaimExtended {
-                    patterns: display_patterns,
-                    ttl_secs: ttl,
-                });
-            append_record(&channel_path("claims"), &msg)?;
-        }
+        // Post system message for claim extension
+        let display_patterns: Vec<String> =
+            claim.patterns.iter().map(|p| display_pattern(p)).collect();
+        let body = format!(
+            "Claim extended: {} by {} (expires in {})",
+            display_patterns.join(", "),
+            agent_name,
+            format_duration(ttl)
+        );
+        let msg = Message::new(agent_name, "claims", &body).with_meta(MessageMeta::ClaimExtended {
+            patterns: display_patterns,
+            ttl_secs: ttl,
+        });
+        append_record(&channel_path("claims"), &msg)?;
     }
 
     if extended_count == 0 {
@@ -468,14 +416,9 @@ pub fn claims(
 ) -> Result<()> {
     let current_agent = resolve_agent(agent).unwrap_or_default();
 
-    let all_claims: Vec<FileClaim> = read_records(&claims_path())?;
-
-    // Build active claims map (latest state per claim ID)
-    let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =
-        std::collections::HashMap::new();
-    for claim in all_claims {
-        active.insert(claim.id, claim);
-    }
+    // A listing: it shows what it could read (the storage layer warns about
+    // any unreadable line) rather than refusing.
+    let set = claimset::read_for_display(&claims_path())?;
 
     // Parse --since time if provided
     let since_time = if let Some(ref since_str) = since {
@@ -484,39 +427,18 @@ pub fn claims(
         None
     };
 
-    // Filter and sort
     let now = Utc::now();
-    let mut claims_list: Vec<_> = active
-        .values()
-        .filter(|c| {
-            if mine_only && c.agent != current_agent {
-                return false;
-            }
-            if !show_all && (!c.active || c.expires_at < now) {
-                return false;
-            }
-            // Filter by --since if provided
-            if let Some(since_dt) = since_time
-                && c.ts < since_dt
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    // Sort by creation time (most recent first) when using --since or --limit
-    // Otherwise sort by expiration time
-    if since.is_some() || limit.is_some() {
-        claims_list.sort_by_key(|claim| std::cmp::Reverse(claim.ts));
-    } else {
-        claims_list.sort_by_key(|claim| claim.expires_at);
-    }
-
-    // Apply limit if provided
-    if let Some(n) = limit {
-        claims_list.truncate(n);
-    }
+    let claims_list = list_claims(
+        &set,
+        &ListFilter {
+            show_all,
+            mine: mine_only.then_some(current_agent.as_str()),
+            since: since_time,
+            by_recency: since.is_some() || limit.is_some(),
+            limit,
+        },
+        now,
+    );
 
     // Prepare structured output. Cache presence lookups per agent - multiple
     // claims are commonly held by the same agent, and each lookup is a
@@ -587,7 +509,7 @@ pub fn claims(
 
             let format_claim = |claim: &&FileClaim, current_agent: &str, now: DateTime<Utc>| {
                 let remaining = (claim.expires_at - now).num_minutes();
-                let status = if claim.expires_at < now {
+                let status = if claimset::is_expired(claim, now) {
                     "expired".red()
                 } else if !claim.active {
                     "released".dimmed()
@@ -685,74 +607,48 @@ pub fn release(patterns: Vec<String>, release_all: bool, agent: Option<&str>) ->
     // Expand release patterns to absolute paths
     let expanded_patterns: Vec<String> = patterns.iter().map(|p| expand_pattern(p)).collect();
 
-    let all_claims: Vec<FileClaim> = read_records(&claims_path())?;
-
-    // Build active claims map
-    let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =
-        std::collections::HashMap::new();
-    for claim in all_claims {
-        active.insert(claim.id, claim);
-    }
+    // Releasing acts on what the log says we own. A damaged log refuses:
+    // the unreadable line could be the re-tag that bound a claim to a
+    // session attachment.
+    let set = claimset::read_for_decision(&claims_path())?;
 
     let now = Utc::now();
     let mut released_count = 0;
 
-    for claim in active.values() {
-        // Only release our own claims
-        if claim.agent != agent_name {
-            continue;
-        }
-
-        // Skip inactive or expired
-        if !claim.active || claim.expires_at < now {
-            continue;
-        }
-
-        // A claim bound to a session attachment is mutated only by
-        // `rite sessions detach|renew` with the matching attachment id.
-        if let Some(owner) = &claim.owner {
-            eprintln!(
-                "{} {} is owned by session attachment {}; use rite sessions detach or renew",
-                "Skipped:".yellow(),
-                claim.patterns.join(", "),
-                owner
-            );
-            continue;
-        }
-
-        // Check if we should release this one. Matching is exact modulo one
-        // trailing `/`, not overlap: a directory is stored with a trailing
-        // `/` only once it exists (see `expand_pattern`), so the same claim
-        // can be recorded with or without one depending on when it was
-        // staked. `release src/` must still not release a claim on
-        // `src/a.rs` -- that is an overlap, not the same pattern.
-        let should_release = release_all
+    // Matching is exact modulo one trailing `/`, not overlap: a directory is
+    // stored with a trailing `/` only once it exists (see `expand_pattern`),
+    // so the same claim can be recorded with or without one depending on
+    // when it was staked. `release src/` must still not release a claim on
+    // `src/a.rs` -- that is an overlap, not the same pattern.
+    let selection = select_own(&set, &agent_name, now, |claim| {
+        release_all
             || expanded_patterns.is_empty()
             || expanded_patterns.iter().any(|p| {
                 claim
                     .patterns
                     .iter()
                     .any(|claimed| same_claim_pattern(claimed, p))
-            });
+            })
+    });
+    report_owned_skips(&selection.owned);
 
-        if should_release {
-            let release_record = claim.release();
-            append_record(&claims_path(), &release_record)?;
-            released_count += 1;
+    for claim in selection.chosen {
+        let release_record = claim.release();
+        append_record(&claims_path(), &release_record)?;
+        released_count += 1;
 
-            // Post release message (use absolute patterns for clarity)
-            let display_patterns: Vec<String> =
-                claim.patterns.iter().map(|p| display_pattern(p)).collect();
-            let msg = Message::new(
-                &agent_name,
-                "claims",
-                format!("Released {}", display_patterns.join(", ")),
-            )
-            .with_meta(MessageMeta::Release {
-                patterns: display_patterns,
-            });
-            append_record(&channel_path("claims"), &msg)?;
-        }
+        // Post release message (use absolute patterns for clarity)
+        let display_patterns: Vec<String> =
+            claim.patterns.iter().map(|p| display_pattern(p)).collect();
+        let msg = Message::new(
+            &agent_name,
+            "claims",
+            format!("Released {}", display_patterns.join(", ")),
+        )
+        .with_meta(MessageMeta::Release {
+            patterns: display_patterns,
+        });
+        append_record(&channel_path("claims"), &msg)?;
     }
 
     if released_count == 0 {
@@ -875,18 +771,15 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     // below exit directly rather than propagating an `Err`, since `main`'s
     // generic handling of a propagated `Err` would exit `1` -- the same
     // code as [`EXIT_CONFLICT`].
-    let all_claims = match read_records_reporting::<FileClaim>(&claims_path()) {
-        Ok((records, issues)) if issues.is_empty() => records,
-        Ok((_, issues)) => unreadable_claims_log(
-            &format!(
-                "{} has {} unreadable record(s) and {} damaged field(s)",
-                claims_path().display(),
-                issues.skipped.len(),
-                issues.damaged.len(),
+    let set = match read_records_reporting::<FileClaim>(&claims_path()) {
+        Ok((records, issues)) => match ClaimSet::from_log(&records, &issues) {
+            Ok(set) => set,
+            Err(damage) => unreadable_claims_log(
+                &format!("{} has {damage}", claims_path().display()),
+                &path,
+                format,
             ),
-            &path,
-            format,
-        ),
+        },
         Err(e) => unreadable_claims_log(
             &format!("Failed to read {}: {e:#}", claims_path().display()),
             &path,
@@ -894,40 +787,21 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
         ),
     };
 
-    // Build active claims map
-    let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =
-        std::collections::HashMap::new();
-    for claim in all_claims {
-        active.insert(claim.id, claim);
-    }
-
-    // Find conflicts
-    let mut conflicts = Vec::new();
-    for claim in active.values() {
-        // Skip our own claims
-        if claim.agent == current_agent {
-            continue;
-        }
-
-        // Skip inactive or expired
-        if !claim.active || claim.expires_at < now {
-            continue;
-        }
-
-        // Exactly the test `claims stake` applies, so a check predicts the
-        // stake: a directory is not safe while a claim covers anything in it.
-        for pattern in &claim.patterns {
-            if claim_pattern::overlap(&expanded_path, pattern) {
-                conflicts.push(ClaimConflict {
-                    agent: claim.agent.clone(),
-                    pattern: display_pattern(pattern), // Show relative when possible
-                    expires_at: claim.expires_at,
-                    expires_in_secs: (claim.expires_at - now).num_seconds(),
-                    stale: presence::agent_presence(&claim.agent).is_stale(),
-                });
-            }
-        }
-    }
+    // Exactly the test `claims stake` applies, so a check predicts the
+    // stake: a directory is not safe while a claim covers anything in it.
+    // Our own claims are not conflicts here.
+    let requested = [expanded_path];
+    let conflicts: Vec<ClaimConflict> = set
+        .conflicts(&requested, Some(&current_agent), now)
+        .into_iter()
+        .map(|c| ClaimConflict {
+            agent: c.claim.agent.clone(),
+            pattern: display_pattern(c.held),
+            expires_at: c.claim.expires_at,
+            expires_in_secs: (c.claim.expires_at - now).num_seconds(),
+            stale: presence::agent_presence(&c.claim.agent).is_stale(),
+        })
+        .collect();
 
     let safe = conflicts.is_empty();
 
@@ -982,39 +856,103 @@ pub fn check_claim(path: String, format: OutputFormat, agent: Option<&str>) -> R
     Ok(safe)
 }
 
-/// Check for conflicts including the agent's own claims.
-/// Used when we want to fail if ANY claim (including our own) holds the pattern.
-fn check_conflicts_including_self(
-    new_patterns: &[String],
-    claims: &[FileClaim],
-) -> Vec<(String, String, chrono::DateTime<Utc>)> {
-    let mut conflicts = Vec::new();
-    let now = Utc::now();
+/// What blocks a stake of `patterns`: every held claim that overlaps one of
+/// them, the staker's own included, as (requested pattern, holder, expiry).
+/// Stake refuses unless this is empty, so claim semantics stay strict and a
+/// hook never double-fires on a re-stake.
+fn stake_conflicts(
+    set: &ClaimSet,
+    patterns: &[String],
+    now: DateTime<Utc>,
+) -> Vec<(String, String, DateTime<Utc>)> {
+    set.conflicts(patterns, None, now)
+        .into_iter()
+        .map(|c| {
+            (
+                c.requested.to_string(),
+                c.claim.agent.clone(),
+                c.claim.expires_at,
+            )
+        })
+        .collect()
+}
 
-    // Build active claims map
-    let mut active: std::collections::HashMap<ulid::Ulid, &FileClaim> =
-        std::collections::HashMap::new();
-    for claim in claims {
-        active.insert(claim.id, claim);
-    }
+/// `agent`'s held claims that `wanted` selects, split into those the generic
+/// claim commands may change (`chosen`) and those bound to a session
+/// attachment (`owned`). `owned` holds every owned claim of the agent,
+/// wanted or not, as it always has: each is reported as skipped.
+struct OwnSelection<'a> {
+    chosen: Vec<&'a FileClaim>,
+    owned: Vec<&'a FileClaim>,
+}
 
-    for claim in active.values() {
-        // Skip inactive or expired
-        if !claim.active || claim.expires_at < now {
-            continue;
+fn select_own<'a>(
+    set: &'a ClaimSet,
+    agent: &str,
+    now: DateTime<Utc>,
+    wanted: impl Fn(&FileClaim) -> bool,
+) -> OwnSelection<'a> {
+    let mut selection = OwnSelection {
+        chosen: Vec::new(),
+        owned: Vec::new(),
+    };
+    for claim in set.active(now).filter(|c| c.agent == agent) {
+        // A claim bound to a session attachment is mutated only by
+        // `rite sessions detach|renew` with the matching attachment id.
+        if claim.owner.is_some() {
+            selection.owned.push(claim);
+        } else if wanted(claim) {
+            selection.chosen.push(claim);
         }
-
-        // Check for overlaps (including our own claims)
-        for new_pat in new_patterns {
-            for existing_pat in &claim.patterns {
-                if claim_pattern::overlap(new_pat, existing_pat) {
-                    conflicts.push((new_pat.clone(), claim.agent.clone(), claim.expires_at));
-                }
-            }
-        }
     }
+    selection
+}
 
-    conflicts
+fn report_owned_skips(owned: &[&FileClaim]) {
+    for claim in owned {
+        eprintln!(
+            "{} {} is owned by session attachment {}; use rite sessions detach or renew",
+            "Skipped:".yellow(),
+            claim.patterns.join(", "),
+            claim.owner.as_deref().unwrap_or_default()
+        );
+    }
+}
+
+/// Which claims `claims list` shows, in display order.
+struct ListFilter<'a> {
+    /// Released and expired claims too.
+    show_all: bool,
+    /// Only this agent's claims.
+    mine: Option<&'a str>,
+    /// Only claims whose latest record is at least this recent.
+    since: Option<DateTime<Utc>>,
+    /// Most recent first; otherwise soonest expiry first.
+    by_recency: bool,
+    limit: Option<usize>,
+}
+
+fn list_claims<'a>(
+    set: &'a ClaimSet,
+    filter: &ListFilter<'_>,
+    now: DateTime<Utc>,
+) -> Vec<&'a FileClaim> {
+    let mut list: Vec<&FileClaim> = set
+        .latest()
+        .iter()
+        .filter(|c| filter.mine.is_none_or(|a| a == c.agent))
+        .filter(|c| filter.show_all || claimset::is_active(c, now))
+        .filter(|c| filter.since.is_none_or(|since| c.ts >= since))
+        .collect();
+    if filter.by_recency {
+        list.sort_by_key(|claim| std::cmp::Reverse(claim.ts));
+    } else {
+        list.sort_by_key(|claim| claim.expires_at);
+    }
+    if let Some(n) = filter.limit {
+        list.truncate(n);
+    }
+    list
 }
 
 fn format_duration(secs: u64) -> String {
@@ -1083,4 +1021,279 @@ mod tests {
 
     // Integration tests that need project setup are moved to tests/integration/
     // since they require the global data directory to be mocked
+}
+
+/// Differential tests: the ClaimSet-based selections above against the
+/// hand-written folds they replaced (bn-14u3), transcribed from 0307d18 with
+/// `Utc::now()` lifted to a parameter. Generated input is undamaged, never
+/// sits on the expiry boundary, and, for the owner-sensitive selections,
+/// keeps each claim's owner fixed (the old code never inherited owners).
+/// Outside that domain the behaviour changed on purpose; see CHANGELOG.
+#[cfg(test)]
+mod legacy_differential {
+    use super::*;
+    use crate::core::claims::testgen::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+    use ulid::Ulid;
+
+    /// `claim`'s `append_if` predicate: true when the stake may proceed.
+    fn legacy_stake_allowed(
+        existing_claims: &[FileClaim],
+        patterns_for_check: &[String],
+        now: DateTime<Utc>,
+    ) -> bool {
+        let mut active: HashMap<Ulid, &FileClaim> = HashMap::new();
+        for c in existing_claims {
+            active.insert(c.id, c);
+        }
+        for c in active.values() {
+            if !c.active || c.expires_at < now {
+                continue;
+            }
+            for new_pat in patterns_for_check {
+                for existing_pat in &c.patterns {
+                    if claim_pattern::overlap(new_pat, existing_pat) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// `check_conflicts_including_self`.
+    fn legacy_conflicts_including_self(
+        new_patterns: &[String],
+        claims: &[FileClaim],
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String, DateTime<Utc>)> {
+        let mut conflicts = Vec::new();
+        let mut active: HashMap<Ulid, &FileClaim> = HashMap::new();
+        for claim in claims {
+            active.insert(claim.id, claim);
+        }
+        for claim in active.values() {
+            if !claim.active || claim.expires_at < now {
+                continue;
+            }
+            for new_pat in new_patterns {
+                for existing_pat in &claim.patterns {
+                    if claim_pattern::overlap(new_pat, existing_pat) {
+                        conflicts.push((new_pat.clone(), claim.agent.clone(), claim.expires_at));
+                    }
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// `check_claim`'s conflict loop, as (agent, pattern, expires_at).
+    fn legacy_check(
+        all_claims: Vec<FileClaim>,
+        expanded_path: &str,
+        current_agent: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String, DateTime<Utc>)> {
+        let mut active: HashMap<Ulid, FileClaim> = HashMap::new();
+        for claim in all_claims {
+            active.insert(claim.id, claim);
+        }
+        let mut conflicts = Vec::new();
+        for claim in active.values() {
+            if claim.agent == current_agent {
+                continue;
+            }
+            if !claim.active || claim.expires_at < now {
+                continue;
+            }
+            for pattern in &claim.patterns {
+                if claim_pattern::overlap(expanded_path, pattern) {
+                    conflicts.push((claim.agent.clone(), pattern.clone(), claim.expires_at));
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// The selection loop shared by `extend_claims` and `release`: ids
+    /// acted on, and ids reported as skipped because a session owns them.
+    fn legacy_select_own(
+        all_claims: Vec<FileClaim>,
+        agent_name: &str,
+        now: DateTime<Utc>,
+        wanted: impl Fn(&FileClaim) -> bool,
+    ) -> (Vec<Ulid>, Vec<Ulid>) {
+        let mut active: HashMap<Ulid, FileClaim> = HashMap::new();
+        for claim in all_claims {
+            active.insert(claim.id, claim);
+        }
+        let (mut chosen, mut owned) = (Vec::new(), Vec::new());
+        for claim in active.values() {
+            if claim.agent != agent_name {
+                continue;
+            }
+            if !claim.active || claim.expires_at < now {
+                continue;
+            }
+            if claim.owner.is_some() {
+                owned.push(claim.id);
+                continue;
+            }
+            if wanted(claim) {
+                chosen.push(claim.id);
+            }
+        }
+        (chosen, owned)
+    }
+
+    /// `claims`'s filter, sort and limit, as the listed records.
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_list(
+        all_claims: Vec<FileClaim>,
+        show_all: bool,
+        mine_only: bool,
+        current_agent: &str,
+        since_time: Option<DateTime<Utc>>,
+        by_recency: bool,
+        limit: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Vec<FileClaim> {
+        let mut active: HashMap<Ulid, FileClaim> = HashMap::new();
+        for claim in all_claims {
+            active.insert(claim.id, claim);
+        }
+        let mut claims_list: Vec<_> = active
+            .values()
+            .filter(|c| {
+                if mine_only && c.agent != current_agent {
+                    return false;
+                }
+                if !show_all && (!c.active || c.expires_at < now) {
+                    return false;
+                }
+                if let Some(since_dt) = since_time
+                    && c.ts < since_dt
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if by_recency {
+            claims_list.sort_by_key(|claim| std::cmp::Reverse(claim.ts));
+        } else {
+            claims_list.sort_by_key(|claim| claim.expires_at);
+        }
+        if let Some(n) = limit {
+            claims_list.truncate(n);
+        }
+        claims_list.into_iter().cloned().collect()
+    }
+
+    fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+        v.sort();
+        v
+    }
+
+    fn arb_patterns() -> impl Strategy<Value = Vec<String>> {
+        proptest::collection::vec(arb_pattern(), 1..3)
+    }
+
+    proptest! {
+        #[test]
+        fn stake_matches_legacy(log in arb_log(), now in arb_now(), patterns in arb_patterns()) {
+            let set = ClaimSet::fold(&log);
+            let new = stake_conflicts(&set, &patterns, now);
+            prop_assert_eq!(new.is_empty(), legacy_stake_allowed(&log, &patterns, now));
+            prop_assert_eq!(
+                sorted(new),
+                sorted(legacy_conflicts_including_self(&patterns, &log, now))
+            );
+        }
+
+        #[test]
+        fn check_matches_legacy(
+            log in arb_log(),
+            now in arb_now(),
+            path in arb_pattern(),
+            me in proptest::sample::select(AGENTS),
+        ) {
+            let set = ClaimSet::fold(&log);
+            let requested = [path.clone()];
+            let new: Vec<_> = set
+                .conflicts(&requested, Some(me), now)
+                .into_iter()
+                .map(|c| (c.claim.agent.clone(), c.held.to_string(), c.claim.expires_at))
+                .collect();
+            prop_assert_eq!(sorted(new), sorted(legacy_check(log, &path, me, now)));
+        }
+
+        #[test]
+        fn extend_and_release_select_as_legacy(
+            log in arb_owner_stable_log(),
+            now in arb_now(),
+            me in proptest::sample::select(AGENTS),
+            patterns in arb_patterns(),
+            release_all in any::<bool>(),
+        ) {
+            let set = ClaimSet::fold(&log);
+            let ids = |v: &[&FileClaim]| sorted(v.iter().map(|c| c.id).collect::<Vec<_>>());
+            // extend_claims
+            let wanted = |c: &FileClaim| {
+                c.patterns.iter().any(|p| patterns.iter().any(|q| claim_pattern::overlap(p, q)))
+            };
+            let new = select_own(&set, me, now, wanted);
+            let (chosen, owned) = legacy_select_own(log.clone(), me, now, wanted);
+            prop_assert_eq!(ids(&new.chosen), sorted(chosen));
+            prop_assert_eq!(ids(&new.owned), sorted(owned));
+            // release
+            let wanted = |c: &FileClaim| {
+                release_all
+                    || patterns.iter().any(|p| c.patterns.iter().any(|q| same_claim_pattern(q, p)))
+            };
+            let new = select_own(&set, me, now, wanted);
+            let (chosen, owned) = legacy_select_own(log, me, now, wanted);
+            prop_assert_eq!(ids(&new.chosen), sorted(chosen));
+            prop_assert_eq!(ids(&new.owned), sorted(owned));
+        }
+
+        #[test]
+        fn list_matches_legacy(
+            log in arb_log(),
+            now in arb_now(),
+            show_all in any::<bool>(),
+            mine in proptest::option::of(proptest::sample::select(AGENTS)),
+            since in proptest::option::of(arb_now()),
+            limit in proptest::option::of(0usize..6),
+            recency in any::<bool>(),
+        ) {
+            let set = ClaimSet::fold(&log);
+            // `claims` sorts by recency whenever --limit is given.
+            let by_recency = recency || limit.is_some();
+            let filter = ListFilter { show_all, mine, since, by_recency, limit };
+            // `claims list` never shows `owner`, the one field the owner
+            // rule can change.
+            let unowned = |c: FileClaim| FileClaim { owner: None, ..c };
+            let new: Vec<FileClaim> =
+                list_claims(&set, &filter, now).into_iter().cloned().map(unowned).collect();
+            let old: Vec<FileClaim> = legacy_list(
+                log, show_all, mine.is_some(), mine.unwrap_or_default(), since, by_recency, limit, now,
+            )
+            .into_iter()
+            .map(unowned)
+            .collect();
+            if by_recency {
+                // Every `ts` is distinct, so the order is total.
+                prop_assert_eq!(new, old);
+            } else {
+                // Equal expiries tie; the old order among them was hash order.
+                let key = |v: &[FileClaim]| {
+                    sorted(v.iter().map(|c| (c.expires_at, c.id)).collect::<Vec<_>>())
+                };
+                prop_assert_eq!(key(&new), key(&old));
+                prop_assert!(new.windows(2).all(|w| w[0].expires_at <= w[1].expires_at));
+            }
+        }
+    }
 }

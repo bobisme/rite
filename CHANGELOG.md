@@ -59,6 +59,54 @@ All notable changes to this project are documented here. This project adheres to
 - **`claims refresh a b` refreshes claims matching either pattern.** It used
   to join them into the single pattern `a b`.
 
+### Changed
+
+- **One claims model.** `claims`, hooks, spawn leases, `rite sessions`,
+  `rite status` and the TUI now read `claims.jsonl` through one fold
+  (`core::claims::ClaimSet`) instead of nine hand-written copies. Where the
+  copies disagreed, one rule now applies, and you can see the result:
+  - **Expiry boundary.** A claim is held while `expires_at > now`. At
+    `expires_at == now` it has expired. Before, `claims stake|check|release|
+    refresh|list` and `rite status` still counted it as held. The TUI showed
+    an `agent://` holder as online for up to a second after expiry.
+    `claims list --all` labels a claim that expires at that instant as
+    `expired`.
+  - **Session owner is sticky.** When a claim is bound to a session
+    attachment (`owner`) and a later record for it has no owner, the claim
+    keeps the owner. A rite older than the `owner` field writes records like
+    that. `rite sessions` already folded claims this way. Now
+    `claims release` and `claims refresh` do too, so they skip such a claim
+    ("owned by session attachment ...") and do not release or extend it.
+  - **A damaged claims log stops decisions.** When `claims.jsonl` has a line
+    this build cannot read, rite refuses every decision that grants,
+    extends or releases a claim, or reports a path as free. The error names
+    the file and the count of unreadable records and damaged fields; run
+    `rite doctor` and repair the file. Before, most of these decisions
+    skipped the bad line and continued, so a torn record could hide the
+    claim that should block them. The affected commands:
+    - `claims stake`, `claims release` and `claims refresh` fail and write
+      nothing.
+    - Hook `claim_available` conditions, hook claims and spawn leases treat
+      the pattern as held, so the hook does not fire.
+    - `hooks test` fails. `hooks drain --dry-run` reports
+      `claims log unreadable`, not `would spawn`. It used to read an
+      unreadable log as empty.
+    - `rite status` fails. Agents read it before they assume a path is free.
+    - `rite sessions reserve|attach|detach|renew` refuse while reconciling
+      the claims log, before they write any session record. Before, the
+      refusal came later, at the claim write. The message now also counts
+      damaged fields.
+
+    `claims check` already failed closed (exit 2), and still does.
+    Listings (`claims list`, `sessions list`, the TUI) still show the
+    records they could read, with a warning on stderr.
+  - **Deterministic order.** `claims check` conflicts, the conflict list
+    from a refused `claims stake`, `rite status` claims, and `claims list`
+    claims with equal expiry now come in log order. Before, they came in
+    hash order. If more than one claim holds an `agent://` identity (the
+    session protocol prevents this), `rite sessions` now picks the first in
+    log order.
+
 ## [0.35.1] - 2026-09-18
 
 ### Changed

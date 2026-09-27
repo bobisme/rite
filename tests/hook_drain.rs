@@ -263,6 +263,27 @@ fn test_sweep_does_not_spawn_while_lease_is_held() {
     );
 }
 
+/// A dry run reports a held lease as held, not as a spawn it would make.
+#[test]
+fn test_drain_dry_run_reports_a_held_lease() {
+    let project = TestProject::with_name("drain-dry-run-held");
+    let (_hook_id, log) = add_hook(&project, &["--lease", "--lease-ttl", "600"]);
+
+    send(&project, "rite", "@worker first", "ops");
+    log.wait_for(1);
+    send(&project, "rite", "@worker second", "ops");
+
+    let out = project.run_rite_with_env(
+        &["hooks", "drain", "--dry-run", "--format", "json"],
+        Some("ops"),
+    );
+    out.assert_success();
+    let parsed: Value = serde_json::from_str(&out.stdout_str()).expect("valid json");
+    let drained = parsed["drained"].as_array().expect("drained array");
+    assert_eq!(drained.len(), 1, "one stranded queue: {drained:?}");
+    assert_eq!(drained[0]["outcome"], "lease held");
+}
+
 /// A spawn that succeeds empties its queue, so it cannot repeat. A spawn that
 /// *fails* correctly leaves its batch queued — and that is the storm the floor
 /// exists to bound: without it, every rite command run by any agent anywhere
@@ -362,6 +383,38 @@ fn test_drain_dry_run_reports_without_delivering() {
         1,
         "a dry run must not deliver the trigger"
     );
+}
+
+/// "would spawn" says the lease is free, so a dry run decides it the way the
+/// real sweep does: a damaged claims log never reports a spawn (bn-14u3; it
+/// used to read the log leniently, and an unreadable one as empty).
+#[test]
+fn test_drain_dry_run_does_not_report_a_spawn_over_a_damaged_claims_log() {
+    let project = TestProject::with_name("drain-dry-run-damaged");
+    let (_hook_id, log) = leased_hook(&project);
+
+    send(&project, "rite", "@worker first", "ops");
+    log.wait_for(1);
+    send(&project, "rite", "@worker second", "ops");
+    wait_for_lease_to_lapse();
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(project.data_path().join("claims.jsonl"))
+        .unwrap();
+    writeln!(f, r#"{{"not":"a claim"}}"#).unwrap();
+
+    let out = project.run_rite_with_env(
+        &["hooks", "drain", "--dry-run", "--format", "json"],
+        Some("ops"),
+    );
+    out.assert_success();
+    let parsed: Value = serde_json::from_str(&out.stdout_str()).expect("valid json");
+    let drained = parsed["drained"].as_array().expect("drained array");
+    assert_eq!(drained.len(), 1, "one stranded queue: {drained:?}");
+    assert_eq!(drained[0]["outcome"], "claims log unreadable");
+    assert_eq!(log.settle().len(), 1, "a dry run must not spawn");
 }
 
 /// The escape hatch: deliver now, without waiting for traffic or for the
@@ -798,5 +851,104 @@ fn test_discard_by_hook_id_spares_other_queues() {
     assert_eq!(
         left[0]["hook_id"], second_id,
         "the surviving queue belongs to the hook that was not named"
+    );
+}
+
+fn damage_claims_log(project: &TestProject) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(project.data_path().join("claims.jsonl"))
+        .unwrap();
+    writeln!(f, r#"{{"not":"a claim"}}"#).unwrap();
+}
+
+/// A hook claim is a grant: over a damaged claims log the hook does not fire,
+/// since the unreadable line may be the claim that holds its agent (bn-14u3;
+/// it used to skip the line and stake beside it).
+#[test]
+fn test_hook_claim_is_refused_over_a_damaged_claims_log() {
+    let project = TestProject::with_name("hook-claim-damaged");
+    let (_hook_id, log) = add_hook(&project, &["--claim", "agent://responder", "--ttl", "600"]);
+    damage_claims_log(&project);
+
+    send(&project, "rite", "@worker first", "ops");
+    assert_eq!(log.settle().len(), 0, "no spawn over a damaged claims log");
+}
+
+/// `hooks test` reports whether the lease is free, so it refuses a damaged
+/// claims log instead of answering from the lines it could read.
+#[test]
+fn test_hooks_test_fails_over_a_damaged_claims_log() {
+    let project = TestProject::with_name("hooks-test-damaged");
+    let (hook_id, _log) = leased_hook(&project);
+    project
+        .run_rite_with_env(&["hooks", "test", &hook_id], Some("ops"))
+        .assert_success();
+    damage_claims_log(&project);
+
+    let out = project.run_rite_with_env(&["hooks", "test", &hook_id], Some("ops"));
+    out.assert_failure();
+    assert!(
+        out.stderr_contains("unreadable record"),
+        "got: {}",
+        out.stderr_str()
+    );
+}
+
+/// A claim-available condition reports a pattern free, so `hooks test`
+/// refuses a damaged claims log rather than evaluate it from the readable
+/// lines.
+#[test]
+fn test_claim_available_condition_fails_over_a_damaged_claims_log() {
+    let project = TestProject::with_name("claim-available-damaged");
+    let cwd = project.work_dir().display().to_string();
+    project
+        .run_rite_with_env(
+            &[
+                "hooks",
+                "add",
+                "--channel",
+                "rite",
+                "--claim",
+                "hook://x",
+                "--ttl",
+                "600",
+                "--cwd",
+                &cwd,
+                "--",
+                "true",
+            ],
+            Some("ops"),
+        )
+        .assert_success();
+    let hook_id = json_lines(&hooks_file(&project))
+        .pop()
+        .expect("hooks add must write a record")["id"]
+        .as_str()
+        .expect("hook id")
+        .to_string();
+    let test = |project: &TestProject| {
+        project.run_rite_with_env(
+            &["hooks", "test", &hook_id, "--format", "json"],
+            Some("ops"),
+        )
+    };
+    let ok = test(&project);
+    ok.assert_success();
+    assert!(
+        ok.stdout_contains("\"condition_result\": true"),
+        "{}",
+        ok.stdout_str()
+    );
+
+    damage_claims_log(&project);
+    let out = test(&project);
+    out.assert_failure();
+    assert!(
+        out.stderr_contains("unreadable record"),
+        "got: {}",
+        out.stderr_str()
     );
 }

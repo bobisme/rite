@@ -47,8 +47,6 @@
 //!   older than `PENDING_TTL_SECS` and releases claims owned by attachments
 //!   that are no longer reserved. Both repairs are themselves conditional.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
@@ -59,7 +57,7 @@ use super::OutputFormat;
 use super::format::format_output;
 use super::mentions::MentionFilter;
 use crate::core::claim::{ClaimEvent, FileClaim};
-use crate::core::claim_pattern;
+use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::Message;
 use crate::core::project::{adapters_path, claims_path, data_dir, local_dir, sessions_path};
@@ -69,7 +67,7 @@ use crate::core::session::{
     reserved_for_session,
 };
 use crate::storage::jsonl::{
-    ScanIssues, append_if_reporting, read_records, read_records_reporting, with_exclusive_read,
+    ScanIssues, append_if_reporting, read_records_reporting, with_exclusive_read,
 };
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
@@ -143,57 +141,25 @@ where
 }
 
 /// Compare-and-append on the claims log with the same fail-closed rule: the
-/// predicate sees the latest state per claim id from the locked snapshot,
-/// and nothing is written if any record in it was unreadable.
+/// predicate sees the folded claims (`core::claims::ClaimSet`, whose `owner`
+/// is sticky) from the locked snapshot, and nothing is written if any record
+/// in it was unreadable.
 fn append_claim_if<F>(record: &FileClaim, predicate: F) -> Result<bool>
 where
-    F: FnOnce(&HashMap<Ulid, FileClaim>) -> bool,
+    F: FnOnce(&ClaimSet) -> bool,
 {
-    let damaged: std::cell::RefCell<Option<ScanIssues>> = std::cell::RefCell::new(None);
-    let appended = append_if_reporting(&claims_path(), record, |existing, issues| {
-        if !issues.is_empty() {
-            *damaged.borrow_mut() = Some(issues.clone());
-            return false;
-        }
-        predicate(&fold_claims(existing))
-    })
-    .with_context(|| "Failed to write claim record")?;
-    if let Some(issues) = damaged.into_inner() {
-        bail!(
-            "{} has {} unreadable record(s); refusing to change occupancy. Repair the file, then retry.",
-            claims_path().display(),
-            issues.skipped.len()
-        );
-    }
-    Ok(appended)
+    claimset::append_if(&claims_path(), record, predicate)
+        .with_context(|| "Failed to write claim record")
 }
 
-/// Latest state per claim id.
-fn latest_claims() -> Result<HashMap<Ulid, FileClaim>> {
-    let path = claims_path();
-    if !path.exists() {
-        return Ok(HashMap::new());
-    }
-    let all: Vec<FileClaim> = read_records(&path)?;
-    Ok(fold_claims(&all))
+/// The claims log, for a decision: a damaged record is an error.
+fn latest_claims() -> Result<ClaimSet> {
+    claimset::read_for_decision(&claims_path())
 }
 
-/// Latest state per claim id. `owner` is sticky: a later record for the same
-/// id that lacks it (written by a rite that predates the field) does not
-/// erase it, so an old binary's extension cannot turn an owned claim into an
-/// ownerless one.
-fn fold_claims(existing: &[FileClaim]) -> HashMap<Ulid, FileClaim> {
-    let mut latest: HashMap<Ulid, FileClaim> = HashMap::new();
-    for c in existing {
-        let mut next = c.clone();
-        if next.owner.is_none()
-            && let Some(prev) = latest.get(&c.id)
-        {
-            next.owner = prev.owner.clone();
-        }
-        latest.insert(c.id, next);
-    }
-    latest
+/// The claims log, for display: what could be read.
+fn claims_for_display() -> Result<ClaimSet> {
+    claimset::read_for_display(&claims_path())
 }
 
 /// The principal an owned occupancy claim is written under. Not the agent's
@@ -203,25 +169,6 @@ fn fold_claims(existing: &[FileClaim]) -> HashMap<Ulid, FileClaim> {
 /// the claim still blocks a responder.
 fn occupancy_principal(attachment: Ulid) -> String {
     format!("session:{attachment}")
-}
-
-/// Who holds `pattern` right now, if anyone. `claims` is the latest state
-/// per claim id; expiry counts as not held even though `active` stays true.
-fn holder_of(
-    pattern: &str,
-    claims: &HashMap<Ulid, FileClaim>,
-    now: DateTime<Utc>,
-) -> Option<FileClaim> {
-    claims
-        .values()
-        .find(|c| {
-            c.active
-                && c.expires_at > now
-                && c.patterns
-                    .iter()
-                    .any(|p| claim_pattern::overlap(p, pattern))
-        })
-        .cloned()
 }
 
 fn owned_by(claim: &FileClaim, attachment: Ulid) -> bool {
@@ -256,7 +203,7 @@ fn still_reserved(attachment: Ulid) -> bool {
 /// `attachment`, under the claims lock. Returns whether a release was written.
 fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
     let claims = latest_claims()?;
-    let Some(claim) = claims.get(&claim_id) else {
+    let Some(claim) = claims.get(claim_id) else {
         return Ok(false);
     };
     if !claim.active || !owned_by(claim, attachment) {
@@ -265,7 +212,7 @@ fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
     let release = claim.release();
     let released = append_claim_if(&release, |latest| {
         latest
-            .get(&claim_id)
+            .get(claim_id)
             .is_some_and(|c| c.active && owned_by(c, attachment))
     })?;
     if released {
@@ -283,10 +230,10 @@ fn release_owned(claim_id: Ulid, attachment: Ulid) -> Result<bool> {
 /// written.
 fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool> {
     let claims = latest_claims()?;
-    let Some(claim) = claims.get(&claim_id) else {
+    let Some(claim) = claims.get(claim_id) else {
         return Ok(false);
     };
-    if !claim.active || claim.expires_at <= Utc::now() || !owned_by(claim, from) {
+    if !claimset::is_active(claim, Utc::now()) || !owned_by(claim, from) {
         return Ok(false);
     }
     let mut handback = claim
@@ -299,8 +246,9 @@ fn hand_back(claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> Result<bool
     // under the claims lock, so a committed attachment never loses its claim
     // to the one it replaced.
     let written = append_claim_if(&handback, |latest| {
-        holder_of(pattern, latest, Utc::now())
-            .is_some_and(|h| h.id == claim_id && owned_by(&h, from))
+        latest
+            .holder_of(pattern, Utc::now())
+            .is_some_and(|h| h.id == claim_id && owned_by(h, from))
             && sessions_under_claims_lock().is_some_and(|state| {
                 let attached = |id: Ulid| {
                     state
@@ -380,8 +328,7 @@ fn occupy(
     extended.id = claim_id;
     extended.event = ClaimEvent::Extended;
     if append_claim_if(&extended, |latest| {
-        holder_of(pattern, latest, Utc::now()).is_some_and(|h| entitled(&h))
-            && still_reserved(attachment)
+        latest.holder_of(pattern, Utc::now()).is_some_and(entitled) && still_reserved(attachment)
     })? {
         auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Extended(extended));
@@ -396,7 +343,7 @@ fn occupy(
     .with_owner(attachment.to_string());
     created.id = claim_id;
     if append_claim_if(&created, |latest| {
-        holder_of(pattern, latest, Utc::now()).is_none() && still_reserved(attachment)
+        latest.holder_of(pattern, Utc::now()).is_none() && still_reserved(attachment)
     })? {
         auto_commit_after_claim(&data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Staked(created));
@@ -413,7 +360,8 @@ fn occupy(
             pattern
         );
     }
-    match holder_of(pattern, &latest_claims()?, Utc::now()) {
+    let claims = claims_for_display()?;
+    match claims.holder_of(pattern, Utc::now()) {
         Some(held) if held.owner.is_some() || held.agent.eq_ignore_ascii_case(agent) => {
             match &held.owner {
                 None => bail!(
@@ -509,15 +457,8 @@ fn reconcile(agent: &str) -> Result<()> {
         .collect();
     let pattern = occupancy_pattern(agent);
     let now = Utc::now();
-    for claim in latest_claims()?.values() {
-        if !(claim.active && claim.expires_at > now)
-            || !claim
-                .patterns
-                .iter()
-                .any(|p| claim_pattern::overlap(p, &pattern))
-        {
-            continue;
-        }
+    let claims = latest_claims()?;
+    for claim in claims.holders(&pattern, now) {
         let Some(owner) = claim.owner.as_deref().and_then(|o| o.parse::<Ulid>().ok()) else {
             continue;
         };
@@ -586,18 +527,18 @@ fn commit_fenced(
 ) -> Result<CommitOutcome> {
     let session_id = bound.session.clone();
     with_exclusive_read::<FileClaim, CommitOutcome, _>(&claims_path(), |existing, issues| {
-        if !issues.is_empty() {
-            bail!(
-                "{} has {} unreadable record(s); refusing to commit an attachment. Repair the file, then retry.",
+        let snapshot = match ClaimSet::from_log(existing, issues) {
+            Ok(set) => set,
+            Err(damage) => bail!(
+                "{} has {damage}; refusing to commit an attachment. Repair the file, then retry.",
                 claims_path().display(),
-                issues.skipped.len()
-            );
-        }
-        let ours = |claims: &HashMap<Ulid, FileClaim>| {
-            holder_of(pattern, claims, Utc::now())
-                .is_some_and(|h| h.id == claim_id && owned_by(&h, attachment))
+            ),
         };
-        let snapshot = fold_claims(existing);
+        let ours = |claims: &ClaimSet| {
+            claims
+                .holder_of(pattern, Utc::now())
+                .is_some_and(|h| h.id == claim_id && owned_by(h, attachment))
+        };
         if !ours(&snapshot) {
             return Ok(CommitOutcome::OccupancyLost);
         }
@@ -631,12 +572,12 @@ fn commit_fenced(
 /// claims-then-sessions order), so the answer describes one instant.
 fn reservation_is_live(claim_id: Ulid, attachment: Ulid, pattern: &str) -> Result<bool> {
     with_exclusive_read::<FileClaim, bool, _>(&claims_path(), |existing, issues| {
-        if !issues.is_empty() {
+        let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(false);
-        }
-        let latest = fold_claims(existing);
-        if !holder_of(pattern, &latest, Utc::now())
-            .is_some_and(|h| h.id == claim_id && owned_by(&h, attachment))
+        };
+        if !latest
+            .holder_of(pattern, Utc::now())
+            .is_some_and(|h| h.id == claim_id && owned_by(h, attachment))
         {
             return Ok(false);
         }
@@ -655,11 +596,12 @@ fn reservation_is_live(claim_id: Ulid, attachment: Ulid, pattern: &str) -> Resul
 pub fn attachment_holds_occupancy(agent: &str, attachment: Ulid) -> bool {
     let pattern = occupancy_pattern(agent);
     with_exclusive_read::<FileClaim, bool, _>(&claims_path(), |existing, issues| {
-        if !issues.is_empty() {
+        let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(false);
-        }
-        let latest = fold_claims(existing);
-        Ok(holder_of(&pattern, &latest, Utc::now()).is_some_and(|h| owned_by(&h, attachment)))
+        };
+        Ok(latest
+            .holder_of(&pattern, Utc::now())
+            .is_some_and(|h| owned_by(h, attachment)))
     })
     .unwrap_or(false)
 }
@@ -678,11 +620,13 @@ pub fn with_owned_occupancy<R>(
 ) -> Option<R> {
     let pattern = occupancy_pattern(agent);
     with_exclusive_read::<FileClaim, Option<R>, _>(&claims_path(), |existing, issues| {
-        if !issues.is_empty() {
+        let Ok(latest) = ClaimSet::from_log(existing, issues) else {
             return Ok(None);
-        }
-        let latest = fold_claims(existing);
-        if !holder_of(&pattern, &latest, Utc::now()).is_some_and(|h| owned_by(&h, attachment)) {
+        };
+        if !latest
+            .holder_of(&pattern, Utc::now())
+            .is_some_and(|h| owned_by(h, attachment))
+        {
             return Ok(None);
         }
         Ok(Some(action()))
@@ -1006,8 +950,8 @@ pub fn attach(options: AttachOptions) -> Result<()> {
             .with_context(|| format!("'{attachment}' is not an attachment id"))?;
         reconcile(&agent)?;
         let bound = bind_reservation(id, &options.session, &agent, options.ttl_secs)?;
-        let claims = latest_claims()?;
-        let claim = bound.claim_id.and_then(|cid| claims.get(&cid).cloned());
+        let claims = claims_for_display()?;
+        let claim = bound.claim_id.and_then(|cid| claims.get(cid).cloned());
         let pattern = occupancy_pattern(&agent);
         let output = AttachOutput {
             attachment_id: id,
@@ -1503,7 +1447,7 @@ struct ListOutput {
 /// Session infos for every live attachment, for other commands to embed.
 pub fn live_sessions() -> Result<Vec<SessionInfo>> {
     let state = load_state()?;
-    let claims = latest_claims()?;
+    let claims = claims_for_display()?;
     let now = Utc::now();
     Ok(state
         .iter()
@@ -1516,16 +1460,15 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-fn info_for(
-    r: &SessionRecord,
-    claims: &HashMap<Ulid, FileClaim>,
-    now: DateTime<Utc>,
-) -> SessionInfo {
+fn info_for(r: &SessionRecord, claims: &ClaimSet, now: DateTime<Utc>) -> SessionInfo {
     let pattern = occupancy_pattern(&r.agent);
-    let owned = r.claim_id.and_then(|cid| claims.get(&cid));
+    let owned = r.claim_id.and_then(|cid| claims.get(cid));
     let occupancy = if !r.is_attached() {
         "none"
-    } else if holder_of(&pattern, claims, now).is_some_and(|h| Some(h.id) == r.claim_id) {
+    } else if claims
+        .holder_of(&pattern, now)
+        .is_some_and(|h| Some(h.id) == r.claim_id)
+    {
         "held"
     } else if owned.is_some_and(|c| c.active) {
         "lapsed"
@@ -1573,7 +1516,7 @@ pub fn list(
             sessions_path().display()
         );
     }
-    let claims = latest_claims()?;
+    let claims = claims_for_display()?;
     let now = Utc::now();
     let sessions: Vec<SessionInfo> = state
         .iter()
@@ -1824,12 +1767,12 @@ pub fn push_deliveries(msg: &Message, channel: &str, sender: &str) -> Vec<Delive
         let pattern = occupancy_pattern(&r.agent);
         let spawned =
             with_exclusive_read::<FileClaim, Option<_>, _>(&claims_path(), |existing, issues| {
-                if !issues.is_empty() {
+                let Ok(latest) = ClaimSet::from_log(existing, issues) else {
                     return Ok(None);
-                }
-                let latest = fold_claims(existing);
-                let occupied = holder_of(&pattern, &latest, Utc::now())
-                    .is_some_and(|h| Some(h.id) == r.claim_id && owned_by(&h, r.attachment_id));
+                };
+                let occupied = latest
+                    .holder_of(&pattern, Utc::now())
+                    .is_some_and(|h| Some(h.id) == r.claim_id && owned_by(h, r.attachment_id));
                 if !occupied {
                     return Ok(None);
                 }
@@ -2092,4 +2035,80 @@ fn wait_push(spawned: PushChild, is_codex: bool) -> std::result::Result<(), Push
         reason,
         session_gone,
     })
+}
+
+/// Differential tests: the session protocol's claim reads on [`ClaimSet`]
+/// against `fold_claims` and `holder_of` as they were before bn-14u3
+/// (transcribed from 0307d18). They already inherited `owner` and used
+/// `expires_at > now`, so the fold must match on every undamaged log. The
+/// old `holder_of` returned whichever holder hash order found first; where
+/// more than one claim holds a pattern the new one names the first in log
+/// order, so the test checks it is one of the old candidates.
+#[cfg(test)]
+mod legacy_differential {
+    use super::*;
+    use crate::core::claim_pattern;
+    use crate::core::claims::testgen::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    fn legacy_fold_claims(existing: &[FileClaim]) -> HashMap<Ulid, FileClaim> {
+        let mut latest: HashMap<Ulid, FileClaim> = HashMap::new();
+        for c in existing {
+            let mut next = c.clone();
+            if next.owner.is_none()
+                && let Some(prev) = latest.get(&c.id)
+            {
+                next.owner = prev.owner.clone();
+            }
+            latest.insert(c.id, next);
+        }
+        latest
+    }
+
+    /// Every claim the old `holder_of` could have returned.
+    fn legacy_holder_candidates(
+        pattern: &str,
+        claims: &HashMap<Ulid, FileClaim>,
+        now: DateTime<Utc>,
+    ) -> Vec<Ulid> {
+        claims
+            .values()
+            .filter(|c| {
+                c.active
+                    && c.expires_at > now
+                    && c.patterns
+                        .iter()
+                        .any(|p| claim_pattern::overlap(p, pattern))
+            })
+            .map(|c| c.id)
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn fold_and_holder_match_legacy(
+            log in arb_log(),
+            now in arb_now(),
+            pattern in arb_pattern(),
+        ) {
+            let set = ClaimSet::fold(&log);
+            let old = legacy_fold_claims(&log);
+            prop_assert_eq!(set.latest().len(), old.len());
+            for (id, claim) in &old {
+                prop_assert_eq!(set.get(*id), Some(claim));
+            }
+            let candidates = legacy_holder_candidates(&pattern, &old, now);
+            match set.holder_of(&pattern, now) {
+                None => prop_assert!(candidates.is_empty()),
+                Some(h) => prop_assert!(candidates.contains(&h.id)),
+            }
+            // `reconcile` walks every holder.
+            let mut holders: Vec<Ulid> = set.holders(&pattern, now).map(|c| c.id).collect();
+            let mut candidates = candidates;
+            holders.sort();
+            candidates.sort();
+            prop_assert_eq!(holders, candidates);
+        }
+    }
 }

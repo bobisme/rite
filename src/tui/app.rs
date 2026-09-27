@@ -9,7 +9,7 @@ use tui_textarea::TextArea;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::core::claim::FileClaim;
+use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_last_n_messages, read_messages_from_offset};
 use crate::core::project::{channel_path, channels_dir, claims_path, state_path, statuses_path};
@@ -715,56 +715,10 @@ impl App {
 
         // 1) Read claims for presence (online/afk)
         //    An agent is Online if they hold ANY active claim, not just agent:// claims.
-        if let Ok(all_claims) = read_records::<FileClaim>(&claims_path()) {
-            // Build latest state per claim ID
-            let mut active: std::collections::HashMap<ulid::Ulid, FileClaim> =
-                std::collections::HashMap::new();
-            for claim in all_claims {
-                active.insert(claim.id, claim);
-            }
-
-            // Sort by timestamp for deterministic processing
-            let mut sorted: Vec<_> = active.values().collect();
-            sorted.sort_by_key(|c| c.ts);
-
-            // First pass: extract agent names from agent:// patterns (for display name mapping)
-            for claim in &sorted {
-                for pattern in &claim.patterns {
-                    if let Some(agent_name) = pattern.strip_prefix("agent://") {
-                        let time_remaining = (claim.expires_at - now).num_seconds();
-                        let time_since_update = (now - claim.ts).num_seconds();
-
-                        let is_subagent = agent_name.contains('/');
-                        let status = if claim.active && time_remaining >= 0 {
-                            AgentStatus::Online
-                        } else if !is_subagent && time_since_update < 86400 {
-                            AgentStatus::Afk
-                        } else {
-                            continue;
-                        };
-                        agent_map.insert(agent_name.to_string(), (status, None));
-                    }
-                }
-            }
-
-            // Second pass: check ALL claims by agent field — any valid claim means Online
-            for claim in &sorted {
-                let is_subagent = claim.agent.contains('/');
-                if claim.is_valid() {
-                    // Agent holds an active, non-expired claim — they're Online
-                    agent_map
-                        .entry(claim.agent.clone())
-                        .and_modify(|(s, _)| *s = AgentStatus::Online)
-                        .or_insert((AgentStatus::Online, None));
-                } else if !is_subagent {
-                    let time_since_update = (now - claim.ts).num_seconds();
-                    if time_since_update < 86400 {
-                        // Recently active but no valid claims — Afk (don't downgrade Online)
-                        agent_map
-                            .entry(claim.agent.clone())
-                            .or_insert((AgentStatus::Afk, None));
-                    }
-                }
+        // A display: whatever part of the log could be read.
+        if let Ok(claims) = claimset::read_for_display(&claims_path()) {
+            for (agent, status) in claim_presence(&claims, now) {
+                agent_map.insert(agent, (status, None));
             }
         }
 
@@ -1150,6 +1104,159 @@ fn count_new_messages(path: &Path, start: u64, end: u64) -> usize {
 
     // Count newlines
     buffer[..bytes_read].iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Who looks online from the claims alone: an agent holding any claim is
+/// Online, and one whose claim changed in the last day is Afk. An
+/// `agent://` claim also names an identity (for display-name mapping).
+fn claim_presence(
+    claims: &ClaimSet,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::collections::HashMap<String, AgentStatus> {
+    let mut agent_map: std::collections::HashMap<String, AgentStatus> =
+        std::collections::HashMap::new();
+
+    // Sort by timestamp for deterministic processing
+    let mut sorted: Vec<_> = claims.latest().iter().collect();
+    sorted.sort_by_key(|c| c.ts);
+
+    // First pass: extract agent names from agent:// patterns (for display name mapping)
+    for claim in &sorted {
+        for pattern in &claim.patterns {
+            if let Some(agent_name) = pattern.strip_prefix("agent://") {
+                let time_since_update = (now - claim.ts).num_seconds();
+
+                let is_subagent = agent_name.contains('/');
+                let status = if claimset::is_active(claim, now) {
+                    AgentStatus::Online
+                } else if !is_subagent && time_since_update < 86400 {
+                    AgentStatus::Afk
+                } else {
+                    continue;
+                };
+                agent_map.insert(agent_name.to_string(), status);
+            }
+        }
+    }
+
+    // Second pass: check ALL claims by agent field — any held claim means Online
+    for claim in &sorted {
+        let is_subagent = claim.agent.contains('/');
+        if claimset::is_active(claim, now) {
+            agent_map.insert(claim.agent.clone(), AgentStatus::Online);
+        } else if !is_subagent {
+            let time_since_update = (now - claim.ts).num_seconds();
+            if time_since_update < 86400 {
+                // Recently active but no held claims — Afk (don't downgrade Online)
+                agent_map
+                    .entry(claim.agent.clone())
+                    .or_insert(AgentStatus::Afk);
+            }
+        }
+    }
+    agent_map
+}
+
+#[cfg(test)]
+mod claim_presence_tests {
+    use super::*;
+    use crate::core::claim::FileClaim;
+    use chrono::{Duration, Utc};
+
+    /// A lapsed claim marks its holder Afk for a day, never a sub-agent.
+    #[test]
+    fn lapsed_claims_mark_afk_for_one_day_and_never_subagents() {
+        let now = Utc::now();
+        let lapsed = |agent: &str, pattern: &str, age_secs: i64| {
+            let mut c = FileClaim::new(agent, vec![pattern.to_string()], 60);
+            c.ts = now - Duration::seconds(age_secs);
+            c.expires_at = now - Duration::seconds(1);
+            c
+        };
+        let set = ClaimSet::fold(&[
+            lapsed("recent", "agent://recent", 86399),
+            lapsed("old", "agent://old", 86400),
+            lapsed("lead/sub", "agent://lead/sub", 10),
+        ]);
+        let map = claim_presence(&set, now);
+        assert_eq!(map.get("recent"), Some(&AgentStatus::Afk));
+        assert_eq!(map.get("old"), None, "a day-old claim says nothing");
+        assert_eq!(map.get("lead/sub"), None, "sub-agents are never Afk");
+    }
+}
+
+/// Differential test: `claim_presence` against the claims pass of
+/// `update_agent_statuses` before bn-14u3 (transcribed from 0307d18). The
+/// old code used `now <= expires_at` and, for `agent://` patterns,
+/// `(expires_at - now).num_seconds() >= 0`, which holds up to a second after
+/// expiry; generated input stays a second clear of that boundary. Every generated `ts` is distinct, so
+/// the old sort by `ts` was already deterministic.
+#[cfg(test)]
+mod legacy_differential {
+    use super::*;
+    use crate::core::claim::FileClaim;
+    use crate::core::claims::testgen::*;
+    use chrono::{DateTime, Utc};
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    fn legacy(all_claims: Vec<FileClaim>, now: DateTime<Utc>) -> HashMap<String, AgentStatus> {
+        let mut agent_map: HashMap<String, (AgentStatus, Option<String>)> = HashMap::new();
+        let mut active: HashMap<ulid::Ulid, FileClaim> = HashMap::new();
+        for claim in all_claims {
+            active.insert(claim.id, claim);
+        }
+        let mut sorted: Vec<_> = active.values().collect();
+        sorted.sort_by_key(|c| c.ts);
+        for claim in &sorted {
+            for pattern in &claim.patterns {
+                if let Some(agent_name) = pattern.strip_prefix("agent://") {
+                    let time_remaining = (claim.expires_at - now).num_seconds();
+                    let time_since_update = (now - claim.ts).num_seconds();
+                    let is_subagent = agent_name.contains('/');
+                    let status = if claim.active && time_remaining >= 0 {
+                        AgentStatus::Online
+                    } else if !is_subagent && time_since_update < 86400 {
+                        AgentStatus::Afk
+                    } else {
+                        continue;
+                    };
+                    agent_map.insert(agent_name.to_string(), (status, None));
+                }
+            }
+        }
+        for claim in &sorted {
+            let is_subagent = claim.agent.contains('/');
+            // `FileClaim::is_valid` at 0307d18, with its clock lifted.
+            if claim.active && now <= claim.expires_at {
+                agent_map
+                    .entry(claim.agent.clone())
+                    .and_modify(|(s, _)| *s = AgentStatus::Online)
+                    .or_insert((AgentStatus::Online, None));
+            } else if !is_subagent {
+                let time_since_update = (now - claim.ts).num_seconds();
+                if time_since_update < 86400 {
+                    agent_map
+                        .entry(claim.agent.clone())
+                        .or_insert((AgentStatus::Afk, None));
+                }
+            }
+        }
+        agent_map.into_iter().map(|(k, (s, _))| (k, s)).collect()
+    }
+
+    proptest! {
+        #[test]
+        fn claim_presence_matches_legacy(log in arb_log(), now in arb_now()) {
+            // The old `agent://` pass compared whole seconds truncated toward
+            // zero, so its boundary was up to a second late. Stay clear of it.
+            prop_assume!(log.iter().all(|c| {
+                c.expires_at > now || c.expires_at <= now - chrono::Duration::seconds(1)
+            }));
+            let new = claim_presence(&ClaimSet::fold(&log), now);
+            prop_assert_eq!(new, legacy(log, now));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,8 @@ use std::path::Path;
 
 use super::OutputFormat;
 use crate::core::claim::FileClaim;
-use crate::core::hook::Hook;
+use crate::core::claim_pattern;
+use crate::core::hook::{Hook, HookCondition};
 use crate::core::identity::resolve_agent;
 use crate::core::message::Message;
 use crate::core::names::is_valid_name;
@@ -178,6 +179,9 @@ pub fn run(format: OutputFormat) -> Result<()> {
 
     // Check 10: hooks that cannot possibly run (dead cwd, missing command)
     check_hooks_runnable(&mut report);
+
+    // Check 10b: hooks whose stored claim pattern does not parse
+    check_hooks_claim_patterns(&mut report);
 
     // Check 11: the data directory's git store still works
     check_data_repo_git(&mut report);
@@ -684,6 +688,70 @@ fn check_hooks_runnable(report: &mut DoctorReport) {
         suggestion: Some(
             "Repoint with `rite hooks set <id> --cwd <path>`, or remove with \
              `rite hooks remove <id>`. A hook for a project on another machine is fine."
+                .to_string(),
+        ),
+    });
+}
+
+/// Flag hooks whose stored claim pattern does not parse.
+///
+/// `hooks add` / `hooks set` reject an unparseable claim pattern before it
+/// is ever written (bn-1hy6), but a hook created before that check existed,
+/// or edited outside rite, can still have one on disk. Since bn-2tsg an
+/// invalid pattern fails closed rather than open — it overlaps every pattern
+/// in its namespace — so a hook stuck with one is not merely broken, it
+/// looks *busy* forever: `is_pattern_held` reports it held, the hook's gate
+/// never opens, and nothing distinguishes that from a legitimately busy
+/// claim. This is the only way such a hook becomes visible again.
+fn check_hooks_claim_patterns(report: &mut DoctorReport) {
+    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+    let active = crate::cli::hooks::build_active_hooks(&all_hooks);
+
+    let mut broken: Vec<String> = Vec::new();
+    for hook in active.values() {
+        let pattern = match &hook.condition {
+            HookCondition::ClaimAvailable { pattern } => Some(pattern),
+            HookCondition::MentionReceived { .. } => hook.claim_pattern.as_ref(),
+        };
+        let Some(pattern) = pattern else { continue };
+        if let Err(err) = claim_pattern::validate(pattern) {
+            broken.push(format!(
+                "{} (#{}) invalid claim pattern {:?}: {}",
+                hook.id, hook.channel, pattern, err
+            ));
+        }
+    }
+
+    if broken.is_empty() {
+        report.add(Check {
+            name: "hooks_claim_patterns".to_string(),
+            status: CheckStatus::Pass,
+            message: format!("All {} hook(s) have a valid claim pattern", active.len()),
+            suggestion: None,
+        });
+        return;
+    }
+
+    let shown: Vec<String> = broken.iter().take(MAX_SKIPPED_DETAILS).cloned().collect();
+    let mut message = format!(
+        "{} of {} hook(s) have an invalid claim pattern: {}",
+        broken.len(),
+        active.len(),
+        shown.join("; ")
+    );
+    if broken.len() > shown.len() {
+        message.push_str(&format!(" (+{} more)", broken.len() - shown.len()));
+    }
+
+    report.add(Check {
+        name: "hooks_claim_patterns".to_string(),
+        status: CheckStatus::Warn,
+        message,
+        suggestion: Some(
+            "An invalid claim pattern overlaps everything in its namespace and never \
+             releases, so the hook fires without ever actually running. Fix it with \
+             `rite hooks set <id> --claim <pattern>`, or remove the hook with \
+             `rite hooks remove <id>`."
                 .to_string(),
         ),
     });

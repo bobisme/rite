@@ -357,6 +357,107 @@ fn test_set_unknown_hook_fails() {
 
 /// The command can be replaced wholesale, which is what repointing a stale
 /// `--env-inherit` list needs.
+/// An unparseable claim pattern must never reach `hooks.jsonl`. Since
+/// bn-2tsg a stored invalid pattern overlaps everything in its namespace, so
+/// a hook with one would count as always held and never fire again — with
+/// no error until someone notices the hook is dead (bn-1hy6).
+#[test]
+fn test_add_rejects_invalid_claim_pattern() {
+    let project = TestProject::with_name("hook-add-bad-claim");
+    let cwd = project.work_dir().to_string_lossy().to_string();
+
+    let result = project.run_rite_with_env(
+        &[
+            "hooks",
+            "add",
+            "--channel",
+            "rite",
+            "--claim",
+            "src/[ab",
+            "--cwd",
+            &cwd,
+            "--release-on-exit",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ],
+        Some("ops"),
+    );
+    assert!(
+        !result.success(),
+        "an unparseable claim pattern must be rejected: {}",
+        result.stdout_str()
+    );
+    result.assert_stderr_contains("src/[ab");
+    result.assert_stderr_contains("unclosed character class");
+    assert!(
+        hook_lines(&project).is_empty(),
+        "a rejected claim pattern must write nothing"
+    );
+}
+
+/// Same rejection, on the mention+claim path where the pattern lands in
+/// `hook.claim_pattern` rather than the condition.
+#[test]
+fn test_add_rejects_invalid_claim_pattern_with_mention() {
+    let project = TestProject::with_name("hook-add-bad-claim-mention");
+    let cwd = project.work_dir().to_string_lossy().to_string();
+
+    let result = project.run_rite_with_env(
+        &[
+            "hooks",
+            "add",
+            "--channel",
+            "rite",
+            "--mention",
+            "worker",
+            "--claim",
+            "src/{a,b",
+            "--cwd",
+            &cwd,
+            "--release-on-exit",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ],
+        Some("ops"),
+    );
+    assert!(
+        !result.success(),
+        "an unparseable claim pattern must be rejected: {}",
+        result.stdout_str()
+    );
+    result.assert_stderr_contains("src/{a,b");
+    result.assert_stderr_contains("unclosed alternate group");
+    assert!(
+        hook_lines(&project).is_empty(),
+        "a rejected claim pattern must write nothing"
+    );
+}
+
+/// `hooks set --claim` gets the same check, and leaves the existing record
+/// untouched on rejection.
+#[test]
+fn test_set_rejects_invalid_claim_pattern() {
+    let project = TestProject::with_name("hook-set-bad-claim");
+    let hook_id = add_hook(&project, &[]);
+    let before = latest_record(&project, &hook_id);
+
+    let result = set(&project, &hook_id, &["--claim", "src/[ab"]);
+    assert!(
+        !result.success(),
+        "an unparseable claim pattern must be rejected: {}",
+        result.stdout_str()
+    );
+    result.assert_stderr_contains("src/[ab");
+    result.assert_stderr_contains("unclosed character class");
+
+    let after = latest_record(&project, &hook_id);
+    assert_eq!(before, after, "a rejected edit must write nothing");
+}
+
 #[test]
 fn test_set_replaces_command() {
     let project = TestProject::with_name("hook-set-command");

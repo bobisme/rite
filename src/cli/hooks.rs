@@ -22,6 +22,19 @@ use crate::core::project::{
 };
 use crate::storage::jsonl::{append_if, append_record, read_records};
 
+/// Reject a claim pattern a hook would otherwise store unchecked.
+///
+/// Since bn-2tsg an invalid pattern that makes it into `claims.jsonl` fails
+/// closed: it overlaps everything in its namespace, so `is_pattern_held`
+/// treats it as always held. A hook stored with such a pattern would
+/// therefore never fire again — silently, with no error until someone
+/// notices the hook is dead. Reject it here instead, at `hooks add` /
+/// `hooks set` time, while there is still a human to tell.
+fn validate_claim_pattern(pattern: &str) -> Result<()> {
+    claim_pattern::validate(pattern)
+        .map_err(|e| anyhow::anyhow!("Invalid claim pattern {pattern:?}: {e}"))
+}
+
 /// Parse a cooldown duration string (e.g., "30s", "5m", "1h").
 /// Returns seconds. Defaults to seconds if no unit.
 fn parse_cooldown(s: &str) -> Result<u64> {
@@ -74,6 +87,12 @@ pub fn add(
         bail!(
             "Command is required. Use -- before the command, e.g.:\n  rite hooks add --channel ch --claim pattern --cwd /tmp --release-on-exit -- echo hello"
         );
+    }
+
+    // Reject an unparseable claim pattern before it is ever stored — see
+    // `validate_claim_pattern`.
+    if let Some(pattern) = claim.as_ref() {
+        validate_claim_pattern(pattern)?;
     }
 
     // Determine which condition type to use
@@ -507,6 +526,13 @@ fn apply_edit(hook: &mut Hook, edit: &HookEdit) -> Result<Vec<String>> {
     if let Some(channel) = &edit.channel {
         hook.channel = channel.clone();
         changed.push(format!("channel -> #{channel}"));
+    }
+
+    // Reject an unparseable claim pattern before it is ever stored — see
+    // `validate_claim_pattern`. Covers both `hooks set --claim` and the
+    // `hooks add --name` converge path, which both land here.
+    if let Some(pattern) = &edit.claim {
+        validate_claim_pattern(pattern)?;
     }
 
     // Condition. --mention wins the condition slot; a --claim alongside it

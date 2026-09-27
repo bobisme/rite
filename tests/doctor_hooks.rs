@@ -129,6 +129,80 @@ fn test_broken_hook_does_not_fail_the_run() {
     );
 }
 
+/// `hooks add` / `hooks set` reject an unparseable claim pattern before it
+/// is ever stored (bn-1hy6), but a hook written before that check existed —
+/// or edited by hand — can still have one on disk. Since bn-2tsg an invalid
+/// pattern fails closed: it overlaps everything in its namespace, so the
+/// hook looks permanently busy and never actually fires. Doctor is the only
+/// way such a hook becomes visible again.
+#[test]
+fn test_invalid_claim_pattern_is_flagged() {
+    let project = TestProject::with_name("doctor-hooks-bad-claim");
+    let cwd = project.work_dir().to_string_lossy().to_string();
+
+    // A record no CLI path would write any more, planted directly to
+    // simulate one left over from before this check existed.
+    let record = serde_json::json!({
+        "id": "hk-bad",
+        "channel": "rite",
+        "condition": {"type": "claim_available", "pattern": "src/[unclosed"},
+        "command": ["sh", "-c", "true"],
+        "cwd": cwd,
+        "cooldown_secs": 30,
+        "created_at": "2026-01-01T00:00:00Z",
+        "active": true,
+    });
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(project.data_path().join("hooks.jsonl"))
+            .expect("open hooks.jsonl");
+        writeln!(file, "{}", record).expect("write hook record");
+    }
+
+    let report = doctor(&project);
+    let hooks = check(&report, "hooks_claim_patterns").expect("hooks_claim_patterns check");
+    assert_eq!(hooks["status"], "warn", "{hooks}");
+    let message = hooks["message"].as_str().unwrap_or_default();
+    assert!(message.contains("hk-bad"), "must name the hook: {message}");
+    assert!(
+        message.contains("unclosed character class"),
+        "must say why the pattern is invalid: {message}"
+    );
+}
+
+/// A hook with a valid claim pattern must not be flagged.
+#[test]
+fn test_valid_claim_pattern_passes() {
+    let project = TestProject::with_name("doctor-hooks-good-claim");
+    let cwd = project.work_dir().to_string_lossy().to_string();
+    let out = project.run_rite_with_env(
+        &[
+            "hooks",
+            "add",
+            "--channel",
+            "rite",
+            "--claim",
+            "agent://worker",
+            "--cwd",
+            &cwd,
+            "--release-on-exit",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ],
+        Some("ops"),
+    );
+    out.assert_success();
+
+    let report = doctor(&project);
+    let hooks = check(&report, "hooks_claim_patterns").expect("hooks_claim_patterns check");
+    assert_eq!(hooks["status"], "pass", "{hooks}");
+}
+
 /// No git store means sync was never set up, which is not a problem.
 #[test]
 fn test_no_data_repo_is_not_reported() {

@@ -218,6 +218,18 @@ impl ProjectState {
     }
 
     /// Update channel offset for incremental reading.
+    ///
+    /// bn-8vog: traced this alongside `AgentStateManager::mark_read` /
+    /// `set_read_offset` as a suspect for the same last-writer-wins
+    /// regression. It has no callers anywhere in the codebase (grep for
+    /// `.set_channel_offset(` / `.get_channel_offset(` outside this file and
+    /// its own tests turns up nothing — `channel_offsets` entries are read
+    /// and written directly as a HashMap field, e.g. in `cli/channels.rs`),
+    /// so the regression isn't reachable through it today. Left as an
+    /// unconditional setter rather than reworked, since there is no live
+    /// caller to fix; wiring it up later should reuse the same
+    /// compare-under-lock pattern as `AgentStateManager::advance_read`
+    /// rather than reintroducing last-writer-wins.
     pub fn set_channel_offset(&self, channel: &str, offset: u64) -> Result<()> {
         self.update(|s| {
             s.channel_offsets.insert(channel.to_string(), offset);

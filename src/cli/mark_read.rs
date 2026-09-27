@@ -60,9 +60,25 @@ pub fn run(options: MarkReadOptions, explicit_agent: Option<&str>) -> Result<()>
         None
     };
 
-    // Save read state
+    // Save read state.
+    //
+    // An explicit `--offset` is a deliberate reset (including backwards,
+    // e.g. `--offset 0` to mark a channel unread again), so it bypasses the
+    // monotone guard and sets unconditionally. Without an explicit offset,
+    // `offset` above was just computed from the channel's current size —
+    // read before this call takes the state-file lock — so it can be stale
+    // by the time it lands if another process (e.g. `inbox --mark-read`)
+    // raced ahead in the meantime. advance_read re-checks it under the lock
+    // so this can't regress the cursor (bn-8vog).
     let manager = AgentStateManager::new(&data_dir(), &agent);
-    manager.mark_read(channel, offset, last_id.as_deref())?;
+    if options.offset.is_some() {
+        manager.mark_read(channel, offset, last_id.as_deref())?;
+    } else {
+        let channel_len = std::fs::metadata(channel_path(channel))
+            .ok()
+            .map(|m| m.len());
+        manager.advance_read(channel, offset, last_id.as_deref(), channel_len)?;
+    }
 
     println!(
         "{} marked #{} as read at offset {}{}",

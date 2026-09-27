@@ -11,7 +11,7 @@ use crate::cli::history::{self, HistoryOptions, HistoryOutput};
 use crate::core::channel::{dm_agents, is_dm_channel};
 use crate::core::identity::require_agent;
 use crate::core::message::{Message, read_messages};
-use crate::core::project::{channels_dir, data_dir};
+use crate::core::project::{channel_path, channels_dir, data_dir};
 use crate::storage::agent_state::AgentStateManager;
 
 pub struct InboxOptions {
@@ -73,6 +73,14 @@ pub struct MentionsOutput {
 }
 
 /// Show unread messages for the current agent.
+/// The channel file's current length, for [`AgentStateManager::advance_read`]
+/// to tell a stale cursor from one left beyond a file that has since shrunk.
+fn channel_len(channel: &str) -> Option<u64> {
+    std::fs::metadata(channel_path(channel))
+        .ok()
+        .map(|m| m.len())
+}
+
 #[instrument(skip(options, explicit_agent), fields(all = options.all, mentions = options.mentions, count = options.count, mark_read = options.mark_read))]
 pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
     let agent = require_agent(explicit_agent)?;
@@ -193,11 +201,27 @@ pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
                 // Truncated by per-channel limit - don't advance offset, only track by ID
                 if let Some(last_msg) = displayed_messages.last() {
                     let last_id_str = last_msg.id.to_string();
-                    manager.mark_read(&channel, cursor.offset, Some(&last_id_str))?;
+                    // `cursor` and `output` were both read before this loop
+                    // iteration took the state-file lock, so an overlapping
+                    // `inbox --mark-read` could have advanced the cursor
+                    // further in the meantime. advance_read (not mark_read)
+                    // re-checks against the current stored offset under the
+                    // lock so this can't regress it (bn-8vog).
+                    manager.advance_read(
+                        &channel,
+                        cursor.offset,
+                        Some(&last_id_str),
+                        channel_len(&channel),
+                    )?;
                 }
             } else {
                 // Not truncated - mark normally with full offset
-                manager.mark_read(&channel, output.next_offset, output.last_id.as_deref())?;
+                manager.advance_read(
+                    &channel,
+                    output.next_offset,
+                    output.last_id.as_deref(),
+                    channel_len(&channel),
+                )?;
             }
             true
         } else {
@@ -547,12 +571,17 @@ fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
         // We use the file size as the byte offset since read_offsets stores byte
         // positions, not line indices. The last_id (ULID) provides precise tracking
         // for which messages have been read.
+        //
+        // file_size is read before this call takes the state-file lock, so
+        // it can be stale by the time it's applied; advance_read (not
+        // mark_read) re-checks it against the current stored offset under
+        // the lock, so an overlapping reader can't be regressed (bn-8vog).
         for (channel, latest_mention) in channel_latest {
             let channel_path = channels_dir().join(format!("{}.jsonl", channel));
             if channel_path.exists() {
                 let file_size = std::fs::metadata(&channel_path)?.len();
                 let last_id = latest_mention.message.id.to_string();
-                manager.mark_read(&channel, file_size, Some(&last_id))?;
+                manager.advance_read(&channel, file_size, Some(&last_id), Some(file_size))?;
             }
         }
     }

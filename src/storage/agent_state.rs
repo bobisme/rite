@@ -223,7 +223,13 @@ impl AgentStateManager {
         Ok(self.load()?.read_offsets.get(channel).copied().unwrap_or(0))
     }
 
-    /// Set the read offset for a channel.
+    /// Set the read offset for a channel unconditionally (no monotone
+    /// guard). Not currently called by any production path — only tests use
+    /// it directly to seed or assert cursor state. If a production caller
+    /// ever needs to advance a cursor from a value computed before taking
+    /// the lock, it should use [`AgentStateManager::advance_read`] instead,
+    /// for the same reason `mark_read` shouldn't be used for that (see its
+    /// doc comment).
     pub fn set_read_offset(&self, channel: &str, offset: u64) -> Result<()> {
         self.update(|s| {
             s.read_offsets.insert(channel.to_string(), offset);
@@ -245,6 +251,19 @@ impl AgentStateManager {
     }
 
     /// Mark a channel as read up to a specific offset and message ID.
+    ///
+    /// This sets the cursor unconditionally, including backwards. That is
+    /// correct for a deliberate reset — an explicit `--offset` on `rite
+    /// mark-read` (offset 0 marks a channel fully unread again), or a
+    /// channel file that was rewritten/truncated so the old offset no
+    /// longer means anything.
+    ///
+    /// It is the wrong tool for "advance the cursor to what I just read":
+    /// that offset is normally computed from a cursor snapshot taken
+    /// *before* this call takes the lock, so an overlapping writer that
+    /// already advanced further would have its progress overwritten (last
+    /// writer wins). Use [`AgentStateManager::advance_read`] instead, which
+    /// resolves the race under the same lock that reads the current value.
     pub fn mark_read(&self, channel: &str, offset: u64, last_id: Option<&str>) -> Result<()> {
         self.update(|s| {
             s.read_offsets.insert(channel.to_string(), offset);
@@ -253,6 +272,86 @@ impl AgentStateManager {
                 s.last_read_ids.insert(channel.to_string(), id.to_string());
             } else {
                 s.last_read_ids.remove(channel);
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Advance the read cursor for a channel, monotonically.
+    ///
+    /// This is the safe counterpart to [`AgentStateManager::mark_read`] for
+    /// the common case: "I read up through `offset`, record that". Callers
+    /// (`inbox --mark-read`, `mentions --mark-read`, plain `mark-read` with
+    /// no explicit `--offset`) compute `offset` from data read *before*
+    /// taking the state-file lock — a `history` scan, or the channel's
+    /// current size. Under overlapping readers, that snapshot can be stale
+    /// by the time the write lands: process A reads cursor 100, process B
+    /// reads the same 100, races ahead and advances to 500, and only then
+    /// does A's write for 100 land. An unconditional set would regress the
+    /// cursor from 500 back to 100 and re-deliver messages 100..500.
+    ///
+    /// `advance_read` closes that window by comparing `offset` against the
+    /// stored offset *while holding the exclusive lock* (inside
+    /// `update`'s closure), and only applying the write when `offset` is at
+    /// least as large as what's already there — so a call built from a
+    /// stale snapshot can never overwrite a cursor that has since moved
+    /// further ahead.
+    ///
+    /// `last_id` and the read timestamp travel with `offset` as one unit:
+    /// whichever call's `offset` wins (is `>=` the stored offset) also
+    /// supplies the stored `last_id`/time. They are never combined from
+    /// different calls (e.g. taking `max(offset)` from one call and
+    /// `max(last_id)` from another) — that could describe a cursor state
+    /// that no single call ever actually asked for.
+    ///
+    /// On a tie (same offset, e.g. `inbox --limit-per-channel` holding the
+    /// offset while it pages by id), `last_id` only moves forward in ULID
+    /// order, so two overlapping pagers can't regress each other either.
+    ///
+    /// `channel_len` is the channel file's current length, if known. A
+    /// stored offset past it no longer describes this file (it was
+    /// rewritten, replaced, or recreated shorter), so the guard yields and
+    /// the cursor is re-seated at `offset`. Without this, a shrunken file
+    /// would pin the cursor beyond EOF and every later advance would be
+    /// rejected as stale.
+    ///
+    /// For a deliberate backward move (an explicit reset), use
+    /// [`AgentStateManager::mark_read`], which sets unconditionally.
+    pub fn advance_read(
+        &self,
+        channel: &str,
+        offset: u64,
+        last_id: Option<&str>,
+        channel_len: Option<u64>,
+    ) -> Result<()> {
+        self.update(|s| {
+            let current = s.read_offsets.get(channel).copied().unwrap_or(0);
+            let stored_is_valid = channel_len.is_none_or(|len| current <= len);
+            if offset < current && stored_is_valid {
+                // Stale advance: someone else already moved the cursor
+                // further ahead. Leave everything as-is.
+                return;
+            }
+            if offset == current && stored_is_valid {
+                let stored = s.last_read_ids.get(channel).map(String::as_str);
+                let newer = match (last_id, stored) {
+                    (Some(new), Some(old)) => new > old,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if !newer {
+                    return;
+                }
+            }
+            s.read_offsets.insert(channel.to_string(), offset);
+            s.last_read_times.insert(channel.to_string(), Utc::now());
+            match last_id {
+                Some(id) => {
+                    s.last_read_ids.insert(channel.to_string(), id.to_string());
+                }
+                None => {
+                    s.last_read_ids.remove(channel);
+                }
             }
         })?;
         Ok(())
@@ -402,6 +501,161 @@ mod tests {
         assert_eq!(cursor.offset, 0);
         assert_eq!(cursor.last_id, None);
         assert!(cursor.last_time.is_some());
+    }
+
+    /// Regression test for bn-8vog: two overlapping readers computing an
+    /// advance from the same stale cursor must not regress each other.
+    ///
+    /// This reproduces the shape described in the bone: agent A reads the
+    /// cursor (offset 100), then agent B — reading the same stale cursor
+    /// concurrently but racing ahead (e.g. it saw more messages, or simply
+    /// wrote first) — advances to 500. A's write, built from its earlier
+    /// snapshot, lands last. With `mark_read` (unconditional set) this
+    /// would regress the cursor back to 100 and re-deliver messages
+    /// 100..500. With `advance_read`, A's stale write is rejected because
+    /// it is compared against the *current* stored offset under the same
+    /// lock that performs the write, not against A's snapshot.
+    ///
+    /// Verified this goes red: temporarily changed the two `advance_read`
+    /// calls below to `mark_read` (i.e. reintroducing last-writer-wins) —
+    /// the test failed with `cursor.offset == 100` / `last_id == Some("01A")`
+    /// instead of 500 / "01B", then reverted.
+    #[test]
+    fn test_advance_read_regression_two_overlapping_readers() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = AgentStateManager::from_path(&path);
+
+        // Both readers start from the same baseline cursor.
+        manager
+            .advance_read("general", 100, Some("01A"), None)
+            .unwrap();
+
+        // B races ahead first and advances further.
+        manager
+            .advance_read("general", 500, Some("01B"), None)
+            .unwrap();
+
+        // A's write, computed from a snapshot taken before B's write landed,
+        // arrives second. It must not regress the cursor.
+        manager
+            .advance_read("general", 100, Some("01A"), None)
+            .unwrap();
+
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(
+            cursor.offset, 500,
+            "advance_read must not regress the offset"
+        );
+        assert_eq!(
+            cursor.last_id,
+            Some("01B".to_string()),
+            "last_id must travel with the offset that won, not be independently overwritten"
+        );
+    }
+
+    /// `advance_read` must still allow a same-offset call to move `last_id`
+    /// forward (the `inbox --mark-read` per-channel-limit path: offset is
+    /// held steady while precise ID-based tracking advances within the same
+    /// byte window). This is forward progress, not a regression, so it must
+    /// not be rejected by the `offset < current` guard.
+    #[test]
+    fn test_advance_read_same_offset_advances_last_id() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = AgentStateManager::from_path(&path);
+
+        manager.advance_read("general", 100, None, None).unwrap();
+        manager
+            .advance_read("general", 100, Some("01A"), None)
+            .unwrap();
+
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(cursor.offset, 100);
+        assert_eq!(cursor.last_id, Some("01A".to_string()));
+    }
+
+    /// A cursor past the end of a channel file that has since shrunk no
+    /// longer describes that file; the next advance must re-seat it rather
+    /// than be rejected as stale forever.
+    #[test]
+    fn test_advance_read_reseats_cursor_beyond_shrunken_file() {
+        let temp = TempDir::new().unwrap();
+        let manager = AgentStateManager::new(temp.path(), "reader");
+
+        manager
+            .advance_read("general", 500, Some("01B"), Some(500))
+            .unwrap();
+        // File rewritten to 120 bytes; the reader re-read it from the start.
+        manager
+            .advance_read("general", 120, Some("01C"), Some(120))
+            .unwrap();
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(cursor.offset, 120);
+        assert_eq!(cursor.last_id.as_deref(), Some("01C"));
+
+        // While the file still covers the stored offset, the guard holds.
+        manager
+            .advance_read("general", 50, Some("01A"), Some(120))
+            .unwrap();
+        assert_eq!(manager.get_read_cursor("general").unwrap().offset, 120);
+    }
+
+    /// On an offset tie, `last_id` only moves forward: two pagers holding
+    /// the same offset can't regress each other's id cursor.
+    #[test]
+    fn test_advance_read_tie_keeps_newer_last_id() {
+        let temp = TempDir::new().unwrap();
+        let manager = AgentStateManager::new(temp.path(), "reader");
+
+        manager
+            .advance_read("general", 100, Some("01B"), None)
+            .unwrap();
+        manager
+            .advance_read("general", 100, Some("01A"), None)
+            .unwrap();
+        manager.advance_read("general", 100, None, None).unwrap();
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(cursor.last_id.as_deref(), Some("01B"));
+    }
+
+    /// `advance_read` never moves the offset backwards, even when called
+    /// directly with a smaller value (not just via a stale snapshot).
+    #[test]
+    fn test_advance_read_rejects_smaller_offset() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = AgentStateManager::from_path(&path);
+
+        manager
+            .advance_read("general", 500, Some("01B"), None)
+            .unwrap();
+        manager
+            .advance_read("general", 100, Some("01A"), None)
+            .unwrap();
+
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(cursor.offset, 500);
+        assert_eq!(cursor.last_id, Some("01B".to_string()));
+    }
+
+    /// `mark_read` remains the explicit, unconditional reset path: it must
+    /// still be able to move a cursor backwards (e.g. `--offset 0` to mark a
+    /// channel unread again), unlike `advance_read`.
+    #[test]
+    fn test_mark_read_still_allows_explicit_backward_reset() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        let manager = AgentStateManager::from_path(&path);
+
+        manager
+            .advance_read("general", 500, Some("01B"), None)
+            .unwrap();
+        manager.mark_read("general", 100, Some("01A")).unwrap();
+
+        let cursor = manager.get_read_cursor("general").unwrap();
+        assert_eq!(cursor.offset, 100);
+        assert_eq!(cursor.last_id, Some("01A".to_string()));
     }
 
     #[test]
@@ -592,6 +846,73 @@ mod tests {
         assert!(channels.contains(&"general".to_string()));
         assert!(channels.contains(&"dev".to_string()));
         assert!(channels.contains(&"ops".to_string()));
+    }
+
+    /// Property coverage for bn-8vog's monotone-advance contract.
+    ///
+    /// Kept as a deterministic manager-API interleaving (rather than real
+    /// racing `rite` subprocesses): a two-process CLI race is what
+    /// `test_advance_read_regression_two_overlapping_readers` demonstrates
+    /// directly, but driving that through proptest's shrinker with real
+    /// processes would be slow and flaky (process scheduling jitter, not
+    /// the property under test, would decide most failures). Calling
+    /// `AgentStateManager::advance_read` directly in an arbitrary order
+    /// still exercises the exact production code path two overlapping CLI
+    /// invocations would hit (each `advance_read` call is a full
+    /// lock-read-compare-write cycle against the same on-disk file, exactly
+    /// as it would be from separate processes) while staying fast and
+    /// deterministic enough for the default `cargo test` case count.
+    mod advance_read_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(
+                std::env::var("PROPTEST_CASES")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(64)
+            ))]
+
+            /// For any interleaving of `advance_read(offset)` calls against
+            /// the same channel, the final stored offset is the max of the
+            /// offsets passed in — never less, regardless of call order.
+            #[test]
+            fn final_cursor_is_max_of_all_advances(offsets in proptest::collection::vec(0u64..10_000, 1..30)) {
+                let temp = TempDir::new().unwrap();
+                let path = temp.path().join("state.json");
+                let manager = AgentStateManager::from_path(&path);
+
+                let expected_max = offsets.iter().copied().max().unwrap();
+
+                for (i, offset) in offsets.iter().enumerate() {
+                    manager.advance_read("general", *offset, Some(&format!("{:05}", i)), None).unwrap();
+                }
+
+                let cursor = manager.get_read_cursor("general").unwrap();
+                prop_assert_eq!(cursor.offset, expected_max);
+            }
+
+            /// Single-step contract: after `advance_read(to)`, the cursor is
+            /// `>= ` both its pre-call value and `to`. The N-step property
+            /// above follows from this by transitivity: each call in a
+            /// sequence only ever holds or raises the offset, so the value
+            /// after the last call is `>=` every offset seen along the way,
+            /// i.e. the max.
+            #[test]
+            fn single_step_never_decreases(before in 0u64..10_000, to in 0u64..10_000) {
+                let temp = TempDir::new().unwrap();
+                let path = temp.path().join("state.json");
+                let manager = AgentStateManager::from_path(&path);
+
+                manager.advance_read("general", before, Some("00000"), None).unwrap();
+                manager.advance_read("general", to, Some("00001"), None).unwrap();
+
+                let cursor = manager.get_read_cursor("general").unwrap();
+                prop_assert!(cursor.offset >= before);
+                prop_assert!(cursor.offset >= to);
+            }
+        }
     }
 }
 

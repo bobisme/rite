@@ -5,6 +5,27 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **`rite ui` and Telegram messages now have the same effects as
+  `rite send`** (bn-2avr). All three go through one post pipeline, so a
+  message typed in `rite ui` or relayed in from Telegram now:
+  - is pushed into the live push session (`rite sessions attach`) of every
+    agent it addresses. Before, only `rite send` pushed, so a human typing
+    in the UI never reached a live Claude/Codex session;
+  - is auto-committed when the data dir is a git repo (`rite sync init`);
+  - fires hooks as before. From `rite ui`, hooks, pushes and the commit now
+    run in a short-lived detached `rite post-effects` child (hidden
+    subcommand), so they finish even if the UI exits right after sending.
+    Before, they ran on a thread that died with the UI, which could cut off
+    a `--release-on-exit` hook mid-wait.
+
+  `!nohooks` suppresses pushes as well as hooks on every path, as it
+  already did for `rite send`. A Telegram message is never pushed back into
+  the bridge agent's own session (the sender is never pushed its own
+  message), and the bridge never relays its own agent's messages, so the
+  new push does not loop through Telegram.
+
 ### Fixed
 
 - **State files are written atomically, never truncated in place.**

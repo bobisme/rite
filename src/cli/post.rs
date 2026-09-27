@@ -1,0 +1,224 @@
+//! The executor for [`crate::core::post`]: applies a planned post's effects.
+//!
+//! Every post (`rite send`, `rite ui`, the Telegram bridge) is applied here,
+//! so a message fires hooks, reaches live push sessions and is auto-committed
+//! the same way whoever wrote it.
+//!
+//! A caller that cannot wait for the effects uses [`post_detached`]: the
+//! append happens in-process and the rest is handed to a short-lived child
+//! (`rite post-effects`), which applies them and exits. The TUI needs this.
+//! Its effects can take long (a `--release-on-exit` hook blocks until its
+//! command exits; each push may wait up to five seconds for an adapter), push
+//! warnings go to stderr and would scribble over the screen, and a thread
+//! dies with the UI. The child is not a daemon: it lives exactly as long as
+//! one `rite send` would.
+
+use anyhow::{Context, Result, bail};
+use tracing::{instrument, warn};
+use ulid::Ulid;
+
+use crate::core::message::Message;
+use crate::core::post::{Draft, Effect, Planned, follow_on_effects, prepare};
+use crate::core::project::{channel_path, data_dir};
+use crate::storage::jsonl::{append_if, append_record, read_records};
+use crate::sync::auto_commit::auto_commit_after_send;
+
+use super::hooks::HookFireResult;
+use super::sessions::Delivery;
+
+/// What applying a post's effects produced, for the caller to report.
+#[derive(Default)]
+pub struct Applied {
+    /// Hooks that fired.
+    pub hooks: Vec<HookFireResult>,
+    /// Live sessions the message was pushed into.
+    pub deliveries: Vec<Delivery>,
+}
+
+/// Prepare `draft` and apply every effect it implies, in order.
+pub fn post(draft: Draft) -> Result<(Message, Applied)> {
+    let Planned { record, effects } = prepare(draft)?;
+    let applied = execute(&record, &effects)?;
+    Ok((record, applied))
+}
+
+/// Apply `effects` for `record`, in order. Only the append can fail the
+/// post; everything after it is best-effort and reports instead.
+#[instrument(skip_all, fields(channel = %record.channel, id = %record.id))]
+pub fn execute(record: &Message, effects: &[Effect]) -> Result<Applied> {
+    let mut applied = Applied::default();
+    for effect in effects {
+        match effect {
+            Effect::Append { fenced } => append(record, *fenced)?,
+            Effect::Commit => auto_commit_after_send(&data_dir(), &record.channel),
+            Effect::Hooks { flags } => {
+                applied.hooks = super::hooks::evaluate_hooks_with_flags(
+                    &record.channel,
+                    &record.id.to_string(),
+                    &record.body,
+                    record.meta.as_ref(),
+                    &record.agent,
+                    &record.mentions,
+                    flags,
+                );
+            }
+            Effect::Push => {
+                applied.deliveries =
+                    super::sessions::push_deliveries(record, &record.channel, &record.agent);
+            }
+        }
+    }
+    Ok(applied)
+}
+
+/// Append `draft` now and apply the rest of its effects in a detached child
+/// that outlives the caller. Returns once the record is on disk.
+pub fn post_detached(draft: Draft) -> Result<Message> {
+    let no_hooks = draft.no_hooks;
+    let Planned { record, effects } = prepare(draft)?;
+    let (append, rest) = effects.split_at(1);
+    execute(&record, append)?;
+    if rest.is_empty() {
+        return Ok(record);
+    }
+    if let Err(error) = spawn_effects_child(&record, no_hooks) {
+        // Never lose the effects outright: fall back to a thread, which runs
+        // them unless the caller exits first.
+        warn!(%error, "could not hand post effects to a child; running them in-process");
+        let rest = rest.to_vec();
+        let record = record.clone();
+        std::thread::spawn(move || {
+            let _ = execute(&record, &rest);
+        });
+    }
+    Ok(record)
+}
+
+/// Start `rite post-effects` for `record`, detached from the caller's
+/// terminal and process group so it survives the caller exiting or being
+/// interrupted.
+fn spawn_effects_child(record: &Message, no_hooks: bool) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().context("Failed to locate the rite binary")?;
+    let id = record.id.to_string();
+    let mut command = Command::new(exe);
+    command
+        .args(["--agent", &record.agent, "post-effects"])
+        .args(["--channel", &record.channel, "--id", &id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if no_hooks {
+        command.arg("--no-hooks");
+    }
+    let mut child = command
+        .spawn()
+        .context("Failed to start rite post-effects")?;
+    // Reap it if the caller is still around when it finishes; if the caller
+    // exits first, init does.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// `rite post-effects`: apply the follow-on effects of a message that is
+/// already on disk. The effects are re-derived from the stored record by the
+/// same rule [`prepare`] used, so the child does what an in-process post
+/// would have done.
+pub fn run_effects(channel: &str, id: &str, no_hooks: bool) -> Result<()> {
+    let id: Ulid = id
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid --id: '{}' is not a ULID", id))?;
+    let records: Vec<Message> = read_records(&channel_path(channel))?;
+    let Some(record) = records.into_iter().rev().find(|m| m.id == id) else {
+        bail!("Message {} is not in #{}", id, channel);
+    };
+    execute(&record, &follow_on_effects(&record, no_hooks))?;
+    Ok(())
+}
+
+fn append(record: &Message, fenced: bool) -> Result<()> {
+    let channel = &record.channel;
+    let path = channel_path(channel);
+    if !fenced {
+        return append_record(&path, record)
+            .with_context(|| format!("Failed to send message to #{}", channel));
+    }
+    // A caller-supplied id is a key readers trust to be unique: a mention
+    // follower emits each id once, and thread, get, and delete find a
+    // message by it. A reused id would make a new message invisible to every
+    // follower that saw the first, so it is refused at the append, under the
+    // destination's lock, and checked against every other channel first.
+    let _fence = id_fence()?;
+    refuse_known_id(channel, record.id)?;
+    let appended = append_if(&path, record, |existing: &[Message]| {
+        !existing.iter().any(|m| m.id == record.id)
+    })
+    .with_context(|| format!("Failed to send message to #{}", channel))?;
+    if !appended {
+        bail!(
+            "Message id {} is already in #{}; an id is used once",
+            record.id,
+            channel
+        );
+    }
+    Ok(())
+}
+
+/// The store-wide fence for caller-supplied ids: one `--id` send at a time
+/// sweeps the channels and appends, so two of them cannot both pass the
+/// sweep with the same id and land it in two channels. Held until the
+/// append is done. Sends that mint their own id never take it.
+fn id_fence() -> Result<std::fs::File> {
+    use fs2::FileExt;
+    let dir = crate::core::project::local_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    let path = dir.join("send-id.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    file.lock_exclusive()
+        .with_context(|| format!("Failed to acquire lock on: {}", path.display()))?;
+    Ok(file)
+}
+
+/// Refuse `id` if any channel other than `channel` already has it. The
+/// destination itself is checked under its append lock by the caller, and
+/// the caller holds [`id_fence`] across both, so the sweep and the append
+/// are one step against every other `--id` send.
+fn refuse_known_id(channel: &str, id: Ulid) -> Result<()> {
+    use crate::core::message::offset_after_message_id;
+    use crate::core::project::channels_dir;
+    let dir = channels_dir();
+    if !dir.exists() {
+        return Ok(());
+    }
+    let text = id.to_string();
+    for entry in std::fs::read_dir(&dir).with_context(|| "Failed to read channels directory")? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == channel {
+            continue;
+        }
+        if offset_after_message_id(&path, &text)?.is_some() {
+            bail!(
+                "Message id {} is already in #{}; an id is used once",
+                id,
+                name
+            );
+        }
+    }
+    Ok(())
+}

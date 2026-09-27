@@ -523,6 +523,12 @@ fn main() -> Result<()> {
 
         Commands::Telegram => cli::telegram::run(),
 
+        Commands::PostEffects {
+            channel,
+            id,
+            no_hooks,
+        } => cli::post::run_effects(&channel, &id, no_hooks),
+
         Commands::Messages { command } => {
             use cli::MessagesCommands;
             match command {

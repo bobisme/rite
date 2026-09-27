@@ -253,16 +253,21 @@ async fn handle_update(
         text
     };
 
-    // Send to bus using the lower-level send function
-    send::run_with_attachments(
-        channel,
-        body,
-        None,
-        vec!["human".to_string(), "telegram".to_string()],
-        attachments,
-        false,
-        Some(&agent_name),
-    )?;
+    // Post through the same pipeline as `rite send`. Its hooks and pushes
+    // block (a push may wait seconds for an adapter), so keep them off the
+    // async workers.
+    tokio::task::spawn_blocking(move || {
+        send::run_with_attachments(
+            channel,
+            body,
+            None,
+            vec!["human".to_string(), "telegram".to_string()],
+            attachments,
+            false,
+            Some(&agent_name),
+        )
+    })
+    .await??;
     Ok(())
 }
 

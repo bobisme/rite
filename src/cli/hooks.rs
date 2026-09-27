@@ -1944,7 +1944,7 @@ fn evaluate_hooks_inner(
     flags: &HookFlags,
 ) -> Result<Vec<HookFireResult>> {
     // Skip hook evaluation for system messages to prevent recursive loops
-    if matches!(meta, Some(MessageMeta::System { .. })) {
+    if !crate::core::post::acts_on_behalf_meta(meta) {
         return Ok(vec![]);
     }
 

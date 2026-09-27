@@ -7,14 +7,12 @@ use tracing::instrument;
 use ulid::Ulid;
 
 use super::OutputFormat;
+use super::post;
 use crate::attachments::{AttachmentCache, AttachmentSource, attachments_dir};
-use crate::core::channel::{dm_channel_name, is_valid_channel_name};
-use crate::core::flags::parse_flags;
 use crate::core::identity::require_agent;
-use crate::core::message::{Attachment, Message};
-use crate::core::project::{channel_path, data_dir};
-use crate::storage::jsonl::{append_if, append_record};
-use crate::sync::auto_commit::auto_commit_after_send;
+use crate::core::message::Attachment;
+use crate::core::post::{Draft, resolve_target};
+use crate::core::project::channel_path;
 
 /// Everything `rite send` needs.
 pub struct SendOptions {
@@ -92,6 +90,9 @@ pub fn run_simple(target: String, message: String, agent: Option<&str>) -> Resul
 }
 
 /// Send a message with pre-parsed Attachment structs (for Telegram bridge).
+///
+/// Goes through the same post pipeline as `rite send`: the message fires
+/// hooks, is pushed into live sessions it addresses, and is auto-committed.
 #[instrument(skip(message, _meta, labels, attachments), fields(target = %target, no_hooks))]
 pub fn run_with_attachments(
     target: String,
@@ -103,58 +104,16 @@ pub fn run_with_attachments(
     agent: Option<&str>,
 ) -> Result<()> {
     let agent_name = require_agent(agent)?;
-
-    let target_str = target.strip_prefix('#').unwrap_or(&target);
-
-    if target_str == "claims" {
-        bail!("Cannot send messages to #claims - this is a system channel.");
-    }
-
-    let channel = if target_str.starts_with('@') {
-        let other_agent = target_str.trim_start_matches('@');
-        if other_agent.is_empty() {
-            bail!("Invalid DM target: {}", target_str);
-        }
-        dm_channel_name(&agent_name, other_agent)
-    } else {
-        if !is_valid_channel_name(target_str) {
-            bail!("Invalid channel name: '{}'", target_str);
-        }
-        target_str.to_string()
-    };
-
-    // Parse !flags from message body
-    let parsed = parse_flags(&message);
-    let hook_flags = parsed.flags;
-
-    // Store original body — flags are meaningful to downstream consumers
-    let mut msg = Message::new(&agent_name, &channel, &message);
-
-    if !labels.is_empty() {
-        msg = msg.with_labels(labels);
-    }
-
-    if !attachments.is_empty() {
-        msg = msg.with_attachments(attachments);
-    }
-
-    let path = channel_path(&channel);
-    append_record(&path, &msg)
-        .with_context(|| format!("Failed to send message to #{}", channel))?;
-
-    // Evaluate hooks unless suppressed by CLI flag or !flags in message
-    if !no_hooks && !hook_flags.suppress_all() {
-        super::hooks::evaluate_hooks_with_flags(
-            &channel,
-            &msg.id.to_string(),
-            &message,
-            msg.meta.as_ref(),
-            &agent_name,
-            &msg.mentions,
-            &hook_flags,
-        );
-    }
-
+    let channel = resolve_target(&agent_name, &target)?;
+    post::post(Draft {
+        agent: agent_name,
+        channel,
+        body: message,
+        labels,
+        attachments,
+        no_hooks,
+        ..Draft::default()
+    })?;
     Ok(())
 }
 
@@ -178,40 +137,7 @@ pub fn run(options: SendOptions, agent: Option<&str>) -> Result<()> {
 
     // Strip # prefix if present (common user pattern)
     let target = target.strip_prefix('#').unwrap_or(&target);
-
-    // Block sending to reserved channels
-    if target == "claims" {
-        bail!(
-            "Cannot send messages to #claims - this is a system channel.\n\n\
-             The #claims channel is reserved for claim/release announcements.\n\
-             Claim actions automatically post to this channel."
-        );
-    }
-
-    // Determine channel name
-    let channel = if target.starts_with('@') {
-        // DM to another agent
-        let other_agent = target.trim_start_matches('@');
-        if other_agent.is_empty() {
-            bail!("Invalid DM target: {}", target);
-        }
-        dm_channel_name(&agent_name, other_agent)
-    } else {
-        // Regular channel
-        if !is_valid_channel_name(target) {
-            bail!(
-                "Invalid channel name: '{}'\n\n\
-                 Channel names must be lowercase alphanumeric with hyphens.\n\
-                 Examples: general, backend, webapp-api, project-topic",
-                target
-            );
-        }
-        target.to_string()
-    };
-
-    // Parse !flags from message body
-    let parsed = parse_flags(&message);
-    let hook_flags = parsed.flags;
+    let channel = resolve_target(&agent_name, target)?;
 
     // Parse attachments (format: "name:path", "path", or "url:https://...")
     let parsed_attachments = parse_attachments_for_channel(&attachments, &channel, &agent_name)?;
@@ -246,84 +172,30 @@ pub fn run(options: SendOptions, agent: Option<&str>) -> Result<()> {
         None => None,
     };
 
+    let id = match &id {
+        Some(raw) => Some(
+            raw.trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid --id: '{}' is not a ULID", raw))?,
+        ),
+        None => None,
+    };
+
     // Store original body — flags are meaningful to downstream consumers
-    let mut msg = Message::new(&agent_name, &channel, &message);
-    if let Some(raw) = &id {
-        msg.id = raw
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid --id: '{}' is not a ULID", raw))?;
-    }
-
-    if !labels.is_empty() {
-        msg = msg.with_labels(labels.clone());
-    }
-
-    if let Some(parent) = parent {
-        // A fresh ULID cannot equal an existing one, so this is unreachable in
-        // practice. It is still checked, because the one thing a reply anchor
-        // must never be is a self-edge.
-        if parent == msg.id {
-            bail!("A message cannot reply to itself.");
-        }
-        msg = msg.with_reply_to(parent);
-    }
-
-    if !parsed_attachments.is_empty() {
-        msg = msg.with_attachments(parsed_attachments);
-    }
-
-    if id.is_some() {
-        // A caller-supplied id is a key readers trust to be unique: a
-        // mention follower emits each id once, and thread, get, and delete
-        // find a message by it. A reused id would make a new message
-        // invisible to every follower that saw the first, so it is refused
-        // at the append, under the destination's lock, and checked against
-        // every other channel first.
-        let _fence = id_fence()?;
-        refuse_known_id(&channel, msg.id)?;
-        let appended = append_if(&path, &msg, |existing: &[Message]| {
-            !existing.iter().any(|m| m.id == msg.id)
-        })
-        .with_context(|| format!("Failed to send message to #{}", channel))?;
-        if !appended {
-            bail!(
-                "Message id {} is already in #{}; an id is used once",
-                msg.id,
-                channel
-            );
-        }
-    } else {
-        append_record(&path, &msg)
-            .with_context(|| format!("Failed to send message to #{}", channel))?;
-    }
-
-    // Auto-commit after sending (best-effort, silent on failure)
-    auto_commit_after_send(&data_dir(), &channel);
-
-    // Evaluate channel hooks (may block briefly for --release-on-exit hooks)
-    // Skip if CLI --no-hooks flag is set or !nohooks flag is in message
-    let hook_results = if no_hooks || hook_flags.suppress_all() {
-        vec![]
-    } else {
-        super::hooks::evaluate_hooks_with_flags(
-            &channel,
-            &msg.id.to_string(),
-            &message,
-            msg.meta.as_ref(),
-            &agent_name,
-            &msg.mentions,
-            &hook_flags,
-        )
-    };
-
-    // Push into live sessions the message addresses. Suppressed by the same
-    // switches as hooks: both run commands on the sender's behalf.
-    let deliveries = if no_hooks || hook_flags.suppress_all() {
-        vec![]
-    } else {
-        super::sessions::push_deliveries(&msg, &channel, &agent_name)
-    };
+    let (msg, applied) = post::post(Draft {
+        agent: agent_name.clone(),
+        channel: channel.clone(),
+        body: message,
+        labels: labels.clone(),
+        attachments: parsed_attachments,
+        reply_to: parent,
+        id,
+        no_hooks,
+    })?;
+    let post::Applied {
+        hooks: hook_results,
+        deliveries,
+    } = applied;
 
     let output = SendOutput {
         id: msg.id.to_string(),
@@ -503,63 +375,11 @@ fn store_file_in_cache(
     Ok(Attachment::file(name, stored.path.to_string_lossy()))
 }
 
-/// The store-wide fence for caller-supplied ids: one `--id` send at a time
-/// sweeps the channels and appends, so two of them cannot both pass the
-/// sweep with the same id and land it in two channels. Held until the
-/// append is done. Sends that mint their own id never take it.
-fn id_fence() -> Result<std::fs::File> {
-    use fs2::FileExt;
-    let dir = crate::core::project::local_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
-    let path = dir.join("send-id.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open {}", path.display()))?;
-    file.lock_exclusive()
-        .with_context(|| format!("Failed to acquire lock on: {}", path.display()))?;
-    Ok(file)
-}
-
-/// Refuse `id` if any channel other than `channel` already has it. The
-/// destination itself is checked under its append lock by the caller, and
-/// the caller holds [`id_fence`] across both, so the sweep and the append
-/// are one step against every other `--id` send.
-fn refuse_known_id(channel: &str, id: Ulid) -> Result<()> {
-    use crate::core::message::offset_after_message_id;
-    use crate::core::project::channels_dir;
-    let dir = channels_dir();
-    if !dir.exists() {
-        return Ok(());
-    }
-    let text = id.to_string();
-    for entry in std::fs::read_dir(&dir).with_context(|| "Failed to read channels directory")? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "jsonl") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name == channel {
-            continue;
-        }
-        if offset_after_message_id(&path, &text)?.is_some() {
-            bail!(
-                "Message id {} is already in #{}; an id is used once",
-                id,
-                name
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::identity::AGENT_ENV_VAR;
+    use crate::core::message::Message;
     use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
     use crate::storage::jsonl::read_records;
     use serial_test::serial;

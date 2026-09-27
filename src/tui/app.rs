@@ -856,11 +856,8 @@ impl App {
     }
 
     fn send_input_message(&mut self) -> Result<()> {
-        use crate::core::flags::parse_flags;
         use crate::core::identity::require_agent;
-        use crate::core::message::Message;
-        use crate::core::project::channel_path;
-        use crate::storage::jsonl::append_record;
+        use crate::core::post::Draft;
 
         // Get message text from input (join lines and trim)
         let text = self.input.lines().join("\n").trim().to_string();
@@ -876,42 +873,20 @@ impl App {
             None => return Ok(()), // No channel selected
         };
 
-        // Parse !flags from message body
-        let parsed = parse_flags(&text);
-        let hook_flags = parsed.flags;
-
         // Get user from $USER environment variable
         let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
         let agent_name = require_agent(Some(&user))?;
 
-        // Create and send message directly (without CLI output)
-        // Store original body — flags are meaningful to downstream consumers
-        let msg = Message::new(&agent_name, &channel, &text).with_labels(vec!["human".to_string()]);
-        let path = channel_path(&channel);
-        append_record(&path, &msg)?;
-
-        // Evaluate channel hooks in a background thread so OnExit hooks
-        // don't freeze the TUI event loop.
-        // Skip if !nohooks flag was in the message
-        if !hook_flags.suppress_all() {
-            let ch = channel.clone();
-            let mid = msg.id.to_string();
-            let body = text.clone();
-            let meta = msg.meta.clone();
-            let agent = agent_name.clone();
-            let mentions = msg.mentions.clone();
-            std::thread::spawn(move || {
-                crate::cli::hooks::evaluate_hooks_with_flags(
-                    &ch,
-                    &mid,
-                    &body,
-                    meta.as_ref(),
-                    &agent,
-                    &mentions,
-                    &hook_flags,
-                );
-            });
-        }
+        // The same post pipeline as `rite send`. The append happens here; the
+        // hooks, pushes and auto-commit run in a detached child, so they
+        // neither freeze the event loop nor die when the UI exits.
+        crate::cli::post::post_detached(Draft {
+            agent: agent_name,
+            channel,
+            body: text,
+            labels: vec!["human".to_string()],
+            ..Draft::default()
+        })?;
 
         // Clear input after sending
         self.input = TextArea::default();

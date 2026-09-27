@@ -17,6 +17,7 @@ pub mod mark_read;
 pub mod mentions;
 pub mod messages;
 pub mod names;
+pub mod post;
 pub mod search;
 pub mod send;
 pub mod sessions;
@@ -441,6 +442,19 @@ pub enum Commands {
     Index {
         #[command(subcommand)]
         command: IndexCommands,
+    },
+
+    /// Apply the hooks, pushes and auto-commit of a message already written.
+    /// Internal: `rite ui` hands its sends' effects to this so they finish
+    /// after the UI exits.
+    #[command(hide = true)]
+    PostEffects {
+        #[arg(long)]
+        channel: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        no_hooks: bool,
     },
 }
 

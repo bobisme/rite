@@ -19,7 +19,7 @@ use ulid::Ulid;
 use crate::cli::OutputFormat;
 use crate::core::channel::{dm_agents, is_dm_channel};
 use crate::core::identity::resolve_agent;
-use crate::core::message::{Message, MessageMeta, filter_deleted, read_messages_continuing};
+use crate::core::message::{Message, filter_deleted, read_messages_continuing};
 use crate::core::project::channels_dir;
 use crate::storage::jsonl::Continuation;
 use crate::storage::watch::{debounce_events_checked, filter_channel_events, watch_directory};
@@ -111,7 +111,7 @@ impl MentionFilter {
         // System records (hook firings, registrations) are bookkeeping, not
         // conversation. `rite inbox --mentions` skips them too, and forwarding
         // them would let a hook's own announcement re-trigger the hook.
-        if matches!(msg.meta, Some(MessageMeta::System { .. })) {
+        if !crate::core::post::acts_on_behalf(msg) {
             return None;
         }
 
@@ -610,6 +610,7 @@ fn single_line(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::message::MessageMeta;
     use crate::core::message::SystemEvent;
     use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;

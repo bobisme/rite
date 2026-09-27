@@ -1,11 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+use super::locked_json::LockedJson;
 
 /// Project-level state stored in state.json.
 ///
@@ -49,15 +48,19 @@ impl State {
 }
 
 /// Wrapper for loading/saving project state with file locking.
+///
+/// Backed by [`LockedJson`] (see `storage::locked_json` for the locking and
+/// atomic-write scheme); this type just fixes the value type to [`State`]
+/// and keeps the same method names/signatures callers already depend on.
 pub struct ProjectState {
-    path: std::path::PathBuf,
+    inner: LockedJson<State>,
 }
 
 impl ProjectState {
     /// Create a new ProjectState for the given path.
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
-            path: path.as_ref().to_path_buf(),
+            inner: LockedJson::new(path),
         }
     }
 
@@ -65,72 +68,12 @@ impl ProjectState {
     ///
     /// Returns default state if the file doesn't exist.
     pub fn load(&self) -> Result<State> {
-        if !self.path.exists() {
-            return Ok(State::default());
-        }
-
-        let file = File::open(&self.path)
-            .with_context(|| format!("Failed to open state file: {}", self.path.display()))?;
-
-        file.lock_shared()
-            .with_context(|| "Failed to acquire shared lock on state file")?;
-
-        let mut contents = String::new();
-        let mut reader = std::io::BufReader::new(&file);
-        reader
-            .read_to_string(&mut contents)
-            .with_context(|| "Failed to read state file")?;
-
-        if contents.trim().is_empty() {
-            return Ok(State::default());
-        }
-
-        let state: State =
-            serde_json::from_str(&contents).with_context(|| "Failed to parse state file")?;
-
-        Ok(state)
+        self.inner.load()
     }
 
     /// Save the state to disk.
     pub fn save(&self, state: &State) -> Result<()> {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        }
-
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| {
-                format!(
-                    "Failed to open state file for writing: {}",
-                    self.path.display()
-                )
-            })?;
-
-        file.lock_exclusive()
-            .with_context(|| "Failed to acquire exclusive lock on state file")?;
-
-        let mut file_ref = &file;
-        file_ref.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
-
-        let json =
-            serde_json::to_string_pretty(state).with_context(|| "Failed to serialize state")?;
-
-        let mut writer = std::io::BufWriter::new(&file);
-        writer
-            .write_all(json.as_bytes())
-            .with_context(|| "Failed to write state file")?;
-
-        writer.flush()?;
-        file.sync_all()?;
-
-        Ok(())
+        self.inner.save(state)
     }
 
     /// Update the state atomically using a closure.
@@ -141,67 +84,7 @@ impl ProjectState {
     where
         F: FnOnce(&mut State),
     {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        }
-
-        // Open file with read+write, creating if needed
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| {
-                format!(
-                    "Failed to open state file for update: {}",
-                    self.path.display()
-                )
-            })?;
-
-        // Acquire exclusive lock - held for entire read-modify-write
-        file.lock_exclusive()
-            .with_context(|| "Failed to acquire exclusive lock on state file")?;
-
-        // Read current contents
-        let mut contents = String::new();
-        let mut reader = std::io::BufReader::new(&file);
-        reader
-            .read_to_string(&mut contents)
-            .with_context(|| "Failed to read state file")?;
-
-        // Parse state (default if empty/missing)
-        let mut state: State = if contents.trim().is_empty() {
-            State::default()
-        } else {
-            serde_json::from_str(&contents).with_context(|| "Failed to parse state file")?
-        };
-
-        // Apply the update
-        f(&mut state);
-
-        // Serialize
-        let json =
-            serde_json::to_string_pretty(&state).with_context(|| "Failed to serialize state")?;
-
-        // Truncate file and write back (file position is at end after read)
-        use std::io::Seek;
-        let mut file_ref = &file;
-        file_ref.seek(std::io::SeekFrom::Start(0))?;
-        file.set_len(0)?;
-
-        let mut writer = std::io::BufWriter::new(&file);
-        writer
-            .write_all(json.as_bytes())
-            .with_context(|| "Failed to write state file")?;
-
-        writer.flush()?;
-        file.sync_all()?;
-
-        // Lock released on drop
-        Ok(state)
+        self.inner.update(f)
     }
 
     /// Get the current agent name.

@@ -5,12 +5,11 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+use super::locked_json::LockedJson;
 
 /// Per-agent state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,93 +57,38 @@ pub fn agent_state_path(project_root: &Path, agent_name: &str) -> PathBuf {
 }
 
 /// Manager for per-agent state with file locking.
+///
+/// Backed by [`LockedJson`] (see `storage::locked_json` for the locking and
+/// atomic-write scheme); this type just fixes the value type to
+/// [`AgentState`] and keeps the same method names/signatures callers
+/// already depend on.
 pub struct AgentStateManager {
-    path: PathBuf,
+    inner: LockedJson<AgentState>,
 }
 
 impl AgentStateManager {
     /// Create a new manager for the given agent.
     pub fn new(project_root: &Path, agent_name: &str) -> Self {
         Self {
-            path: agent_state_path(project_root, agent_name),
+            inner: LockedJson::new(agent_state_path(project_root, agent_name)),
         }
     }
 
     /// Create from an explicit path (for testing).
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self {
-            path: path.as_ref().to_path_buf(),
+            inner: LockedJson::new(path),
         }
     }
 
     /// Load the agent's state from disk.
     pub fn load(&self) -> Result<AgentState> {
-        if !self.path.exists() {
-            return Ok(AgentState::default());
-        }
-
-        let file = File::open(&self.path)
-            .with_context(|| format!("Failed to open agent state: {}", self.path.display()))?;
-
-        file.lock_shared()
-            .with_context(|| "Failed to acquire shared lock on agent state")?;
-
-        let mut contents = String::new();
-        let mut reader = std::io::BufReader::new(&file);
-        reader
-            .read_to_string(&mut contents)
-            .with_context(|| "Failed to read agent state")?;
-
-        if contents.trim().is_empty() {
-            return Ok(AgentState::default());
-        }
-
-        let state: AgentState =
-            serde_json::from_str(&contents).with_context(|| "Failed to parse agent state")?;
-
-        Ok(state)
+        self.inner.load()
     }
 
     /// Save the agent's state to disk.
     pub fn save(&self, state: &AgentState) -> Result<()> {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        }
-
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| {
-                format!(
-                    "Failed to open agent state for writing: {}",
-                    self.path.display()
-                )
-            })?;
-
-        file.lock_exclusive()
-            .with_context(|| "Failed to acquire exclusive lock on agent state")?;
-
-        let mut file_ref = &file;
-        file_ref.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
-
-        let json = serde_json::to_string_pretty(state)
-            .with_context(|| "Failed to serialize agent state")?;
-
-        let mut writer = std::io::BufWriter::new(&file);
-        writer
-            .write_all(json.as_bytes())
-            .with_context(|| "Failed to write agent state")?;
-
-        writer.flush()?;
-        file.sync_all()?;
-
-        Ok(())
+        self.inner.save(state)
     }
 
     /// Update the state atomically using a closure.
@@ -155,67 +99,7 @@ impl AgentStateManager {
     where
         F: FnOnce(&mut AgentState),
     {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        }
-
-        // Open file with read+write, creating if needed
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)
-            .with_context(|| {
-                format!(
-                    "Failed to open agent state for update: {}",
-                    self.path.display()
-                )
-            })?;
-
-        // Acquire exclusive lock - held for entire read-modify-write
-        file.lock_exclusive()
-            .with_context(|| "Failed to acquire exclusive lock on agent state")?;
-
-        // Read current contents
-        let mut contents = String::new();
-        let mut reader = std::io::BufReader::new(&file);
-        reader
-            .read_to_string(&mut contents)
-            .with_context(|| "Failed to read agent state")?;
-
-        // Parse state (default if empty/missing)
-        let mut state: AgentState = if contents.trim().is_empty() {
-            AgentState::default()
-        } else {
-            serde_json::from_str(&contents).with_context(|| "Failed to parse agent state")?
-        };
-
-        // Apply the update
-        f(&mut state);
-
-        // Serialize
-        let json = serde_json::to_string_pretty(&state)
-            .with_context(|| "Failed to serialize agent state")?;
-
-        // Truncate file and write back (file position is at end after read)
-        use std::io::Seek;
-        let mut file_ref = &file;
-        file_ref.seek(std::io::SeekFrom::Start(0))?;
-        file.set_len(0)?;
-
-        let mut writer = std::io::BufWriter::new(&file);
-        writer
-            .write_all(json.as_bytes())
-            .with_context(|| "Failed to write agent state")?;
-
-        writer.flush()?;
-        file.sync_all()?;
-
-        // Lock released on drop
-        Ok(state)
+        self.inner.update(f)
     }
 
     /// Get the read offset for a channel.

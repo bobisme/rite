@@ -7,6 +7,40 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **State files are written atomically, never truncated in place.**
+  `state.json`, each agent's `state.json`, and the Telegram bridge config
+  used to be rewritten by truncating the open file and writing the new
+  contents into it; a crash between the truncate and the write left an
+  empty or half-written file that then failed hard on the next read
+  ("Failed to parse state file"). All three now go through one helper
+  (`storage::locked_json`) that reads, mutates, and writes a uniquely named
+  temp file, `fsync`s it, `rename`s it over the target, and `fsync`s the
+  directory — a crash at any point before the rename leaves the previous
+  contents intact, and the rename itself is atomic so there is never a
+  partially-written file at the real path. Locking also moved from the data
+  file itself (which the rename replaces, so it can't carry the lock
+  reliably across a write) to a sidecar `<file>.lock`, held across the
+  entire read-modify-write for `update()` — the same one-lock-hold guarantee
+  the read-cursor monotonicity fix (bn-8vog) and the channel-rename fix
+  (bn-202k) depend on.
+
+  **Version-skew window:** an old binary (pre-this-change) locks the data
+  file's own fd in place; the new binary also takes that same lock, in
+  addition to the sidecar, for the duration of every `save`/`update`, so
+  that as long as both sides are looking at the same inode they still
+  exclude each other. This does not fully close the window. If an old
+  binary opens the data file and blocks waiting for that lock *before* a
+  new binary's write renames a fresh file into place, and the new binary's
+  write finishes (rename + unlock) while the old binary is still waiting,
+  the old binary wakes up holding a lock on the now-orphaned inode: nothing
+  will ever read that inode again once the path points elsewhere, so the
+  old binary's subsequent read-modify-write happens against stale data and
+  its update is silently lost. The new binary's own write is never
+  overwritten or corrupted by this — the risk during the skew window is one
+  side's update going missing, not file corruption. It exists only while
+  old and new binaries are both in use against the same state file, and
+  closes once every binary in play locks the sidecar.
+
 - **Claim overlap is exact.** Stake, check, refresh, hook claims and spawn
   leases now share one decision procedure (an automaton intersection) instead
   of a text heuristic. Two globs that share a path conflict even when neither

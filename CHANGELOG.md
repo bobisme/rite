@@ -5,6 +5,30 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-09-28
+
+Correctness and architecture release: claims, sessions, hooks and channel
+reads were checked with property tests and a Stateright model, and the bugs
+they found are fixed. Storage gets crash-safe appends and state writes, a
+data-directory lock around `sync pull`, and opt-in log rotation.
+
+**Upgrade notes** (details in the entries below):
+
+- Install this build on every host that syncs the data directory. Older
+  builds still work against it, but only this one writes hook firings to
+  `hooks_fired.jsonl` and folds claims by timestamp after a sync merge.
+- Hook commands, push adapters and the TUI's effects child now always get
+  `RITE_DATA_DIR`.
+- `rite claims check` exits `2` (not `0`) when the claims log is unreadable
+  or damaged; `rite doctor --repair` fixes a damaged log.
+- Messages sent from `rite ui` and the Telegram bridge now reach live push
+  sessions and auto-commit, like `rite send`.
+- `-q` now works: action commands go quiet, queries still print.
+- Log rotation is off by default: `rite claims|statuses|hooks compact`, or
+  `RITE_{CLAIMS,STATUSES,HOOKS}_ROTATE_BYTES`.
+- `rite sync` no longer commits `index.sqlite`; `rite doctor` prints the
+  `git rm --cached` for a store that still tracks it.
+
 ### Added
 
 - **The claims log rotates, so claim decisions stop slowing down with

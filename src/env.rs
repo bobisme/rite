@@ -237,6 +237,7 @@ mod tests {
             env.paths.claims_path(),
             env.paths.sessions_path(),
             env.paths.hooks_path(),
+            env.paths.hooks_fired_path(),
             env.paths.hooks_audit_path(),
             env.paths.hook_queue_path(),
             env.paths.channel_path("general"),

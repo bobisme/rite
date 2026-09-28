@@ -828,9 +828,9 @@ pub enum HooksCommands {
         all: bool,
     },
 
-    /// Seal hooks.jsonl into hooks.<n>.jsonl and keep only the records the
-    /// hooks still fold from (automatic past RITE_HOOKS_ROTATE_BYTES, off by
-    /// default)
+    /// Seal hooks.jsonl and hooks_fired.jsonl into hooks.<n>.jsonl and
+    /// hooks_fired.<n>.jsonl and keep only the records the hooks still fold
+    /// from (automatic past RITE_HOOKS_ROTATE_BYTES, off by default)
     Compact,
 }
 

@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use super::OutputFormat;
 use super::output::{CommandError, ErrorKind};
 use crate::core::claim::FileClaim;
-use crate::core::hook::{Hook, HookFiring, QueuedTrigger};
+use crate::core::hook::{Hook, HookFired, HookFiring, QueuedTrigger};
 use crate::core::message::Message;
 use crate::core::session::SessionRecord;
 use crate::core::status::AgentStatusEntry;
@@ -53,6 +53,7 @@ enum LogKind {
     Claims,
     Statuses,
     Hooks,
+    HooksFired,
     HookQueue,
     HooksAudit,
     Sessions,
@@ -67,6 +68,7 @@ impl LogKind {
             LogKind::Channel | LogKind::Claims => &["ts", "id", "agent"],
             LogKind::Statuses => &["ts", "agent"],
             LogKind::Hooks => &["id", "channel", "command"],
+            LogKind::HooksFired => &["hook_id", "last_fired"],
             LogKind::HookQueue => &["ts", "id", "hook_id"],
             LogKind::HooksAudit => &["ts", "hook_id"],
             LogKind::Sessions => &["ts", "attachment_id", "agent"],
@@ -97,6 +99,7 @@ pub fn logs(data_dir: &Path) -> Vec<Log> {
         (LogKind::Claims, "claims.jsonl"),
         (LogKind::Statuses, "statuses.jsonl"),
         (LogKind::Hooks, "hooks.jsonl"),
+        (LogKind::HooksFired, "hooks_fired.jsonl"),
         (LogKind::HookQueue, "hook_queue.jsonl"),
         (LogKind::HooksAudit, "hooks_audit.jsonl"),
         (LogKind::Sessions, "local/sessions.jsonl"),
@@ -136,6 +139,7 @@ pub fn find(log: &Log) -> Result<Vec<DamagedLine>> {
         LogKind::Claims => find_as::<FileClaim>(log),
         LogKind::Statuses => find_as::<AgentStatusEntry>(log),
         LogKind::Hooks => find_as::<Hook>(log),
+        LogKind::HooksFired => find_as::<HookFired>(log),
         LogKind::HookQueue => find_as::<QueuedTrigger>(log),
         LogKind::HooksAudit => find_as::<HookFiring>(log),
         LogKind::Sessions => find_as::<SessionRecord>(log),
@@ -166,6 +170,7 @@ pub fn repair(data_dir: &Path, log: &Log, now: DateTime<Utc>) -> Result<RepairOu
         LogKind::Claims => repair_as::<FileClaim>(data_dir, log, now),
         LogKind::Statuses => repair_as::<AgentStatusEntry>(data_dir, log, now),
         LogKind::Hooks => repair_as::<Hook>(data_dir, log, now),
+        LogKind::HooksFired => repair_as::<HookFired>(data_dir, log, now),
         LogKind::HookQueue => repair_as::<QueuedTrigger>(data_dir, log, now),
         LogKind::HooksAudit => repair_as::<HookFiring>(data_dir, log, now),
         LogKind::Sessions => repair_as::<SessionRecord>(data_dir, log, now),

@@ -31,7 +31,7 @@
 //! comment.
 
 use rite::core::claim::FileClaim;
-use rite::core::hook::QueuedTrigger;
+use rite::core::hook::{HookFired, QueuedTrigger};
 use rite::core::message::Message;
 use rite::core::session::SessionRecord;
 use rite::core::status::AgentStatusEntry;
@@ -64,6 +64,7 @@ const RECORD_TYPES: &[&str] = &[
     "FileClaim",        // claims.jsonl
     "Hook",             // hooks.jsonl -- see tests/fixtures/hooks_compat.jsonl
     "QueuedTrigger",    // hook_queue.jsonl
+    "HookFired",        // hooks_fired.jsonl
     "HookFiring",       // hooks_audit.jsonl
     "SessionRecord",    // local/sessions.jsonl
     "AgentStatusEntry", // statuses.jsonl
@@ -77,6 +78,7 @@ fn fixture_for(type_name: &str) -> Option<PathBuf> {
             Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks_compat.jsonl"))
         }
         "QueuedTrigger" => Some(fixture("queued_trigger.jsonl")),
+        "HookFired" => Some(fixture("hook_fired.jsonl")),
         "HookFiring" => Some(fixture("hook_firing.jsonl")),
         "SessionRecord" => Some(fixture("session.jsonl")),
         "AgentStatusEntry" => Some(fixture("status.jsonl")),
@@ -251,6 +253,13 @@ fn test_queued_trigger_compat_fixture_round_trips_and_reads_clean() {
     let path = fixture("queued_trigger.jsonl");
     assert_round_trips::<QueuedTrigger>(&path, "QueuedTrigger");
     assert_reads_clean::<QueuedTrigger>(&path, "QueuedTrigger");
+}
+
+#[test]
+fn test_hook_fired_compat_fixture_round_trips_and_reads_clean() {
+    let path = fixture("hook_fired.jsonl");
+    assert_round_trips::<HookFired>(&path, "HookFired");
+    assert_reads_clean::<HookFired>(&path, "HookFired");
 }
 
 #[test]

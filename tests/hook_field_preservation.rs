@@ -115,13 +115,16 @@ fn add_mention_hook(project: &TestProject, extra: &[&str]) -> String {
         .to_string()
 }
 
-/// Rewrite the hook's newest record with extra top-level and nested keys, as
-/// a *newer* rite that had grown those fields would have written it.
-fn plant_unknown_fields(project: &TestProject, hook_id: &str) {
+/// Rewrite the hook's newest record with extra top-level keys (and, with
+/// `nested`, a key inside the known `lease`, which also turns the lease on),
+/// as a *newer* rite that had grown those fields would have written it.
+fn plant_unknown_fields(project: &TestProject, hook_id: &str, nested: bool) {
     let mut record = latest_record(project, hook_id);
     record["steer_mode"] = Value::String("inject".to_string());
     record["future_limits"] = serde_json::json!({"max_depth": 3, "tags": ["a", "b"]});
-    record["lease"] = serde_json::json!({"ttl_secs": 900, "restart_policy": "never"});
+    if nested {
+        record["lease"] = serde_json::json!({"ttl_secs": 900, "restart_policy": "never"});
+    }
 
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -134,11 +137,15 @@ fn plant_unknown_fields(project: &TestProject, hook_id: &str) {
 /// A field this build has never heard of must come back out of a firing
 /// exactly as it went in. This is the whole bug: without the catch-all the
 /// rewrite drops it and the configuration is gone.
+///
+/// Since bn-2mn0 only a hook older builds keep apart by `last_fired` alone
+/// (this one: a mention hook with no claim) is still rewritten by a firing;
+/// the rewrite of an edit is `test_unknown_field_survives_an_edit`.
 #[test]
 fn test_unknown_field_survives_a_fire_and_rewrite() {
     let mut project = TestProject::with_name("hook-unknown-field");
     let hook_id = add_mention_hook(&project, &[]);
-    plant_unknown_fields(&project, &hook_id);
+    plant_unknown_fields(&project, &hook_id, false);
 
     let before = hook_lines(&project)
         .iter()
@@ -163,6 +170,32 @@ fn test_unknown_field_survives_a_fire_and_rewrite() {
         serde_json::json!({"max_depth": 3, "tags": ["a", "b"]}),
         "a structured unknown field must survive verbatim: {after}"
     );
+}
+
+/// The same through `hooks set`, which rewrites the whole record too, with
+/// an unknown field nested inside a known one as well.
+#[test]
+fn test_unknown_field_survives_an_edit() {
+    let project = TestProject::with_name("hook-unknown-field-edit");
+    let hook_id = add_mention_hook(&project, &[]);
+    plant_unknown_fields(&project, &hook_id, true);
+
+    project
+        .run_rite(&["hooks", "set", &hook_id, "--priority", "3"])
+        .assert_success();
+
+    let after = latest_record(&project, &hook_id);
+    assert_eq!(after["priority"], 3, "{after}");
+    assert!(
+        after["updated_at"].is_string(),
+        "an edit is stamped: {after}"
+    );
+    assert_eq!(after["steer_mode"], "inject", "{after}");
+    assert_eq!(
+        after["future_limits"],
+        serde_json::json!({"max_depth": 3, "tags": ["a", "b"]}),
+        "{after}"
+    );
     assert_eq!(
         after["lease"]["restart_policy"], "never",
         "an unknown field nested inside a known one must survive too: {after}"
@@ -173,7 +206,10 @@ fn test_unknown_field_survives_a_fire_and_rewrite() {
     );
 }
 
-/// The field that exposed the bug, with a build that does know it.
+/// The field that exposed the bug, with a build that does know it. Since
+/// bn-2mn0 a leased hook's firing does not rewrite the hook at all: it is
+/// one `{hook_id, last_fired}` line in `hooks_fired.jsonl`, and
+/// `hooks.jsonl` is left byte for byte as it was.
 #[test]
 fn test_lease_survives_a_fire_by_this_build() {
     let mut project = TestProject::with_name("hook-lease-survives-fire");
@@ -182,15 +218,35 @@ fn test_lease_survives_a_fire_by_this_build() {
         &["--lease", "--lease-ttl", "900", "--max-batch", "7"],
     );
 
-    let before = hook_lines(&project).len();
+    let before = std::fs::read(hooks_file(&project)).unwrap();
+    let fired_file = project.data_path().join("hooks_fired.jsonl");
     let human = project.agent("human");
     human.send("rite", "@worker go").assert_success();
 
-    let after = wait_for_rewrite(&project, &hook_id, before);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let firing: Value = loop {
+        if let Some(line) = std::fs::read_to_string(&fired_file)
+            .unwrap_or_default()
+            .lines()
+            .next()
+        {
+            break serde_json::from_str(line).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the firing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(firing["hook_id"], hook_id.as_str());
     assert_eq!(
-        after["lease"],
+        std::fs::read(hooks_file(&project)).unwrap(),
+        before,
+        "a firing must leave the hook's configuration alone"
+    );
+    assert_eq!(
+        latest_record(&project, &hook_id)["lease"],
         serde_json::json!({"ttl_secs": 900, "max_batch": 7}),
-        "a lease-enabled hook must keep its lease across a firing: {after}"
     );
 }
 
@@ -254,11 +310,13 @@ fn test_cooldown_only_hook_is_unchanged_after_a_fire_except_last_fired() {
 /// descriptions and command arguments are stable synthetic stand-ins, and only
 /// the structure, arity and JSON types are real.
 ///
-/// The last four records are synthetic rather than historical: a lease-bearing
+/// The last six records are synthetic rather than historical: a lease-bearing
 /// hook, a record as a *newer* rite would write it (carrying fields this
-/// build has never heard of), and one each with a `condition` and a
+/// build has never heard of), one each with a `condition` and a
 /// `claim_release` type this build does not recognize (bn-3bv2) —
-/// `HookCondition::Unknown` and `ClaimRelease::Unknown`.
+/// `HookCondition::Unknown` and `ClaimRelease::Unknown` — and two edited
+/// records carrying `updated_at` (bn-2mn0), one of them with a field from a
+/// newer rite as well.
 fn fixture_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks_compat.jsonl")
 }
@@ -361,6 +419,10 @@ fn test_hook_records_round_trip_without_loss() {
     assert!(
         has(&|r| r["claim_release"]["type"] == "pause_until"),
         "the corpus must keep a claim_release type this build does not recognize"
+    );
+    assert!(
+        has(&|r| r["updated_at"].is_string()),
+        "the corpus must keep an edited record (`updated_at`)"
     );
 
     let unique_key_sets: std::collections::HashSet<Vec<&String>> = records

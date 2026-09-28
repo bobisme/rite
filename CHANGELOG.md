@@ -47,8 +47,10 @@ All notable changes to this project are documented here. This project adheres to
   or `RITE_HOOKS_ROTATE_BYTES` (suggested 1048576) to rotate on any append
   to the hooks log (a firing, `hooks add|set|remove`) past that size. The
   whole log is sealed as `hooks.<n>.jsonl` and `hooks.jsonl` keeps, per
-  hook, the one or two records both this build's fold and older rites'
-  depend on, verbatim. Removed hooks are never dropped, only reduced to
+  hook, the one to three records both this build's fold and older rites'
+  depend on, verbatim. `hooks compact` and the threshold cover the new
+  firings log `hooks_fired.jsonl` too (bn-2mn0: one line per hook; the
+  JSON output reports it under `firings`). Removed hooks are never dropped, only reduced to
   their removal record, so no merge or late firing from another host can
   bring one back. On the live log: 435 records, 245 KB; `rite send` and
   `hooks list` ~18 ms -> ~2.4 ms, with identical `hooks list` output from
@@ -127,6 +129,26 @@ All notable changes to this project are documented here. This project adheres to
   - The claims and sessions damage errors now name `rite doctor --repair`.
 
 ### Changed
+
+- **A hook firing no longer rewrites the hook** (bn-2mn0). Every firing
+  appended a whole copy of the hook to `hooks.jsonl` to bump
+  `last_fired`: 6.4k of its 7.3k records, ~656 bytes each, ~21 KB a day.
+  A firing is now one `{"hook_id", "last_fired"}` line (~67 bytes) in a new
+  log, `hooks_fired.jsonl`, and `last_fired` is folded from both logs.
+  Measured on a copy of the live data directory, one firing of each of the
+  26 claim hooks grew the logs by 17,053 bytes with 0.35.1 and 1,742 with
+  this build; at the last 30 days' average of 32.6 firings a day that is
+  ~21 KB/day -> ~2.2 KB/day. A firing also cannot carry a stale copy of
+  any other field any more. Older rites never open `hooks_fired.jsonl`, so
+  until every rite that reads the data directory is upgraded, a hook they
+  keep apart by `last_fired` alone (no spawn lease, and no claim held at
+  least as long as the cooldown: one mention hook of the 27 live ones) is
+  still bumped the old way, which they read. Every other hook stakes a
+  claim or a lease an older rite checks before spawning, so the firing it
+  cannot see never lets it spawn a second copy (`core::hooks`,
+  "Firings"). `hooks.jsonl` records written by `hooks add|set` and a
+  channel rename now carry `updated_at`, which `hooks add|set --format
+  json` print as part of the hook.
 
 - **Hook commands and push adapters always see `RITE_DATA_DIR`** (bn-947g).
   It is set to the data directory that fired them. Before, a hook saw it
@@ -231,6 +253,15 @@ All notable changes to this project are documented here. This project adheres to
   record of the id. Every other field is unchanged — still the latest
   record by file position — which stays order-dependent until hook records
   carry an `updated_at` (bn-2mn0).
+
+- **A sync merge can no longer revert a `hooks set` either (bn-2mn0).**
+  A remote's stale copy of a hook (a firing bump or removal from a host
+  that had not seen the edit) merged after a local `hooks set` won by file
+  position and undid the edit. Records that change a hook's configuration
+  now carry `updated_at` (later than the record they amend, even from a
+  host whose clock is behind), and the configuration folds from the
+  record with the greatest `(updated_at, file position)`. Records written
+  before this have none and rank below any that do.
 
 - **`rite hooks add` no longer loses a concurrent edit or hands out a
   colliding id (bn-295r).** Its `--name` converge check read the active

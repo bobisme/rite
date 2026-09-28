@@ -459,6 +459,7 @@ fn append_target_paths(data_dir: &Path) -> Vec<PathBuf> {
         "claims.jsonl",
         "statuses.jsonl",
         "hooks.jsonl",
+        "hooks_fired.jsonl",
         "hooks_audit.jsonl",
         "hook_queue.jsonl",
     ] {

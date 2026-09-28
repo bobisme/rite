@@ -14,12 +14,12 @@ use super::output::{CommandError, ErrorKind};
 use crate::cli::log_repair::{self, DamagedLineReport, LineAction};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern;
-use crate::core::hook::{Hook, HookCondition};
+use crate::core::hook::HookCondition;
 use crate::core::message::Message;
 use crate::core::names::is_valid_name;
 use crate::core::status::AgentStatusEntry;
 use crate::env::Env;
-use crate::storage::jsonl::{DamagedField, ScanIssues, read_records, scan_issues};
+use crate::storage::jsonl::{DamagedField, ScanIssues, scan_issues};
 use crate::sync::git;
 
 /// How many skipped-line details to show before truncating.
@@ -513,6 +513,11 @@ fn check_record_readability(env: &Env, report: &mut DoctorReport) {
         &mut files_scanned,
     );
     scan(
+        scan_issues::<crate::core::hook::HookFired>(&env.paths.hooks_fired_path()),
+        &mut issues,
+        &mut files_scanned,
+    );
+    scan(
         scan_issues::<crate::core::hook::QueuedTrigger>(&env.paths.hook_queue_path()),
         &mut issues,
         &mut files_scanned,
@@ -729,8 +734,7 @@ fn command_resolves(program: &str) -> bool {
 /// Warn rather than fail. A hook for a project checked out on another machine
 /// is legitimate, and doctor exits non-zero on failure.
 fn check_hooks_runnable(env: &Env, report: &mut DoctorReport) {
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    let active = crate::cli::hooks::build_active_hooks(&all_hooks);
+    let active = crate::core::hooks::read_active_hooks(&env.paths);
 
     let mut broken: Vec<String> = Vec::new();
     for hook in active.values() {
@@ -797,8 +801,7 @@ fn check_hooks_runnable(env: &Env, report: &mut DoctorReport) {
 /// never opens, and nothing distinguishes that from a legitimately busy
 /// claim. This is the only way such a hook becomes visible again.
 fn check_hooks_claim_patterns(env: &Env, report: &mut DoctorReport) {
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    let active = crate::cli::hooks::build_active_hooks(&all_hooks);
+    let active = crate::core::hooks::read_active_hooks(&env.paths);
 
     let mut broken: Vec<String> = Vec::new();
     for hook in active.values() {

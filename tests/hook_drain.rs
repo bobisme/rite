@@ -165,15 +165,15 @@ fn send(project: &TestProject, channel: &str, body: &str, agent: &str) -> String
 /// Make the hook look last-fired long enough ago to be sweep-eligible.
 ///
 /// The sweep floor is measured against `last_fired`, so a test that has just
-/// fired the hook is inside it. Since bn-1ojx, `build_active_hooks` folds
-/// `last_fired` as the max over *every* record of the id — needed so a
-/// stale bump synced in from another host can never look newer than a real
-/// firing — rather than whichever record is last in the file. Simply
-/// appending an amended copy with an earlier `last_fired`, as this used to
-/// do, would therefore lose to the real, more recent value already on disk
-/// instead of aging the hook at all. Rewrite the id's history down to just
-/// the aged record instead: with no higher `last_fired` left anywhere in
-/// the log for this id, the fold has no real value to lose to.
+/// fired the hook is inside it. `last_fired` folds as the max over *every*
+/// record of the id in both `hooks.jsonl` and, since bn-2mn0, the firings
+/// in `hooks_fired.jsonl` (where a leased hook's firings go) — needed so a
+/// stale record synced in from another host can never look newer than a
+/// real firing. Appending an earlier `last_fired` would therefore lose to
+/// the real, more recent value already on disk instead of aging the hook
+/// at all. Rewrite the id's history down to just the aged record instead,
+/// and drop its firings: with no higher `last_fired` left anywhere for this
+/// id, the fold has no real value to lose to.
 fn age_last_fired(project: &TestProject, hook_id: &str, secs: i64) {
     let mut records = json_lines(&hooks_file(project));
     let mut latest = records
@@ -187,11 +187,19 @@ fn age_last_fired(project: &TestProject, hook_id: &str, secs: i64) {
 
     records.retain(|r| r["id"] != hook_id);
     records.push(latest);
+    rewrite(&hooks_file(project), &records);
 
-    let mut file = std::fs::File::create(hooks_file(project)).expect("truncate hooks.jsonl");
+    let fired = project.data_path().join("hooks_fired.jsonl");
+    let mut firings = json_lines(&fired);
+    firings.retain(|f| f["hook_id"] != hook_id);
+    rewrite(&fired, &firings);
+}
+
+fn rewrite(path: &Path, records: &[Value]) {
+    let mut file = std::fs::File::create(path).expect("truncate log");
     use std::io::Write;
-    for record in &records {
-        writeln!(file, "{}", serde_json::to_string(record).unwrap()).expect("write hook record");
+    for record in records {
+        writeln!(file, "{}", serde_json::to_string(record).unwrap()).expect("write record");
     }
 }
 

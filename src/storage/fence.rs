@@ -702,6 +702,7 @@ mod tests {
                 paths.state_path(),
                 paths.index_path(),
                 paths.hooks_path(),
+                paths.hooks_fired_path(),
                 paths.hooks_audit_path(),
                 paths.hook_queue_path(),
                 paths.local_dir().join("send-id.lock"),

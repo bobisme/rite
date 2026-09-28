@@ -266,6 +266,19 @@ pub struct Hook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 
+    /// When this record's configuration was last changed: stamped by `hooks
+    /// add`, `hooks set` (and the `add --name` converge) and a channel
+    /// rename, and copied unchanged by every other record of the hook (a
+    /// removal, a legacy `last_fired` bump).
+    ///
+    /// The fold takes a hook's configuration from its record with the
+    /// greatest `(updated_at, file position)`, so a stale copy that a sync
+    /// merge puts after an edit cannot revert it (`crate::core::hooks`, "The
+    /// fold"). `None` (every record written before this field existed)
+    /// orders before any time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+
     /// Hook fields this build does not know, preserved across every rewrite
     /// of the record. See [`UnknownFields`].
     ///
@@ -414,6 +427,36 @@ pub struct HookFiring {
     pub reason: Option<String>,
 }
 
+/// One firing of a hook, in `hooks_fired.jsonl`: the whole of what a firing
+/// changes, instead of a copy of the hook's configuration with `last_fired`
+/// bumped. See `crate::core::hooks` ("Firings").
+///
+/// Flat, no variant tag, so it never reaches the `crate::core::wire`
+/// known-tag policy; any field added later must be `#[serde(default)]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookFired {
+    /// Hook that fired.
+    pub hook_id: String,
+
+    /// When it fired: the value its `last_fired` takes, if no record of the
+    /// hook carries a later one.
+    pub last_fired: DateTime<Utc>,
+
+    /// Fields this build does not know. See [`UnknownFields`]. Keep last.
+    #[serde(flatten)]
+    pub extra: UnknownFields,
+}
+
+impl HookFired {
+    pub fn new(hook_id: impl Into<String>, last_fired: DateTime<Utc>) -> Self {
+        Self {
+            hook_id: hook_id.into(),
+            last_fired,
+            extra: UnknownFields::new(),
+        }
+    }
+}
+
 /// Format a command as a shell would display it, quoting args that need it.
 pub fn shell_display(cmd: &[String]) -> String {
     cmd.iter()
@@ -454,6 +497,17 @@ impl Hook {
 
         // Fallback: full ULID (should never happen with < 100 hooks)
         format!("hk-{}", ulid_str)
+    }
+
+    /// Stamp [`Hook::updated_at`] on a record that changes the hook's
+    /// configuration: `now`, or just after the record it was derived from
+    /// if that is later (a host whose clock is behind still writes an edit
+    /// that beats its own source, as `crate::core::claim` does for claims).
+    pub fn mark_edited(&mut self, now: DateTime<Utc>) {
+        let floor = self
+            .updated_at
+            .map(|prev| prev + chrono::Duration::nanoseconds(1));
+        self.updated_at = Some(floor.map_or(now, |floor| floor.max(now)));
     }
 
     /// Whether this hook uses a spawn lease instead of the wall-clock cooldown.
@@ -537,6 +591,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -733,6 +788,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         }
     }
@@ -965,6 +1021,7 @@ mod tests {
             description: Some("botbox:respond:general".to_string()),
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -1002,6 +1059,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -1066,6 +1124,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -1100,6 +1159,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 

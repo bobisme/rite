@@ -173,6 +173,8 @@ pub fn add(
     // list and collide.
     let mut converged_name: Option<String> = None;
     let mut changed: Vec<String> = Vec::new();
+    let firings = hooks_log::read_firings(&env.paths);
+    let fired = hooks_log::latest_firings(&firings);
     let hook = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active_hooks = build_active_hooks(records);
 
@@ -214,6 +216,8 @@ pub fn add(
                 owner,
             };
             changed = apply_edit(&mut updated, &edit)?;
+            updated.last_fired = copied_last_fired(&updated, &fired);
+            updated.mark_edited(env.now());
             converged_name = Some(hook_name.clone());
             return Ok(Some(updated));
         }
@@ -271,6 +275,7 @@ pub fn add(
             description,
             name,
             owner,
+            updated_at: Some(env.now()),
             extra: Default::default(),
         }))
     })?
@@ -370,8 +375,7 @@ struct HooksOutput {
 
 /// List all active hooks.
 pub fn list(env: &Env, owner: Option<&str>, format: OutputFormat) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    let active = build_active_hooks(&all_hooks);
+    let active = hooks_log::read_active_hooks(&env.paths);
 
     let mut hooks: Vec<&Hook> = active
         .values()
@@ -714,6 +718,8 @@ pub fn set(env: &Env, hook_id: String, edit: &HookEdit, format: OutputFormat) ->
     // would otherwise be silently overwritten by this stale copy. See
     // `bump_last_fired` for the same shape on the firing path.
     let mut changed: Vec<String> = Vec::new();
+    let firings = hooks_log::read_firings(&env.paths);
+    let fired = hooks_log::latest_firings(&firings);
     let updated = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
         let active = build_active_hooks(records);
         let Some(hook) = active.get(&hook_id) else {
@@ -723,6 +729,11 @@ pub fn set(env: &Env, hook_id: String, edit: &HookEdit, format: OutputFormat) ->
         // about rides along untouched. See `UnknownFields` / bn-14o5.
         let mut updated = hook.clone();
         changed = apply_edit(&mut updated, edit)?;
+        updated.last_fired = copied_last_fired(&updated, &fired);
+        // Ranks the edit above every record it could have been derived
+        // from, so a stale copy a merge puts after it cannot revert it
+        // (`core::hooks`, "The fold").
+        updated.mark_edited(env.now());
         Ok(Some(updated))
     })?
     .ok_or_else(|| anyhow::anyhow!("Hook not found: {}", hook_id))?;
@@ -828,8 +839,7 @@ pub fn drain(
     all: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    let active = build_active_hooks(&all_hooks);
+    let active = hooks_log::read_active_hooks(&env.paths);
 
     // A discarded queue cannot be recovered from `hook_queue.jsonl`, so
     // "which hooks" is never inferred. Without a target this would silently
@@ -913,6 +923,8 @@ pub fn rename_channel_in_hooks(env: &Env, old_name: &str, new_name: &str) -> Res
         .map(|h| h.id.clone())
         .collect();
 
+    let firings = hooks_log::read_firings(&env.paths);
+    let fired = hooks_log::latest_firings(&firings);
     let mut update_count = 0;
     for id in candidate_ids {
         let appended = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
@@ -920,6 +932,8 @@ pub fn rename_channel_in_hooks(env: &Env, old_name: &str, new_name: &str) -> Res
             Ok(active.get(&id).filter(|h| h.channel == old_name).map(|h| {
                 let mut updated = h.clone();
                 updated.channel = new_name.to_string();
+                updated.last_fired = copied_last_fired(&updated, &fired);
+                updated.mark_edited(env.now());
                 updated
             }))
         })
@@ -934,8 +948,7 @@ pub fn rename_channel_in_hooks(env: &Env, old_name: &str, new_name: &str) -> Res
 
 /// Dry-run test of a hook — evaluate condition without executing.
 pub fn test(env: &Env, hook_id: String, format: OutputFormat) -> Result<()> {
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    let active = build_active_hooks(&all_hooks);
+    let active = hooks_log::read_active_hooks(&env.paths);
 
     let hook = active
         .get(&hook_id)
@@ -1079,18 +1092,79 @@ struct CompactOutput {
     bytes_after: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     removed_hooks: Option<usize>,
+    /// `hooks_fired.jsonl`, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firings: Option<FiringsCompactOutput>,
 }
 
-/// `rite hooks compact`: rotate the hooks log now (see `core::hooks`,
-/// "Rotation"), waiting for the data directory if it is busy. Same shape
-/// as `rite claims compact`.
+#[derive(Serialize)]
+struct FiringsCompactOutput {
+    rotated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_before: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records_after: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_before: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_after: Option<u64>,
+}
+
+/// Rotate `hooks_fired.jsonl` for `rite hooks compact`, if it exists.
+fn compact_firings(env: &Env) -> Result<Option<FiringsCompactOutput>> {
+    use crate::storage::segments::Rotated;
+    let path = env.paths.hooks_fired_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let dir = env.paths.data_dir().to_path_buf();
+    let rotated = hooks_log::rotate_firings(&path, hooks_log::Wait::Block, || {
+        hooks_log::firings_sync_anchor(&dir)
+    })?;
+    Ok(Some(match rotated {
+        Rotated::Done(r) => {
+            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
+            FiringsCompactOutput {
+                rotated: true,
+                reason: None,
+                segment: Some(r.segment.display().to_string()),
+                records_before: Some(r.plan.records_before),
+                records_after: Some(r.plan.records_after),
+                bytes_before: Some(r.bytes_before),
+                bytes_after: Some(r.bytes_after),
+            }
+        }
+        other => FiringsCompactOutput {
+            rotated: false,
+            reason: Some(match other {
+                Rotated::Skipped(reason) => reason,
+                _ => "the data directory is busy".to_string(),
+            }),
+            segment: None,
+            records_before: None,
+            records_after: None,
+            bytes_before: None,
+            bytes_after: None,
+        },
+    }))
+}
+
+/// `rite hooks compact`: rotate the hooks log, then the firings log, now
+/// (see `core::hooks`, "Rotation"), waiting for the data directory if it
+/// is busy. Same shape as `rite claims compact`, with the firings log's
+/// outcome under `firings`.
 pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
     use crate::storage::segments::Rotated;
     let dir = env.paths.data_dir().to_path_buf();
     let rotated = hooks_log::rotate(&env.paths.hooks_path(), hooks_log::Wait::Block, || {
         hooks_log::sync_anchor(&dir)
     })?;
-    let output = match &rotated {
+    let firings = compact_firings(env)?;
+    let mut output = match &rotated {
         Rotated::Done(r) => {
             crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
             CompactOutput {
@@ -1102,6 +1176,7 @@ pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
                 bytes_before: Some(r.bytes_before),
                 bytes_after: Some(r.bytes_after),
                 removed_hooks: Some(r.plan.removed_hooks),
+                firings: None,
             }
         }
         Rotated::Busy | Rotated::Skipped(_) => CompactOutput {
@@ -1116,8 +1191,10 @@ pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
             bytes_before: None,
             bytes_after: None,
             removed_hooks: None,
+            firings: None,
         },
     };
+    output.firings = firings;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&output)?),
         _ => match &rotated {
@@ -1136,38 +1213,84 @@ pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
             ),
         },
     }
+    if !matches!(format, OutputFormat::Json)
+        && let Some(f) = &output.firings
+    {
+        match (&f.segment, f.records_before, f.records_after) {
+            (Some(segment), Some(before), Some(after)) => println!(
+                "Sealed {} firings ({} bytes) as {}; hooks_fired.jsonl keeps {} ({} bytes).",
+                before,
+                f.bytes_before.unwrap_or_default(),
+                segment,
+                after,
+                f.bytes_after.unwrap_or_default()
+            ),
+            _ => println!(
+                "hooks_fired.jsonl not rotated: {}.",
+                f.reason.as_deref().unwrap_or_default()
+            ),
+        }
+    }
     Ok(())
 }
 
-/// Bump `last_fired` on `hook_id` without losing a concurrent edit.
+/// Record that `hook` fired at `now`.
 ///
-/// The naive version of this — clone the `Hook` this evaluation read at its
-/// start, set `last_fired`, append the clone — appends a stale copy of every
-/// other field. If a `hooks remove` or `hooks set` landed on `hook_id` after
-/// this evaluation's read (evaluation can block a while, e.g. on a
-/// `ClaimRelease::OnExit` spawn), that append silently reverts it: a removed
-/// hook comes back `active: true`, or a `set` edit is undone.
+/// Normally one [`crate::core::hook::HookFired`] line in
+/// `hooks_fired.jsonl`: it names the hook and the time and nothing else, so
+/// it cannot carry a stale copy of any other field, and it needs no lock
+/// on `hooks.jsonl`. A firing of a removed hook is harmless there, since
+/// the fold never shows a removed hook.
 ///
-/// This folds `hooks.jsonl` to `hook_id`'s latest record *under the file
-/// lock* and derives the appended record from that, not from the caller's
-/// copy. A hook whose latest record is inactive (removed) is left alone —
-/// the fold excludes it via [`build_active_hooks`], so a firing can never
-/// resurrect a hook that was removed in the meantime.
+/// A hook that builds older than this one keep apart by `last_fired` alone
+/// ([`hooks_log::needs_legacy_bump`], `core::hooks` "Firings") still gets a
+/// whole record in `hooks.jsonl`, which they can read. That record is
+/// derived under the file lock from the hook's current record, not from
+/// `hook` (read at the start of this evaluation, which can block a while,
+/// e.g. on a `ClaimRelease::OnExit` spawn): cloning `hook` would append a
+/// stale copy of every other field and revert a `hooks set` or `hooks
+/// remove` that landed in between (bn-tyx4). A hook removed meanwhile is
+/// left alone, and one that an edit meanwhile made safe for older builds
+/// gets a narrow record after all.
 ///
 /// Errors are swallowed on purpose, matching every other call site that
 /// stamps `last_fired`: a failed bump must not fail the firing that already
 /// happened, and the next evaluation's cooldown/lease check is the backstop.
-fn bump_last_fired(env: &Env, hook_id: &str, now: DateTime<Utc>) {
-    let result = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
-        let active = build_active_hooks(records);
-        Ok(active.get(hook_id).map(|latest| {
-            let mut updated = latest.clone();
-            updated.last_fired = Some(now);
-            updated
-        }))
-    });
-    if let Err(error) = result {
-        warn!(hook_id, %error, "failed to record hook last_fired");
+fn bump_last_fired(env: &Env, hook: &Hook, now: DateTime<Utc>) {
+    let hook_id = hook.id.as_str();
+    let mut narrow = !hooks_log::needs_legacy_bump(hook);
+    if !narrow {
+        let result = hooks_log::append_computed(&env.paths.hooks_path(), |records| {
+            let active = build_active_hooks(records);
+            Ok(active.get(hook_id).and_then(|latest| {
+                if !hooks_log::needs_legacy_bump(latest) {
+                    narrow = true;
+                    return None;
+                }
+                let mut updated = latest.clone();
+                updated.last_fired = Some(now);
+                Some(updated)
+            }))
+        });
+        if let Err(error) = result {
+            warn!(hook_id, %error, "failed to record hook last_fired");
+        }
+    }
+    if narrow && let Err(error) = hooks_log::record_firing(&env.paths, hook_id, now) {
+        warn!(hook_id, %error, "failed to record hook firing");
+    }
+}
+
+/// The `last_fired` a record amending `hook` should copy: the greater of
+/// what `hooks.jsonl` says and `firings` (read before the lock; a firing
+/// recorded since only makes the copy older than the fold, which takes the
+/// maximum anyway). Keeps what builds older than this one read for the
+/// hook current when an edit changes whether it needs legacy bumps
+/// (`core::hooks`, "What 0.35.1 sees").
+fn copied_last_fired(hook: &Hook, firings: &HashMap<&str, DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (hook.last_fired, firings.get(hook.id.as_str()).copied()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1823,10 +1946,9 @@ pub(crate) fn sweep_stranded_queues(
             // the clock the hook would stay eligible and every rite command
             // on the machine would retry it until the lease TTL ran out.
             //
-            // Folds to the hook's latest record under the lock rather than
-            // re-appending `hook` (read before the sweep started, and this
-            // sweep runs behind every command): see `bump_last_fired`.
-            bump_last_fired(env, &hook.id, now);
+            // Never re-appends `hook` (read before the sweep started, and
+            // this sweep runs behind every command): see `bump_last_fired`.
+            bump_last_fired(env, hook, now);
 
             record_firing(
                 env,
@@ -2170,12 +2292,11 @@ fn evaluate_hooks_inner(
         return Ok(vec![]);
     }
 
-    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
-    if all_hooks.is_empty() {
+    let active = hooks_log::read_active_hooks(&env.paths);
+    if active.is_empty() {
         return Ok(vec![]);
     }
 
-    let active = build_active_hooks(&all_hooks);
     let now = env.now();
     let mut results = Vec::new();
 
@@ -2393,12 +2514,12 @@ fn evaluate_hooks_inner(
             });
         }
 
-        // Update last_fired. Folds to the hook's latest record under the
-        // lock rather than re-appending `hook` (read at the top of this
-        // evaluation, before every gate above — including a blocking
-        // `ClaimRelease::OnExit` spawn — had a chance to run): see
-        // `bump_last_fired`.
-        bump_last_fired(env, &hook.id, now);
+        // Record the firing: a narrow record, or, for a hook older builds
+        // keep apart by `last_fired` alone, a copy of its latest record
+        // folded under the lock rather than of `hook` (read at the top of
+        // this evaluation, before every gate above had a chance to run):
+        // see `bump_last_fired`.
+        bump_last_fired(env, hook, now);
 
         // Audit log
         let firing = HookFiring {
@@ -2477,6 +2598,7 @@ mod tests {
                 description: None,
                 name: None,
                 owner: None,
+                updated_at: None,
                 extra: Default::default(),
             },
             Hook {
@@ -2501,6 +2623,7 @@ mod tests {
                 description: None,
                 name: None,
                 owner: None,
+                updated_at: None,
                 extra: Default::default(),
             },
         ];
@@ -2609,6 +2732,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -2639,6 +2763,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         };
 
@@ -2801,6 +2926,7 @@ mod tests {
                 description: None,
                 name: None,
                 owner: None,
+                updated_at: None,
                 extra: Default::default(),
             },
             Hook {
@@ -2825,6 +2951,7 @@ mod tests {
                 description: None,
                 name: None,
                 owner: None,
+                updated_at: None,
                 extra: Default::default(),
             },
             Hook {
@@ -2849,6 +2976,7 @@ mod tests {
                 description: None,
                 name: None,
                 owner: None,
+                updated_at: None,
                 extra: Default::default(),
             },
         ];
@@ -2903,6 +3031,7 @@ mod tests {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         }
     }
@@ -2922,12 +3051,22 @@ mod tests {
         assert_eq!(ids.len(), 2, "one entry per id");
     }
 
+    /// A hook whose firings older builds keep apart by `last_fired` alone
+    /// (no claim release, so it stakes nothing): its firings are still
+    /// whole records in `hooks.jsonl` (`core::hooks`, "Firings").
+    fn legacy_fixture(id: &str) -> Hook {
+        let mut hook = hook_fixture(id);
+        hook.claim_release = None;
+        assert!(hooks_log::needs_legacy_bump(&hook));
+        hook
+    }
+
     #[test]
     fn test_last_fired_bump_does_not_resurrect_a_removed_hook() {
         let (_temp, env) = test_env();
         let env = &env;
         let hook_id = "hk-tyx4-a".to_string();
-        append_record(&env.paths.hooks_path(), &hook_fixture(&hook_id)).unwrap();
+        append_record(&env.paths.hooks_path(), &legacy_fixture(&hook_id)).unwrap();
 
         // Stand-in for the record `evaluate_hooks_inner` read at the start of
         // a (possibly slow) evaluation.
@@ -2942,7 +3081,7 @@ mod tests {
 
         // The evaluation that started with the stale read now bumps
         // last_fired.
-        bump_last_fired(env, &hook_id, Utc::now());
+        bump_last_fired(env, &read_at_start, Utc::now());
 
         let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
         assert!(
@@ -2970,7 +3109,8 @@ mod tests {
         let (_temp, env) = test_env();
         let env = &env;
         let hook_id = "hk-tyx4-b".to_string();
-        append_record(&env.paths.hooks_path(), &hook_fixture(&hook_id)).unwrap();
+        let read_at_start = legacy_fixture(&hook_id);
+        append_record(&env.paths.hooks_path(), &read_at_start).unwrap();
 
         // A `hooks set` changes an unrelated field while evaluation runs.
         let edit = HookEdit {
@@ -2980,7 +3120,7 @@ mod tests {
         set(env, hook_id.clone(), &edit, OutputFormat::Text).unwrap();
 
         let now = Utc::now();
-        bump_last_fired(env, &hook_id, now);
+        bump_last_fired(env, &read_at_start, now);
 
         let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
         let latest = build_active_hooks(&all_hooks)
@@ -2996,6 +3136,233 @@ mod tests {
             Some(now),
             "the bump must not be dropped just because an unrelated field changed"
         );
+        // Since bn-2mn0 this build's fold would also rank a stale clone
+        // (older `updated_at`) below the edit; an older build, folding by
+        // file order, would not. The bump must be derived from the edit.
+        assert_eq!(
+            v0_35_1_build_active_hooks(&all_hooks)[&hook_id].priority,
+            7,
+            "an older build must not see the edit reverted either"
+        );
+    }
+
+    // --- bn-2mn0: firings as narrow records, config ordered by updated_at.
+
+    /// 0.35.1's fold (`build_active_hooks` in `cli/hooks.rs` at v0.35.1),
+    /// verbatim: what an older build reads from `hooks.jsonl`, the only
+    /// hooks log it opens.
+    fn v0_35_1_build_active_hooks(all_hooks: &[Hook]) -> HashMap<String, Hook> {
+        let mut map: HashMap<String, Hook> = HashMap::new();
+        for hook in all_hooks {
+            map.insert(hook.id.clone(), hook.clone());
+        }
+        // Remove inactive hooks
+        map.retain(|_, h| h.active);
+        map
+    }
+
+    /// A firing of a hook that stakes a claim (or holds a lease) is one
+    /// `{hook_id, last_fired}` line in `hooks_fired.jsonl` and leaves
+    /// `hooks.jsonl` byte for byte as it was; the fold still sees it.
+    #[test]
+    fn a_guarded_hook_fires_without_touching_hooks_jsonl() {
+        let (_temp, env) = test_env();
+        let env = &env;
+        let mut leased = hook_fixture("hk-lease");
+        leased.claim_release = None;
+        leased.lease = Some(SpawnLease::default());
+        for hook in [hook_fixture("hk-claim"), leased] {
+            assert!(!hooks_log::needs_legacy_bump(&hook), "{}", hook.id);
+            append_record(&env.paths.hooks_path(), &hook).unwrap();
+        }
+        let before = std::fs::read(env.paths.hooks_path()).unwrap();
+
+        let now = Utc::now();
+        let active = hooks_log::read_active_hooks(&env.paths);
+        bump_last_fired(env, &active["hk-claim"], now);
+        bump_last_fired(env, &active["hk-lease"], now);
+
+        assert_eq!(std::fs::read(env.paths.hooks_path()).unwrap(), before);
+        let fired = std::fs::read_to_string(env.paths.hooks_fired_path()).unwrap();
+        assert_eq!(fired.lines().count(), 2, "{fired}");
+        let first: serde_json::Value = serde_json::from_str(fired.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            first.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["hook_id", "last_fired"],
+            "nothing but the hook and the time"
+        );
+        let active = hooks_log::read_active_hooks(&env.paths);
+        assert_eq!(active["hk-claim"].last_fired, Some(now));
+        assert_eq!(active["hk-lease"].last_fired, Some(now));
+    }
+
+    /// The merge case bn-10ov left open: host A edits a hook with `hooks
+    /// set`; host B, not having seen the edit, fires it and appends a
+    /// whole-record bump copied from the configuration it had; a sync
+    /// merge puts B's line after A's. File order (0.35.1's fold, and this
+    /// build's before `updated_at`) takes B's stale copy and reverts the
+    /// edit. Folding the configuration by `(updated_at, position)` keeps it,
+    /// while `last_fired` still takes B's firing.
+    #[test]
+    fn a_stale_bump_merged_after_a_set_does_not_revert_it() {
+        let (_temp, env) = test_env();
+        let env = &env;
+        let id = "hk-merge".to_string();
+        // Written by a build that predates `updated_at`.
+        append_record(&env.paths.hooks_path(), &legacy_fixture(&id)).unwrap();
+        let edit = |priority| HookEdit {
+            priority: Some(priority),
+            ..Default::default()
+        };
+        set(env, id.clone(), &edit(3), OutputFormat::Text).unwrap();
+        // What host B last saw: the first edit.
+        let seen_by_b = hooks_log::read_active_hooks(&env.paths)[&id].clone();
+        assert_eq!(seen_by_b.priority, 3);
+        assert!(seen_by_b.updated_at.is_some());
+
+        // Host A's edit, the one B has not seen.
+        set(env, id.clone(), &edit(7), OutputFormat::Text).unwrap();
+
+        // B's stale bump (and one copied from the pre-`updated_at` record,
+        // as 0.35.1 would write it from an even older view), merged last.
+        let fired = Utc::now() + chrono::Duration::seconds(60);
+        let mut stale = seen_by_b.clone();
+        stale.last_fired = Some(fired);
+        let mut older = legacy_fixture(&id);
+        older.last_fired = Some(fired - chrono::Duration::seconds(1));
+        append_record(&env.paths.hooks_path(), &older).unwrap();
+        append_record(&env.paths.hooks_path(), &stale).unwrap();
+
+        let records: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
+        assert_eq!(
+            v0_35_1_build_active_hooks(&records)[&id].priority,
+            3,
+            "file order reverts the edit: the test is merge-shaped"
+        );
+        let active = hooks_log::read_active_hooks(&env.paths);
+        assert_eq!(active[&id].priority, 7, "the edit survives the merge");
+        assert_eq!(
+            active[&id].last_fired,
+            Some(fired),
+            "and so does the firing"
+        );
+    }
+
+    /// An edit stamps an `updated_at` later than the record it amends even
+    /// from a host whose clock is behind that record's.
+    #[test]
+    fn an_edit_ranks_after_its_source_whatever_the_clock() {
+        let mut hook = hook_fixture("hk-clock");
+        let ahead = Utc::now() + chrono::Duration::hours(1);
+        hook.updated_at = Some(ahead);
+        hook.mark_edited(Utc::now());
+        assert!(hook.updated_at > Some(ahead));
+        let now = ahead + chrono::Duration::hours(1);
+        hook.mark_edited(now);
+        assert_eq!(hook.updated_at, Some(now));
+    }
+
+    /// The switchover (`core::hooks`, "Firings"): while a build older than
+    /// this one still runs `rite send` against the data directory, it reads
+    /// only `hooks.jsonl`, as whole hooks, folding by file order. For a
+    /// hook it keeps apart by `last_fired` alone, it must see every firing
+    /// this build records, so its cooldown holds exactly; and it must never
+    /// meet a line it would skip (and warn about on every command).
+    #[test]
+    fn older_builds_see_every_firing_of_a_hook_only_last_fired_guards() {
+        let (_temp, env) = test_env();
+        let env = &env;
+        let legacy = legacy_fixture("hk-cool");
+        let guarded = hook_fixture("hk-claim");
+        append_record(&env.paths.hooks_path(), &legacy).unwrap();
+        append_record(&env.paths.hooks_path(), &guarded).unwrap();
+
+        let t0 = Utc::now();
+        let mut last = t0;
+        for n in 0..5 {
+            last = t0 + chrono::Duration::seconds(40 * n);
+            let active = hooks_log::read_active_hooks(&env.paths);
+            bump_last_fired(env, &active["hk-cool"], last);
+            bump_last_fired(env, &active["hk-claim"], last);
+            if n == 2 {
+                // An edit in between: still readable, still exact after.
+                set(
+                    env,
+                    "hk-cool".into(),
+                    &HookEdit {
+                        priority: Some(1),
+                        ..Default::default()
+                    },
+                    OutputFormat::Text,
+                )
+                .unwrap();
+            }
+        }
+
+        let (records, issues) =
+            crate::storage::jsonl::read_records_reporting::<Hook>(&env.paths.hooks_path()).unwrap();
+        assert!(
+            issues.is_empty(),
+            "an older build skips nothing: {issues:?}"
+        );
+        let old = v0_35_1_build_active_hooks(&records);
+        assert_eq!(
+            old["hk-cool"].last_fired,
+            Some(last),
+            "an older build's cooldown sees the last firing"
+        );
+        assert_eq!(old["hk-cool"].priority, 1);
+        // 0.35.1's cooldown test, verbatim, one second short of the
+        // cooldown after the last firing: it must refuse.
+        let now = last + chrono::Duration::seconds(legacy.cooldown_secs as i64 - 1);
+        let cooldown_ok = match old["hk-cool"].last_fired {
+            Some(last) => (now - last).num_seconds() >= legacy.cooldown_secs as i64,
+            None => true,
+        };
+        assert!(!cooldown_ok);
+        // The guarded hook's firings are invisible to it (its claim keeps
+        // the spawns apart), and every one of them is in the firings log.
+        assert_eq!(old["hk-claim"].last_fired, None);
+        assert_eq!(
+            hooks_log::read_firings(&env.paths)
+                .iter()
+                .filter(|f| f.hook_id == "hk-claim")
+                .count(),
+            5
+        );
+        let new = hooks_log::read_active_hooks(&env.paths);
+        assert_eq!(new["hk-cool"].last_fired, Some(last));
+        assert_eq!(new["hk-claim"].last_fired, Some(last));
+    }
+
+    /// A hook that an edit moves from narrow firings to legacy bumps (here
+    /// `--no-lease`) carries its real last firing into the edit record,
+    /// so an older build's cooldown is right from the edit on.
+    #[test]
+    fn an_edit_copies_the_last_firing_from_the_firings_log() {
+        let (_temp, env) = test_env();
+        let env = &env;
+        let mut hook = legacy_fixture("hk-switch");
+        hook.lease = Some(SpawnLease::default());
+        append_record(&env.paths.hooks_path(), &hook).unwrap();
+        let fired = Utc::now();
+        bump_last_fired(env, &hook, fired);
+        assert!(std::fs::metadata(env.paths.hooks_fired_path()).is_ok());
+
+        set(
+            env,
+            "hk-switch".into(),
+            &HookEdit {
+                no_lease: true,
+                ..Default::default()
+            },
+            OutputFormat::Text,
+        )
+        .unwrap();
+        let records: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap();
+        let old = v0_35_1_build_active_hooks(&records);
+        assert!(hooks_log::needs_legacy_bump(&old["hk-switch"]));
+        assert_eq!(old["hk-switch"].last_fired, Some(fired));
     }
 
     // --- bn-295r: `hooks add`'s `--name` converge check and its new-id
@@ -3221,6 +3588,7 @@ mod merge_fold_proptest {
             description: None,
             name: None,
             owner: None,
+            updated_at: None,
             extra: Default::default(),
         }
     }
@@ -3249,6 +3617,40 @@ mod merge_fold_proptest {
             if let (Some(ha), Some(hb)) = (a.get("hk-order"), b.get("hk-order")) {
                 prop_assert_eq!(ha.last_fired, hb.last_fired);
             }
+        }
+
+        /// bn-2mn0: with `updated_at` on every edit, the configuration no
+        /// longer depends on file order either: records of one live hook
+        /// with distinct `updated_at` (the edits of any hosts) and any
+        /// `last_fired`, in any order, fold to the same whole hook. A record
+        /// without `updated_at` (written before it existed) ranks below all.
+        #[test]
+        fn fold_of_the_configuration_is_order_independent(
+            (hooks, shuffled) in proptest::collection::vec(
+                (0i32..5, proptest::option::of(0i64..10_000), any::<bool>()),
+                1..8,
+            )
+                .prop_map(|records| {
+                    records
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, (priority, lf, stamped))| {
+                            let mut h = fixture_at("hk-order", true, lf);
+                            h.priority = priority;
+                            h.description = Some(format!("edit {n}"));
+                            // Distinct when present; at most one unstamped.
+                            h.updated_at = (stamped || n > 0).then(|| {
+                                DateTime::UNIX_EPOCH + chrono::Duration::seconds(n as i64)
+                            });
+                            h
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .prop_flat_map(|hooks| (Just(hooks.clone()), Just(hooks).prop_shuffle())),
+        ) {
+            let a = serde_json::to_string(&build_active_hooks(&hooks)["hk-order"]).unwrap();
+            let b = serde_json::to_string(&build_active_hooks(&shuffled)["hk-order"]).unwrap();
+            prop_assert_eq!(a, b);
         }
     }
 }

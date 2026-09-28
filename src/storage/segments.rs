@@ -45,7 +45,12 @@ use super::locked_json::{fsync_parent_dir, unique_tmp_path};
 /// lines satisfy the argument in `core::claims` ("Rotation", "Git sync"):
 /// its fold over the kept lines equals its fold over the whole log, for
 /// every build, and re-appending kept lines changes nothing.
-pub const ROTATABLE_LOGS: &[&str] = &["claims.jsonl", "statuses.jsonl", "hooks.jsonl"];
+pub const ROTATABLE_LOGS: &[&str] = &[
+    "claims.jsonl",
+    "statuses.jsonl",
+    "hooks.jsonl",
+    "hooks_fired.jsonl",
+];
 
 /// How long [`salvage`] leaves the old inode's flock free for a waiting
 /// pre-fence writer to take it, each round.

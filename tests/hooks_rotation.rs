@@ -417,3 +417,124 @@ fn rotation_commits_its_segment_with_the_log() {
     files.sort();
     assert_eq!(files, ["hooks.1.jsonl", "hooks.jsonl"]);
 }
+
+// ---------------------------------------------------------------------------
+// The firings log (bn-2mn0): `hooks_fired.jsonl`.
+// ---------------------------------------------------------------------------
+
+/// `n` firings of `id`, `from` seconds on, one second apart.
+fn firings(id: &str, from: i64, n: i64) -> Vec<rite::core::hook::HookFired> {
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    (0..n)
+        .map(|s| rite::core::hook::HookFired::new(id, t0 + chrono::Duration::seconds(from + s)))
+        .collect()
+}
+
+fn append_firings(dir: &Path, fs: &[rite::core::hook::HookFired]) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("hooks_fired.jsonl"))
+        .unwrap();
+    for r in fs {
+        f.write_all((serde_json::to_string(r).unwrap() + "\n").as_bytes())
+            .unwrap();
+    }
+}
+
+/// Per id, the latest firing, through the production fold.
+fn firings_fold(dir: &Path) -> BTreeMap<String, Option<String>> {
+    let mut active = hooks::build_active_hooks(&records(&dir.join("hooks.jsonl")));
+    let fs: Vec<rite::core::hook::HookFired> =
+        std::fs::read_to_string(dir.join("hooks_fired.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    hooks::apply_firings(&mut active, &fs);
+    active
+        .into_iter()
+        .map(|(id, h)| (id, h.last_fired.map(|t| t.to_rfc3339())))
+        .collect()
+}
+
+/// `hooks compact` rotates the firings log too, down to one line per hook,
+/// and `hooks list` (which shows `last_fired`) is unchanged.
+#[test]
+fn compact_rotates_the_firings_log_too() {
+    let project = TestProject::with_name("hooks-compact-fired");
+    let data = project.data_path();
+    append(
+        &data.join("hooks.jsonl"),
+        &[hook("hk-a", true, None, "a"), hook("hk-b", true, None, "b")],
+    );
+    let mut fs = firings("hk-a", 0, 50);
+    fs.extend(firings("hk-b", 10, 20));
+    fs.extend(firings("hk-a", 5, 3)); // a merge put older firings last
+    append_firings(data, &fs);
+    let before = listing(data);
+    assert_eq!(
+        before["hooks"][0]["last_fired"],
+        firings("hk-a", 49, 1)[0].last_fired.to_rfc3339()
+    );
+
+    let out = rite(data, &["hooks", "compact", "--format", "json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["firings"]["rotated"], true, "{report}");
+    assert_eq!(report["firings"]["records_before"], fs.len(), "{report}");
+    assert_eq!(report["firings"]["records_after"], 2, "{report}");
+    assert_eq!(listing(data), before);
+    assert!(data.join("hooks_fired.1.jsonl").exists());
+}
+
+/// Both hosts rotate the firings log from different merge bases: `sync
+/// pull` undoes A's unpushed rotation before merging (as for every
+/// rotatable log), every hook keeps its latest firing, and each rotation
+/// was committed with its segment.
+#[test]
+fn concurrent_firings_rotations_are_undone_before_the_merge() {
+    let h = hosts(&[hook("hk-a", true, None, "a"), hook("hk-b", true, None, "b")]);
+    append_firings(&h.a, &firings("hk-a", 0, 40));
+    commit(&h.a, "a fires");
+    git(&h.a, &["push", "-q", "origin", "main"]);
+    git(&h.b, &["pull", "-q", "origin", "main"]);
+
+    append_firings(&h.a, &firings("hk-a", 100, 30));
+    commit(&h.a, "a fires more");
+    rite(&h.a, &["hooks", "compact"]);
+    let show = git(&h.a, &["show", "--name-only", "--format=%s", "HEAD"]);
+    assert!(
+        String::from_utf8_lossy(&show.stdout)
+            .starts_with("rotate hooks_fired.jsonl into hooks_fired.1.jsonl"),
+        "{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
+
+    append_firings(&h.b, &firings("hk-b", 200, 40));
+    commit(&h.b, "b fires");
+    rite(&h.b, &["hooks", "compact"]);
+    git(&h.b, &["push", "-q", "origin", "main"]);
+
+    let out = Command::new(common::rite_bin())
+        .args(["sync", "pull"])
+        .env("RITE_DATA_DIR", &h.a)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("both rotated hooks_fired.jsonl; undid"),
+        "{stderr}"
+    );
+    let folded = firings_fold(&h.a);
+    assert_eq!(
+        folded["hk-a"],
+        Some(firings("hk-a", 129, 1)[0].last_fired.to_rfc3339())
+    );
+    assert_eq!(
+        folded["hk-b"],
+        Some(firings("hk-b", 239, 1)[0].last_fired.to_rfc3339())
+    );
+}

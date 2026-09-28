@@ -286,6 +286,15 @@ impl Paths {
         self.data_dir.join("hooks.jsonl")
     }
 
+    /// When each hook fired (`crate::core::hook::HookFired`), folded into
+    /// the hooks' `last_fired` (`crate::core::hooks`, "Firings").
+    ///
+    /// Additive, like [`Paths::hook_queue_path`]: a rite that predates it
+    /// never opens this file.
+    pub fn hooks_fired_path(&self) -> PathBuf {
+        self.data_dir.join("hooks_fired.jsonl")
+    }
+
     /// The hook firing audit log.
     pub fn hooks_audit_path(&self) -> PathBuf {
         self.data_dir.join("hooks_audit.jsonl")

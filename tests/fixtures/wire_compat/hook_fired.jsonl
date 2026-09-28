@@ -1,0 +1,3 @@
+{"hook_id":"hk-abc","last_fired":"2025-01-01T00:00:00Z"}
+{"hook_id":"hk-abc","last_fired":"2026-09-28T08:59:30.613285624Z"}
+{"hook_id":"hk-longer-id","last_fired":"2026-09-28T09:00:00.123456789Z","host":"h-1","spawn":{"pid":123,"name":"responder"}}

@@ -129,11 +129,12 @@ impl TelegramConfigStore {
 /// Rename a channel in the Telegram config if it has a topic mapping.
 ///
 /// Returns Ok(true) if a mapping was updated, Ok(false) if no mapping existed or config doesn't exist.
-pub fn rename_channel_in_telegram_config(old_name: &str, new_name: &str) -> Result<bool> {
-    use crate::core::project::telegram_config_path;
-
-    let config_path = telegram_config_path();
-
+/// `config_path` is the caller's `env.cache.telegram_config_path()`.
+pub fn rename_channel_in_telegram_config(
+    config_path: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<bool> {
     // If config doesn't exist, Telegram bridge is not configured - this is OK
     if !config_path.exists() {
         return Ok(false);
@@ -242,16 +243,15 @@ mod tests {
         config.channel_topics.insert("general".to_string(), 42);
         store.save(&config).unwrap();
 
-        // Exercise the same load-mutate-save shape as
-        // rename_channel_in_telegram_config directly against the store,
-        // since that function resolves its own path via project state.
-        let mut loaded = store.load().unwrap();
-        let topic = loaded.channel_topics.remove("general").unwrap();
-        loaded.channel_topics.insert("dev".to_string(), topic);
-        store.save(&loaded).unwrap();
+        assert!(rename_channel_in_telegram_config(&path, "general", "dev").unwrap());
 
         let final_config = store.load().unwrap();
         assert_eq!(final_config.channel_topics.get("dev"), Some(&42));
         assert!(!final_config.channel_topics.contains_key("general"));
+
+        // No mapping, and no config at all, are both a quiet no.
+        assert!(!rename_channel_in_telegram_config(&path, "general", "x").unwrap());
+        let missing = temp.path().join("absent.json");
+        assert!(!rename_channel_in_telegram_config(&missing, "dev", "x").unwrap());
     }
 }

@@ -626,7 +626,7 @@ fn push_with(data_dir: &Path, set_upstream: bool) -> Result<()> {
 /// Pull and merge changes from remote.
 ///
 /// Returns true if changes were pulled and merged, false if already up to date.
-pub fn pull(data_dir: &Path) -> Result<bool> {
+pub fn pull(data_dir: &Path, now: chrono::DateTime<chrono::Utc>) -> Result<bool> {
     if !check_git_available() {
         bail!("git is not installed or not in PATH. Please install git to use sync features.");
     }
@@ -743,7 +743,7 @@ pub fn pull(data_dir: &Path) -> Result<bool> {
         !output_str.contains("Already up to date") && !output_str.contains("Already up-to-date");
 
     // Whatever the remote had under local/ is not this host's state.
-    let quarantined = quarantine_imported_local(data_dir)?;
+    let quarantined = quarantine_imported_local(data_dir, now)?;
     if !quarantined.is_empty() {
         eprintln!(
             "warning: sync pull brought in host-local state ({}); moved it to local/quarantine/ and untracked it. It was not applied.",
@@ -1074,12 +1074,16 @@ fn untrack_exact(data_dir: &Path, paths: &[PathBuf]) -> Result<()> {
 /// index and move the files aside under `local/quarantine/<ts>/`, so this
 /// host's own session log and adapter table are never replaced by a remote's
 /// and nothing imported is ever executed. Returns the quarantined paths.
-fn quarantine_imported_local(data_dir: &Path) -> Result<Vec<String>> {
+/// `<ts>` is `now`, from the caller's `Env`.
+fn quarantine_imported_local(
+    data_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>> {
     let tracked = tracked_local_pathbufs(data_dir, "HEAD");
     if tracked.is_empty() {
         return Ok(Vec::new());
     }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let quarantine = data_dir.join("local").join("quarantine").join(&stamp);
     std::fs::create_dir_all(&quarantine)
         .with_context(|| format!("Failed to create {}", quarantine.display()))?;

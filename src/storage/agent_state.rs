@@ -148,10 +148,19 @@ impl AgentStateManager {
     /// already advanced further would have its progress overwritten (last
     /// writer wins). Use [`AgentStateManager::advance_read`] instead, which
     /// resolves the race under the same lock that reads the current value.
-    pub fn mark_read(&self, channel: &str, offset: u64, last_id: Option<&str>) -> Result<()> {
+    ///
+    /// `now` is the read time recorded with the cursor; the caller takes it
+    /// from its `Env` so storage never reads the clock.
+    pub fn mark_read(
+        &self,
+        channel: &str,
+        offset: u64,
+        last_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         self.update(|s| {
             s.read_offsets.insert(channel.to_string(), offset);
-            s.last_read_times.insert(channel.to_string(), Utc::now());
+            s.last_read_times.insert(channel.to_string(), now);
             if let Some(id) = last_id {
                 s.last_read_ids.insert(channel.to_string(), id.to_string());
             } else {
@@ -201,12 +210,15 @@ impl AgentStateManager {
     ///
     /// For a deliberate backward move (an explicit reset), use
     /// [`AgentStateManager::mark_read`], which sets unconditionally.
+    ///
+    /// `now` is the read time recorded when the advance wins.
     pub fn advance_read(
         &self,
         channel: &str,
         offset: u64,
         last_id: Option<&str>,
         channel_len: Option<u64>,
+        now: DateTime<Utc>,
     ) -> Result<()> {
         self.update(|s| {
             let current = s.read_offsets.get(channel).copied().unwrap_or(0);
@@ -228,7 +240,7 @@ impl AgentStateManager {
                 }
             }
             s.read_offsets.insert(channel.to_string(), offset);
-            s.last_read_times.insert(channel.to_string(), Utc::now());
+            s.last_read_times.insert(channel.to_string(), now);
             match last_id {
                 Some(id) => {
                     s.last_read_ids.insert(channel.to_string(), id.to_string());
@@ -362,12 +374,49 @@ mod tests {
         let path = temp.path().join("state.json");
         let manager = AgentStateManager::from_path(&path);
 
-        manager.mark_read("general", 9999, Some("01XYZ")).unwrap();
+        manager
+            .mark_read("general", 9999, Some("01XYZ"), Utc::now())
+            .unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
         assert_eq!(cursor.offset, 9999);
         assert_eq!(cursor.last_id, Some("01XYZ".to_string()));
         assert!(cursor.last_time.is_some());
+    }
+
+    /// The read time is the caller's `now`, not the wall clock: a stale
+    /// advance keeps the earlier stamp, a winning one records its own.
+    #[test]
+    fn read_times_are_the_callers_now() {
+        let temp = TempDir::new().unwrap();
+        let manager = AgentStateManager::from_path(temp.path().join("state.json"));
+        let t0 = DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::hours(1);
+
+        manager.mark_read("general", 10, Some("01A"), t0).unwrap();
+        assert_eq!(
+            manager.get_read_cursor("general").unwrap().last_time,
+            Some(t0)
+        );
+
+        manager
+            .advance_read("general", 5, Some("01B"), None, t1)
+            .unwrap();
+        assert_eq!(
+            manager.get_read_cursor("general").unwrap().last_time,
+            Some(t0),
+            "a stale advance changes nothing, its time included"
+        );
+
+        manager
+            .advance_read("general", 20, Some("01C"), None, t1)
+            .unwrap();
+        assert_eq!(
+            manager.get_read_cursor("general").unwrap().last_time,
+            Some(t1)
+        );
     }
 
     #[test]
@@ -376,8 +425,10 @@ mod tests {
         let path = temp.path().join("state.json");
         let manager = AgentStateManager::from_path(&path);
 
-        manager.mark_read("general", 9999, Some("01XYZ")).unwrap();
-        manager.mark_read("general", 0, None).unwrap();
+        manager
+            .mark_read("general", 9999, Some("01XYZ"), Utc::now())
+            .unwrap();
+        manager.mark_read("general", 0, None, Utc::now()).unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
         assert_eq!(cursor.offset, 0);
@@ -410,18 +461,18 @@ mod tests {
 
         // Both readers start from the same baseline cursor.
         manager
-            .advance_read("general", 100, Some("01A"), None)
+            .advance_read("general", 100, Some("01A"), None, Utc::now())
             .unwrap();
 
         // B races ahead first and advances further.
         manager
-            .advance_read("general", 500, Some("01B"), None)
+            .advance_read("general", 500, Some("01B"), None, Utc::now())
             .unwrap();
 
         // A's write, computed from a snapshot taken before B's write landed,
         // arrives second. It must not regress the cursor.
         manager
-            .advance_read("general", 100, Some("01A"), None)
+            .advance_read("general", 100, Some("01A"), None, Utc::now())
             .unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
@@ -447,9 +498,11 @@ mod tests {
         let path = temp.path().join("state.json");
         let manager = AgentStateManager::from_path(&path);
 
-        manager.advance_read("general", 100, None, None).unwrap();
         manager
-            .advance_read("general", 100, Some("01A"), None)
+            .advance_read("general", 100, None, None, Utc::now())
+            .unwrap();
+        manager
+            .advance_read("general", 100, Some("01A"), None, Utc::now())
             .unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
@@ -466,11 +519,11 @@ mod tests {
         let manager = AgentStateManager::new(temp.path(), "reader");
 
         manager
-            .advance_read("general", 500, Some("01B"), Some(500))
+            .advance_read("general", 500, Some("01B"), Some(500), Utc::now())
             .unwrap();
         // File rewritten to 120 bytes; the reader re-read it from the start.
         manager
-            .advance_read("general", 120, Some("01C"), Some(120))
+            .advance_read("general", 120, Some("01C"), Some(120), Utc::now())
             .unwrap();
         let cursor = manager.get_read_cursor("general").unwrap();
         assert_eq!(cursor.offset, 120);
@@ -478,7 +531,7 @@ mod tests {
 
         // While the file still covers the stored offset, the guard holds.
         manager
-            .advance_read("general", 50, Some("01A"), Some(120))
+            .advance_read("general", 50, Some("01A"), Some(120), Utc::now())
             .unwrap();
         assert_eq!(manager.get_read_cursor("general").unwrap().offset, 120);
     }
@@ -491,12 +544,14 @@ mod tests {
         let manager = AgentStateManager::new(temp.path(), "reader");
 
         manager
-            .advance_read("general", 100, Some("01B"), None)
+            .advance_read("general", 100, Some("01B"), None, Utc::now())
             .unwrap();
         manager
-            .advance_read("general", 100, Some("01A"), None)
+            .advance_read("general", 100, Some("01A"), None, Utc::now())
             .unwrap();
-        manager.advance_read("general", 100, None, None).unwrap();
+        manager
+            .advance_read("general", 100, None, None, Utc::now())
+            .unwrap();
         let cursor = manager.get_read_cursor("general").unwrap();
         assert_eq!(cursor.last_id.as_deref(), Some("01B"));
     }
@@ -510,10 +565,10 @@ mod tests {
         let manager = AgentStateManager::from_path(&path);
 
         manager
-            .advance_read("general", 500, Some("01B"), None)
+            .advance_read("general", 500, Some("01B"), None, Utc::now())
             .unwrap();
         manager
-            .advance_read("general", 100, Some("01A"), None)
+            .advance_read("general", 100, Some("01A"), None, Utc::now())
             .unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
@@ -531,9 +586,11 @@ mod tests {
         let manager = AgentStateManager::from_path(&path);
 
         manager
-            .advance_read("general", 500, Some("01B"), None)
+            .advance_read("general", 500, Some("01B"), None, Utc::now())
             .unwrap();
-        manager.mark_read("general", 100, Some("01A")).unwrap();
+        manager
+            .mark_read("general", 100, Some("01A"), Utc::now())
+            .unwrap();
 
         let cursor = manager.get_read_cursor("general").unwrap();
         assert_eq!(cursor.offset, 100);
@@ -664,7 +721,7 @@ mod tests {
             .set_last_read_id("old-channel", "test-id-123")
             .unwrap();
         manager
-            .mark_read("old-channel", 100, Some("test-id-123"))
+            .mark_read("old-channel", 100, Some("test-id-123"), Utc::now())
             .unwrap();
 
         let updated = remove_channel_from_agent_states(temp.path(), "old-channel").unwrap();
@@ -729,7 +786,7 @@ mod tests {
             // and completes in full, via the real manager API, before the
             // rename's save.
             manager
-                .advance_read("old-name", 9000, Some("01CONCURRENT"), None)
+                .advance_read("old-name", 9000, Some("01CONCURRENT"), None, Utc::now())
                 .unwrap();
 
             // Step 3: the rename's mutation, applied to the now-stale
@@ -763,7 +820,7 @@ mod tests {
             manager.set_read_offset("old-name", 100).unwrap();
 
             manager
-                .advance_read("old-name", 9000, Some("01CONCURRENT"), None)
+                .advance_read("old-name", 9000, Some("01CONCURRENT"), None, Utc::now())
                 .unwrap();
 
             manager
@@ -826,7 +883,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for i in 0..ADVANCES_PER_THREAD {
                     manager
-                        .advance_read(&channel, (i + 1) as u64, None, None)
+                        .advance_read(&channel, (i + 1) as u64, None, None, Utc::now())
                         .unwrap();
                 }
             }));
@@ -946,7 +1003,7 @@ mod tests {
                 let expected_max = offsets.iter().copied().max().unwrap();
 
                 for (i, offset) in offsets.iter().enumerate() {
-                    manager.advance_read("general", *offset, Some(&format!("{:05}", i)), None).unwrap();
+                    manager.advance_read("general", *offset, Some(&format!("{:05}", i)), None, Utc::now()).unwrap();
                 }
 
                 let cursor = manager.get_read_cursor("general").unwrap();
@@ -965,8 +1022,8 @@ mod tests {
                 let path = temp.path().join("state.json");
                 let manager = AgentStateManager::from_path(&path);
 
-                manager.advance_read("general", before, Some("00000"), None).unwrap();
-                manager.advance_read("general", to, Some("00001"), None).unwrap();
+                manager.advance_read("general", before, Some("00000"), None, Utc::now()).unwrap();
+                manager.advance_read("general", to, Some("00001"), None, Utc::now()).unwrap();
 
                 let cursor = manager.get_read_cursor("general").unwrap();
                 prop_assert!(cursor.offset >= before);

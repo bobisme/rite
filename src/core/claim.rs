@@ -362,7 +362,7 @@ mod tests {
 
     /// A recognized event kind with a damaged body is corruption, not a
     /// future format, and must fail the parse rather than degrading to
-    /// `Unknown` — the same distinction `SessionEvent`/`AgentEvent` draw.
+    /// `Unknown` — the same distinction `SessionEvent` draws.
     #[test]
     fn test_corrupt_known_claim_event_is_an_error() {
         // "created" carries no payload, so the shape it can be damaged into is

@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::OutputFormat;
 use super::output::{CommandOutput, emit};
-use crate::core::project::{channels_dir, index_path};
+use crate::env::Env;
 use crate::index::IndexSyncer;
 
 /// Output of `index rebuild`.
@@ -51,10 +51,10 @@ impl CommandOutput for IndexRebuildOutput {
 }
 
 /// Rebuild the search index from JSONL files.
-pub fn rebuild(if_needed: bool, format: OutputFormat) -> Result<()> {
+pub fn rebuild(env: &Env, if_needed: bool, format: OutputFormat) -> Result<()> {
     if if_needed {
         // Check if rebuild is needed
-        let needs_rebuild = check_needs_rebuild()?;
+        let needs_rebuild = check_needs_rebuild(env)?;
 
         if !needs_rebuild {
             return emit(
@@ -78,7 +78,7 @@ pub fn rebuild(if_needed: bool, format: OutputFormat) -> Result<()> {
         println!("{} Rebuilding search index...", "Rebuild:".cyan());
     }
 
-    let mut syncer = IndexSyncer::new()?;
+    let mut syncer = IndexSyncer::new(&env.paths)?;
     let stats = syncer.rebuild()?;
 
     emit(
@@ -132,8 +132,8 @@ impl CommandOutput for IndexStatusOutput {
 }
 
 /// Show whether index rebuild is needed.
-pub fn status(format: OutputFormat) -> Result<()> {
-    let index_db = index_path();
+pub fn status(env: &Env, format: OutputFormat) -> Result<()> {
+    let index_db = env.paths.index_path();
 
     if !index_db.exists() {
         return emit(
@@ -147,10 +147,10 @@ pub fn status(format: OutputFormat) -> Result<()> {
         );
     }
 
-    let needs_rebuild = check_needs_rebuild()?;
+    let needs_rebuild = check_needs_rebuild(env)?;
 
     // Show index stats
-    let syncer = IndexSyncer::new()?;
+    let syncer = IndexSyncer::new(&env.paths)?;
     let count = syncer.index().message_count()?;
 
     emit(
@@ -165,9 +165,9 @@ pub fn status(format: OutputFormat) -> Result<()> {
 }
 
 /// Check if index rebuild is needed by comparing mtimes.
-fn check_needs_rebuild() -> Result<bool> {
-    let index_db = index_path();
-    let channels = channels_dir();
+fn check_needs_rebuild(env: &Env) -> Result<bool> {
+    let index_db = env.paths.index_path();
+    let channels = env.paths.channels_dir();
 
     // If index doesn't exist, rebuild is needed
     if !index_db.exists() {

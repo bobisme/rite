@@ -6,6 +6,9 @@
 //! 3. AGENT environment variable (generic fallback)
 //! 4. USER environment variable (only when stdout is a TTY — human convenience)
 //!
+//! The TUI's sender is a different rule, [`Identity::user`]: whoever is at
+//! the keyboard, `USER` regardless of the cascade.
+//!
 //! Rite is stateless about identity - it trusts whatever name is provided.
 //! The orchestrator/user is responsible for persisting identity across sessions.
 
@@ -29,10 +32,13 @@ pub struct Identity {
     pub agent: Option<String>,
     /// `USER`, if set and non-empty, and only when stdout is a TTY.
     pub tty_user: Option<String>,
+    /// `USER` as the process started with it, whatever stdout is. Not part
+    /// of the agent cascade: see [`Identity::user`].
+    pub user: Option<String>,
 }
 
 impl Identity {
-    /// Read `RITE_AGENT`, `AGENT`, and (on a TTY) `USER` from the process.
+    /// Read `RITE_AGENT`, `AGENT` and `USER` from the process.
     pub fn from_process() -> Self {
         let var = |key: &str| env::var(key).ok().filter(|v| !v.is_empty());
         Self {
@@ -43,7 +49,20 @@ impl Identity {
             } else {
                 None
             },
+            // Unfiltered: an empty `USER` is kept as the empty string, as
+            // the TUI has always read it.
+            user: env::var("USER").ok(),
         }
+    }
+
+    /// The human at the keyboard: `USER`, or `"unknown"`.
+    ///
+    /// This is the TUI's sender, and deliberately not [`Identity::resolve`].
+    /// Someone typing into `rite ui` is the person, not whichever agent
+    /// `RITE_AGENT` names in that shell, and the TUI owns a terminal, so
+    /// the cascade's "`USER` only on a TTY" rule has nothing to decide.
+    pub fn user(&self) -> &str {
+        self.user.as_deref().unwrap_or("unknown")
     }
 
     /// An identity whose `RITE_AGENT` is `name`.
@@ -79,24 +98,6 @@ impl Identity {
     }
 }
 
-/// Resolve the current agent identity from the process environment.
-///
-/// For commands that do not take an `Env` yet; the rest ask
-/// `env.identity`. See [`Identity::resolve`] for the order.
-pub fn resolve_agent(explicit: Option<&str>) -> Option<String> {
-    Identity::from_process().resolve(explicit)
-}
-
-/// Require an agent identity, returning an error with helpful message if not set.
-pub fn require_agent(explicit: Option<&str>) -> Result<String> {
-    Identity::from_process().require(explicit)
-}
-
-/// Check if an agent identity is available.
-pub fn has_identity(explicit: Option<&str>) -> bool {
-    resolve_agent(explicit).is_some()
-}
-
 /// Format the export command for shell usage.
 pub fn format_export(agent_name: &str) -> String {
     format!("export {}={}", AGENT_ENV_VAR, agent_name)
@@ -113,6 +114,7 @@ mod tests {
             rite_agent: rite.map(str::to_string),
             agent: agent.map(str::to_string),
             tty_user: user.map(str::to_string),
+            user: None,
         }
     }
 
@@ -153,6 +155,24 @@ mod tests {
         );
     }
 
+    /// The keyboard user is `USER` whatever `RITE_AGENT` says, and
+    /// `"unknown"` without one; the cascade never consults it.
+    #[test]
+    fn the_keyboard_user_is_user_not_the_cascade() {
+        let id = Identity {
+            user: Some("human".to_string()),
+            ..Identity::named("some-agent")
+        };
+        assert_eq!(id.user(), "human");
+        assert_eq!(id.resolve(None), Some("some-agent".to_string()));
+        assert_eq!(Identity::default().user(), "unknown");
+        let only_user = Identity {
+            user: Some("human".to_string()),
+            ..Identity::default()
+        };
+        assert_eq!(only_user.resolve(None), None, "user is not tty_user");
+    }
+
     #[test]
     fn test_no_identity() {
         assert!(Identity::default().resolve(None).is_none());
@@ -178,11 +198,14 @@ mod tests {
         }
         let captured = Identity::from_process();
         assert_eq!(captured.rite_agent, None);
-        assert_eq!(resolve_agent(None), Some("generic-agent".to_string()));
+        assert_eq!(captured.resolve(None), Some("generic-agent".to_string()));
         unsafe {
             env::set_var(AGENT_ENV_VAR, "rite-agent");
         }
-        assert_eq!(require_agent(None).unwrap(), "rite-agent");
+        assert_eq!(
+            Identity::from_process().require(None).unwrap(),
+            "rite-agent"
+        );
         unsafe {
             env::remove_var(AGENT_ENV_VAR);
             env::remove_var("AGENT");

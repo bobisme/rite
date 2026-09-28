@@ -383,6 +383,7 @@ async fn download_telegram_media(
             message_id: String::new(), // Not yet assigned
             channel: channel.to_string(),
         },
+        env.now(),
     )?;
 
     Ok(Attachment {

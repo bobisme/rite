@@ -173,7 +173,7 @@ Channels are a research preview and the flag syntax may change.
 
 ## Identity and attachments
 
-`Agent` remains the append-only registration event in `src/core/agent.rs`.
+Agents are not registered: identity is whatever `RITE_AGENT` names.
 Presence remains activity derived from rite commands. Claims remain advisory
 locks. None of these alone says whether a harness can receive a message.
 

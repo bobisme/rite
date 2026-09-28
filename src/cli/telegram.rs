@@ -1,12 +1,11 @@
 use anyhow::{Context, Result};
 
-use crate::core::project::{ensure_cache_dir, telegram_config_path};
 use crate::telegram::config::TelegramConfigStore;
 use crate::telegram::service;
 
 pub fn run(env: &crate::env::Env) -> Result<()> {
-    ensure_cache_dir()?;
-    let store = TelegramConfigStore::new(telegram_config_path());
+    env.cache.ensure()?;
+    let store = TelegramConfigStore::new(env.cache.telegram_config_path());
     let config = store.load()?;
 
     // Create a tokio runtime just for the telegram service

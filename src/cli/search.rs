@@ -32,7 +32,7 @@ pub fn run(env: &crate::env::Env, mut options: SearchOptions) -> Result<()> {
     }
 
     // Sync index first to include recent messages
-    let mut syncer = IndexSyncer::new().with_context(|| "Failed to open search index")?;
+    let mut syncer = IndexSyncer::new(&env.paths).with_context(|| "Failed to open search index")?;
 
     let stats = syncer.sync_all().with_context(|| "Failed to sync index")?;
 

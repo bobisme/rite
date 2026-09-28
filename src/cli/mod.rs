@@ -1118,29 +1118,40 @@ mod env_seam_guard {
         "src/cli/channel.rs",
         "src/cli/channels.rs",
         "src/cli/claim.rs",
+        "src/cli/doctor.rs",
         "src/cli/history.rs",
         "src/cli/hooks.rs",
         "src/cli/inbox.rs",
+        "src/cli/index.rs",
         "src/cli/init.rs",
         "src/cli/log_repair.rs",
         "src/cli/mark_read.rs",
         "src/cli/mentions.rs",
         "src/cli/messages.rs",
         "src/cli/post.rs",
+        "src/cli/search.rs",
         "src/cli/send.rs",
         "src/cli/sessions.rs",
         "src/cli/status.rs",
         "src/cli/statuses.rs",
         "src/cli/subscribe.rs",
+        "src/cli/sync.rs",
         "src/cli/telegram.rs",
+        "src/cli/wait.rs",
+        "src/cli/watch.rs",
         "src/cli/whoami.rs",
         "src/telegram/service.rs",
         "src/tui/app.rs",
     ];
 
-    /// Take `now` from the `Env`, though some of their paths still come
-    /// from the process (bn-1mwy follow-up).
-    const CLOCK_ONLY: &[&str] = &["src/cli/search.rs", "src/cli/sync.rs"];
+    /// Below `cli`, but handed `now` by their callers rather than reading
+    /// the clock: read-cursor stamps, attachment ages and `stored_at`, and
+    /// the sync quarantine directory's timestamp.
+    const CLOCK_FREE: &[&str] = &[
+        "src/attachments/cache.rs",
+        "src/storage/agent_state.rs",
+        "src/sync/git.rs",
+    ];
 
     const CLOCK_READS: &[&str] = &["Utc::now(", "Local::now(", "SystemTime::now("];
     const REACHING_AROUND: &[&str] = &[
@@ -1148,6 +1159,15 @@ mod env_seam_guard {
         "Ulid::new(",
         "Identity::from_process(",
         "Paths::from_env(",
+        // The variables `Identity` and `Paths` capture, read directly.
+        "var(\"USER\")",
+        "var(\"RITE_AGENT\")",
+        "var(\"AGENT\")",
+        "var(AGENT_ENV_VAR)",
+        "var(\"RITE_DATA_DIR\")",
+        "var(DATA_DIR_ENV_VAR)",
+        "var(\"RITE_CACHE_DIR\")",
+        "var(CACHE_DIR_ENV_VAR)",
     ];
     /// Free functions that read `RITE_AGENT`/`RITE_DATA_DIR` on each call;
     /// the `env.` (or `env.paths.`) method of the same name is fine.
@@ -1169,6 +1189,9 @@ mod env_seam_guard {
         "sessions_path()",
         "adapters_path()",
         "attachments_dir()",
+        "cache_dir()",
+        "ensure_cache_dir()",
+        "telegram_config_path()",
         "fence::exclusive()",
         "fence::shared()",
     ];
@@ -1206,7 +1229,7 @@ mod env_seam_guard {
 
     #[test]
     fn migrated_modules_take_the_clock_from_the_env() {
-        let all: Vec<&str> = ON_THE_ENV.iter().chain(CLOCK_ONLY).copied().collect();
+        let all: Vec<&str> = ON_THE_ENV.iter().chain(CLOCK_FREE).copied().collect();
         let found = offenders(&all, |code| CLOCK_READS.iter().any(|c| code.contains(c)));
         assert!(
             found.is_empty(),
@@ -1231,7 +1254,7 @@ mod env_seam_guard {
     #[test]
     fn every_listed_module_exists() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        for file in ON_THE_ENV.iter().chain(CLOCK_ONLY) {
+        for file in ON_THE_ENV.iter().chain(CLOCK_FREE) {
             assert!(root.join(file).is_file(), "{file} is listed but missing");
         }
     }

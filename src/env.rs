@@ -7,11 +7,9 @@
 //! mutable state: two tests with two `Env`s run side by side without
 //! `#[serial]`, and a test that moves its clock moves nothing else.
 //!
-//! Not every command takes an `Env` yet. Those that do are listed in
-//! `cli::env_seam_guard`, which keeps them off the process environment;
-//! the rest (doctor, index, sync, wait, watch) still use the free functions
-//! in [`crate::core::project`] and [`crate::core::identity`], which build
-//! the same values from the environment on each call.
+//! Every command module under `cli` that reads a path, an identity or the
+//! clock takes the `Env`; `cli::env_seam_guard` lists them and keeps them
+//! off the process environment.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +18,7 @@ use chrono::{DateTime, Duration, Utc};
 use ulid::Ulid;
 
 pub use crate::core::identity::Identity;
-pub use crate::core::project::Paths;
+pub use crate::core::project::{CachePaths, Paths};
 
 /// Where "now" comes from.
 ///
@@ -120,29 +118,36 @@ pub struct Env {
     pub clock: Clock,
     pub ids: Ids,
     pub paths: Paths,
+    /// The cache directory's paths: a second root, never synced.
+    pub cache: CachePaths,
     /// `RITE_AGENT`/`AGENT`/`USER` as the process started with them.
     pub identity: Identity,
 }
 
 impl Env {
-    /// The real environment: the wall clock, and paths rooted at
-    /// `RITE_DATA_DIR` or the XDG default. `main` builds this once.
+    /// The real environment: the wall clock, paths rooted at
+    /// `RITE_DATA_DIR` or the XDG default, and the cache at `RITE_CACHE_DIR`
+    /// or the XDG default. `main` builds this once.
     pub fn from_process() -> Self {
         Self {
             clock: Clock::System,
             ids: Ids::System,
             paths: Paths::from_env(),
+            cache: CachePaths::from_env(),
             identity: Identity::from_process(),
         }
     }
 
     /// An environment over `data_dir` with the given clock, system ids and
     /// no ambient identity (only `--agent` names anyone), for tests.
-    /// [`Env::with_ids`] and [`Env::with_identity`] fill in the rest.
+    /// [`Env::with_ids`] and [`Env::with_identity`] fill in the rest. Its
+    /// cache is `data_dir/cache`, so a test never reaches the real one.
     pub fn new(clock: Clock, data_dir: impl Into<std::path::PathBuf>) -> Self {
+        let data_dir = data_dir.into();
         Self {
             clock,
             ids: Ids::System,
+            cache: CachePaths::new(data_dir.join("cache")),
             paths: Paths::new(data_dir),
             identity: Identity::default(),
         }
@@ -236,6 +241,7 @@ mod tests {
             env.paths.hook_queue_path(),
             env.paths.channel_path("general"),
             env.paths.adapters_path(),
+            env.cache.telegram_config_path(),
         ] {
             assert!(p.starts_with(root), "{} is outside the root", p.display());
         }

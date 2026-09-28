@@ -2,22 +2,29 @@ use anyhow::{Context, Result};
 
 use super::fts::SearchIndex;
 use crate::core::message::{Message, MessageMeta};
-use crate::core::project::{channels_dir, index_path};
+use crate::core::project::Paths;
 use crate::storage::jsonl::read_records_from_offset;
 
 /// Syncs JSONL logs to the FTS index.
 pub struct IndexSyncer {
     index: SearchIndex,
+    /// Where the channel logs it indexes live. Held rather than read from
+    /// `RITE_DATA_DIR` so two syncers over two data directories can run in
+    /// one process (and one test binary) side by side.
+    channels: std::path::PathBuf,
 }
 
 impl IndexSyncer {
-    /// Create a new syncer.
-    pub fn new() -> Result<Self> {
-        let idx_path = index_path();
+    /// Open the index under `paths` over the channels under `paths`.
+    pub fn new(paths: &Paths) -> Result<Self> {
+        let idx_path = paths.index_path();
         let index = SearchIndex::open(&idx_path)
             .with_context(|| format!("Failed to open index at {}", idx_path.display()))?;
 
-        Ok(Self { index })
+        Ok(Self {
+            index,
+            channels: paths.channels_dir(),
+        })
     }
 
     /// Get a reference to the underlying index.
@@ -32,7 +39,7 @@ impl IndexSyncer {
 
     /// Sync all channels incrementally.
     pub fn sync_all(&mut self) -> Result<SyncStats> {
-        let channels = channels_dir();
+        let channels = self.channels.clone();
 
         if !channels.exists() {
             return Ok(SyncStats::default());
@@ -67,7 +74,7 @@ impl IndexSyncer {
     /// When encountering tombstone records, deletes the original message from the
     /// FTS index rather than indexing the tombstone itself.
     pub fn sync_channel(&mut self, channel: &str) -> Result<usize> {
-        let path = channels_dir().join(format!("{}.jsonl", channel));
+        let path = self.channels.join(format!("{}.jsonl", channel));
 
         if !path.exists() {
             return Ok(0);
@@ -125,7 +132,7 @@ impl IndexSyncer {
     pub fn rebuild(&mut self) -> Result<SyncStats> {
         use std::collections::HashMap;
 
-        let channels = channels_dir();
+        let channels = self.channels.clone();
 
         if !channels.exists() {
             return Ok(SyncStats::default());
@@ -199,54 +206,43 @@ pub struct SyncStats {
 
 #[cfg(test)]
 mod tests {
-    // Most integration tests moved to tests/integration/ since they require
-    // global data directory mocking. The reply-edge tests below need the same
-    // mocking, and there is nowhere else that can reach `IndexSyncer::rebuild`
-    // and the index in one process.
+    // Each test owns a temporary data directory and hands its `Paths` to the
+    // syncer, so none of them touch `RITE_DATA_DIR` and they run in parallel.
 
     use super::*;
     use crate::core::message::{Message, MessageMeta};
-    use crate::core::project::{DATA_DIR_ENV_VAR, channel_path, ensure_data_dir};
     use crate::storage::jsonl::append_record;
     use chrono::Utc;
-    use serial_test::serial;
-    use std::env;
     use tempfile::TempDir;
 
     struct TestEnv {
         _dir: TempDir,
+        paths: Paths,
     }
 
     impl TestEnv {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
+            let paths = Paths::new(dir.path());
+            paths.ensure_data_dir().unwrap();
+            Self { _dir: dir, paths }
         }
-    }
 
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
+        fn write(&self, channel: &str, msg: &Message) {
+            append_record(&self.paths.channel_path(channel), msg).unwrap();
         }
-    }
 
-    fn write(channel: &str, msg: &Message) {
-        append_record(&channel_path(channel), msg).unwrap();
+        fn syncer(&self) -> IndexSyncer {
+            IndexSyncer::new(&self.paths).unwrap()
+        }
     }
 
     /// The index is derived, so a rebuild has to land on the same reply edges
     /// the incremental path produced. If it does not, `rite index rebuild`
     /// becomes a way to lose threads.
     #[test]
-    #[serial]
     fn rebuild_reproduces_the_reply_edges_incremental_sync_built() {
-        let _env = TestEnv::new();
+        let env = TestEnv::new();
 
         let question = Message::new(
             "alice",
@@ -278,11 +274,11 @@ mod tests {
         .with_reply_to(question.id);
 
         for msg in [&question, &first, &second, &nested, &unrelated] {
-            write("general", msg);
+            env.write("general", msg);
         }
-        write("backend", &elsewhere);
+        env.write("backend", &elsewhere);
 
-        let mut syncer = IndexSyncer::new().unwrap();
+        let mut syncer = env.syncer();
         syncer.sync_all().unwrap();
 
         let parent = question.id.to_string();
@@ -334,9 +330,8 @@ mod tests {
     /// records. The deleted message must take its own edge with it, and leave
     /// its children's edges alone so they stay dangling rather than promoted.
     #[test]
-    #[serial]
     fn rebuild_drops_edges_for_deleted_messages() {
-        let _env = TestEnv::new();
+        let env = TestEnv::new();
 
         let question = Message::new(
             "alice",
@@ -356,10 +351,10 @@ mod tests {
         )
         .with_reply_to(answer.id);
         for msg in [&question, &answer, &nested] {
-            write("general", msg);
+            env.write("general", msg);
         }
 
-        let mut syncer = IndexSyncer::new().unwrap();
+        let mut syncer = env.syncer();
         syncer.sync_all().unwrap();
         assert_eq!(syncer.index().reply_edge_count().unwrap(), 2);
 
@@ -376,7 +371,7 @@ mod tests {
             deleted_by: "alice".to_string(),
             deleted_at: Utc::now(),
         });
-        write("general", &tombstone);
+        env.write("general", &tombstone);
 
         // Both paths must agree.
         syncer.sync_all().unwrap();
@@ -408,18 +403,17 @@ mod tests {
 
     /// A channel that never uses threading must add nothing to the table.
     #[test]
-    #[serial]
     fn a_flat_channel_stores_no_reply_edges() {
-        let _env = TestEnv::new();
+        let env = TestEnv::new();
 
         for body in ["one", "two", "three"] {
-            write(
+            env.write(
                 "general",
                 &Message::new("alice", "general", body, Utc::now(), ulid::Ulid::new()),
             );
         }
 
-        let mut syncer = IndexSyncer::new().unwrap();
+        let mut syncer = env.syncer();
         syncer.sync_all().unwrap();
         assert_eq!(syncer.index().reply_edge_count().unwrap(), 0);
 
@@ -433,7 +427,7 @@ mod tests {
     // The example tests above check specific, hand-picked histories. This
     // generalizes: a random sequence of channel operations (post, reply to
     // an existing/missing/deleted/self message, tombstone, sync_channel,
-    // sync_all) is applied to real JSONL files under a temp `RITE_DATA_DIR`,
+    // sync_all) is applied to real JSONL files under a temp data directory,
     // interleaved with syncs on one long-lived `IndexSyncer`. After every
     // sync, its index is compared against a *second*, freshly-rebuilt index
     // reading the same channel files. The two must always agree, or
@@ -533,11 +527,11 @@ mod tests {
     }
 
     /// Build a fresh `IndexSyncer` over a brand new sqlite file and rebuild
-    /// it from whatever is currently on disk under the process's
-    /// `RITE_DATA_DIR`, then compare its tables against `incremental`'s.
+    /// it from whatever is currently on disk in `incremental`'s channels
+    /// directory, then compare its tables against `incremental`'s.
     ///
     /// Constructing `IndexSyncer` directly (rather than via `new()`, which
-    /// always opens the one fixed `index_path()`) is what lets this be a
+    /// opens the data directory's one `index_path()`) is what lets this be a
     /// *second*, independent index over the *same* channel files.
     ///
     /// `channel`, when given, restricts the comparison to that one channel.
@@ -556,7 +550,10 @@ mod tests {
         let rebuild_scratch = TempDir::new().map_err(|e| TestCaseError::fail(e.to_string()))?;
         let index =
             SearchIndex::open(&rebuild_scratch.path().join("rebuild.sqlite")).map_err(to_tc)?;
-        let mut rebuilt = IndexSyncer { index };
+        let mut rebuilt = IndexSyncer {
+            index,
+            channels: incremental.channels.clone(),
+        };
         rebuilt.rebuild().map_err(to_tc)?;
 
         let inc_messages = incremental.index().dump_messages(channel).map_err(to_tc)?;
@@ -590,12 +587,12 @@ mod tests {
     }
 
     fn run_case(ops: &[Op]) -> Result<(), TestCaseError> {
-        let _env = TestEnv::new();
+        let env = TestEnv::new();
 
         // Every record ever appended (messages and tombstones alike), so
         // later ops can target one: (id, channel it was written to).
         let mut created: Vec<(Ulid, String)> = Vec::new();
-        let mut incremental = IndexSyncer::new().map_err(to_tc)?;
+        let mut incremental = IndexSyncer::new(&env.paths).map_err(to_tc)?;
 
         for op in ops {
             match op {
@@ -626,7 +623,7 @@ mod tests {
                         }
                     }
 
-                    append_record(&channel_path(ch), &msg).map_err(to_tc)?;
+                    append_record(&env.paths.channel_path(ch), &msg).map_err(to_tc)?;
                     created.push((msg.id, ch.to_string()));
                 }
                 Op::Delete { agent, target } => {
@@ -647,7 +644,7 @@ mod tests {
                         deleted_by: ag.to_string(),
                         deleted_at: Utc::now(),
                     });
-                    append_record(&channel_path(&ch), &tombstone).map_err(to_tc)?;
+                    append_record(&env.paths.channel_path(&ch), &tombstone).map_err(to_tc)?;
                     created.push((tombstone.id, ch));
                 }
                 Op::SyncChannel(channel) => {
@@ -670,7 +667,6 @@ mod tests {
 
     /// The property: after any sync, incremental and rebuilt indexes agree.
     #[test]
-    #[serial]
     fn incremental_sync_matches_rebuild_after_any_operation_sequence() {
         let config = ProptestConfig {
             cases: case_count(),

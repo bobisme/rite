@@ -623,7 +623,11 @@ pub fn rename(env: &Env, old_name: &str, new_name: &str, format: OutputFormat) -
     eprintln!("✓ Renamed channel file");
 
     // 6. Update Telegram config if channel has topic mapping
-    match crate::telegram::config::rename_channel_in_telegram_config(old_name, new_name) {
+    match crate::telegram::config::rename_channel_in_telegram_config(
+        &env.cache.telegram_config_path(),
+        old_name,
+        new_name,
+    ) {
         Ok(true) => eprintln!("✓ Updated Telegram mapping"),
         Ok(false) => {} // No mapping or no config - skip silently
         Err(error) => warn!(%error, "failed to update Telegram config during channel rename"),

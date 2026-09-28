@@ -15,14 +15,10 @@ use crate::cli::log_repair::{self, DamagedLineReport, LineAction};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern;
 use crate::core::hook::{Hook, HookCondition};
-use crate::core::identity::resolve_agent;
 use crate::core::message::Message;
 use crate::core::names::is_valid_name;
-use crate::core::project::{
-    channels_dir, claims_path, data_dir, hook_queue_path, hooks_path, index_path, state_path,
-    statuses_path,
-};
 use crate::core::status::AgentStatusEntry;
+use crate::env::Env;
 use crate::storage::jsonl::{DamagedField, ScanIssues, read_records, scan_issues};
 use crate::sync::git;
 
@@ -154,49 +150,49 @@ impl DoctorReport {
 }
 
 /// Run all doctor checks.
-pub fn run(format: OutputFormat) -> Result<()> {
+pub fn run(env: &Env, format: OutputFormat) -> Result<()> {
     let mut report = DoctorReport::new();
 
     // Check 1: Data directory exists
-    check_data_dir(&mut report);
+    check_data_dir(env, &mut report);
 
     // Check 2: Agent identity is set
-    check_agent_identity(&mut report);
+    check_agent_identity(env, &mut report);
 
     // Check 3: Channels directory is writable
-    check_channels_dir(&mut report);
+    check_channels_dir(env, &mut report);
 
     // Check 4: Claims file location is writable
-    check_claims(&mut report);
+    check_claims(env, &mut report);
 
     // Check 5: State file location is writable
-    check_state(&mut report);
+    check_state(env, &mut report);
 
     // Check 6: Index (FTS) location
-    check_index(&mut report);
+    check_index(env, &mut report);
 
     // Check 7: Data directory permissions (security)
-    check_permissions(&mut report);
+    check_permissions(env, &mut report);
 
     // Check 8: Git availability (for sync features)
     check_git_available(&mut report);
 
     // Check 9: JSONL records this build cannot read (mixed-version sync)
-    check_record_readability(&mut report);
+    check_record_readability(env, &mut report);
 
     // Check 9b: damaged lines per log, and whether --repair can remove them
-    check_damaged_lines(&mut report);
+    check_damaged_lines(env, &mut report);
 
     // Check 10: hooks that cannot possibly run (dead cwd, missing command)
-    check_hooks_runnable(&mut report);
+    check_hooks_runnable(env, &mut report);
 
     // Check 10b: hooks whose stored claim pattern does not parse
-    check_hooks_claim_patterns(&mut report);
+    check_hooks_claim_patterns(env, &mut report);
 
     // Check 11: the data directory's git store still works
-    check_data_repo_git(&mut report);
-    check_local_state_untracked(&mut report);
-    check_derived_files_untracked(&mut report);
+    check_data_repo_git(env, &mut report);
+    check_local_state_untracked(env, &mut report);
+    check_derived_files_untracked(env, &mut report);
 
     // Build advice based on failed/warned checks
     for check in &report.checks {
@@ -233,8 +229,8 @@ pub fn run(format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
-fn check_data_dir(report: &mut DoctorReport) {
-    let path = data_dir();
+fn check_data_dir(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.data_dir();
     if path.exists() {
         report.add(Check {
             name: "data_directory".to_string(),
@@ -252,8 +248,8 @@ fn check_data_dir(report: &mut DoctorReport) {
     }
 }
 
-fn check_agent_identity(report: &mut DoctorReport) {
-    match resolve_agent(None) {
+fn check_agent_identity(env: &Env, report: &mut DoctorReport) {
+    match env.resolve_agent(None) {
         Some(ref agent) => {
             if is_valid_name(agent) {
                 report.add(Check {
@@ -282,8 +278,8 @@ fn check_agent_identity(report: &mut DoctorReport) {
     }
 }
 
-fn check_channels_dir(report: &mut DoctorReport) {
-    let path = channels_dir();
+fn check_channels_dir(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.channels_dir();
     if path.exists() {
         if is_writable(&path) {
             report.add(Check {
@@ -310,8 +306,8 @@ fn check_channels_dir(report: &mut DoctorReport) {
     }
 }
 
-fn check_claims(report: &mut DoctorReport) {
-    let path = claims_path();
+fn check_claims(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.claims_path();
     if let Some(parent) = path.parent() {
         if parent.exists() {
             if is_writable(parent) {
@@ -340,8 +336,8 @@ fn check_claims(report: &mut DoctorReport) {
     }
 }
 
-fn check_state(report: &mut DoctorReport) {
-    let path = state_path();
+fn check_state(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.state_path();
     if let Some(parent) = path.parent()
         && parent.exists()
     {
@@ -363,8 +359,8 @@ fn check_state(report: &mut DoctorReport) {
     }
 }
 
-fn check_index(report: &mut DoctorReport) {
-    let path = index_path();
+fn check_index(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.index_path();
     if let Some(parent) = path.parent()
         && parent.exists()
     {
@@ -391,13 +387,13 @@ fn check_index(report: &mut DoctorReport) {
     }
 }
 
-fn check_permissions(report: &mut DoctorReport) {
-    let path = data_dir();
+fn check_permissions(env: &Env, report: &mut DoctorReport) {
+    let path = env.paths.data_dir();
     if !path.exists() {
         return; // Already reported in check_data_dir
     }
 
-    match fs::metadata(&path) {
+    match fs::metadata(path) {
         Ok(meta) => {
             let mode = meta.permissions().mode();
             // Check if group/other have write access (security concern)
@@ -467,7 +463,7 @@ fn is_writable(path: &Path) -> bool {
 /// the file, so a stored count would go stale the moment either side is
 /// upgraded, and writing to the data directory during a read-only health check
 /// would churn git sync.
-fn check_record_readability(report: &mut DoctorReport) {
+fn check_record_readability(env: &Env, report: &mut DoctorReport) {
     let mut issues = ScanIssues::default();
     let mut files_scanned = 0usize;
     let mut scan_errors: Vec<String> = Vec::new();
@@ -483,7 +479,7 @@ fn check_record_readability(report: &mut DoctorReport) {
     };
 
     // Channel files hold messages.
-    if let Ok(entries) = fs::read_dir(channels_dir()) {
+    if let Ok(entries) = fs::read_dir(env.paths.channels_dir()) {
         let mut channel_files: Vec<_> = entries
             .flatten()
             .map(|entry| entry.path())
@@ -502,22 +498,22 @@ fn check_record_readability(report: &mut DoctorReport) {
 
     // Top-level record files.
     scan(
-        scan_issues::<FileClaim>(&claims_path()),
+        scan_issues::<FileClaim>(&env.paths.claims_path()),
         &mut issues,
         &mut files_scanned,
     );
     scan(
-        scan_issues::<AgentStatusEntry>(&statuses_path()),
+        scan_issues::<AgentStatusEntry>(&env.paths.statuses_path()),
         &mut issues,
         &mut files_scanned,
     );
     scan(
-        scan_issues::<crate::core::hook::Hook>(&hooks_path()),
+        scan_issues::<crate::core::hook::Hook>(&env.paths.hooks_path()),
         &mut issues,
         &mut files_scanned,
     );
     scan(
-        scan_issues::<crate::core::hook::QueuedTrigger>(&hook_queue_path()),
+        scan_issues::<crate::core::hook::QueuedTrigger>(&env.paths.hook_queue_path()),
         &mut issues,
         &mut files_scanned,
     );
@@ -534,7 +530,10 @@ fn check_record_readability(report: &mut DoctorReport) {
             name: "record_readability".to_string(),
             status: CheckStatus::Warn,
             message: format!("Could not scan some data files: {}", scan_errors.join("; ")),
-            suggestion: Some(format!("Check permissions on {}", data_dir().display())),
+            suggestion: Some(format!(
+                "Check permissions on {}",
+                env.paths.data_dir().display()
+            )),
         });
         return;
     }
@@ -603,8 +602,8 @@ fn check_record_readability(report: &mut DoctorReport) {
 /// claim and session decision refuses to run while either has a damaged
 /// line, so one crash mid-append stops claim coordination until the line is
 /// quarantined (see [`crate::storage::quarantine`]).
-fn check_damaged_lines(report: &mut DoctorReport) {
-    let (lines, logs_scanned, errors) = log_repair::scan_all(&data_dir());
+fn check_damaged_lines(env: &Env, report: &mut DoctorReport) {
+    let (lines, logs_scanned, errors) = log_repair::scan_all(env.paths.data_dir());
     report.damaged_lines = lines;
 
     if !errors.is_empty() {
@@ -612,7 +611,10 @@ fn check_damaged_lines(report: &mut DoctorReport) {
             name: "damaged_lines".to_string(),
             status: CheckStatus::Warn,
             message: format!("Could not scan some logs: {}", errors.join("; ")),
-            suggestion: Some(format!("Check permissions on {}", data_dir().display())),
+            suggestion: Some(format!(
+                "Check permissions on {}",
+                env.paths.data_dir().display()
+            )),
         });
         return;
     }
@@ -726,8 +728,8 @@ fn command_resolves(program: &str) -> bool {
 ///
 /// Warn rather than fail. A hook for a project checked out on another machine
 /// is legitimate, and doctor exits non-zero on failure.
-fn check_hooks_runnable(report: &mut DoctorReport) {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+fn check_hooks_runnable(env: &Env, report: &mut DoctorReport) {
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     let active = crate::cli::hooks::build_active_hooks(&all_hooks);
 
     let mut broken: Vec<String> = Vec::new();
@@ -794,8 +796,8 @@ fn check_hooks_runnable(report: &mut DoctorReport) {
 /// looks *busy* forever: `is_pattern_held` reports it held, the hook's gate
 /// never opens, and nothing distinguishes that from a legitimately busy
 /// claim. This is the only way such a hook becomes visible again.
-fn check_hooks_claim_patterns(report: &mut DoctorReport) {
-    let all_hooks: Vec<Hook> = read_records(&hooks_path()).unwrap_or_default();
+fn check_hooks_claim_patterns(env: &Env, report: &mut DoctorReport) {
+    let all_hooks: Vec<Hook> = read_records(&env.paths.hooks_path()).unwrap_or_default();
     let active = crate::cli::hooks::build_active_hooks(&all_hooks);
 
     let mut broken: Vec<String> = Vec::new();
@@ -861,8 +863,8 @@ fn check_hooks_claim_patterns(report: &mut DoctorReport) {
 /// unnoticed for about 2.5 days after an unclean shutdown on 2026-07-06,
 /// with doctor reporting a healthy environment throughout, because nothing
 /// asked git whether it could still read its own HEAD.
-fn check_data_repo_git(report: &mut DoctorReport) {
-    let dir = data_dir();
+fn check_data_repo_git(env: &Env, report: &mut DoctorReport) {
+    let dir = env.paths.data_dir();
     if !dir.join(".git").exists() {
         // Sync is opt-in. Not having a repo is not a problem.
         return;
@@ -909,12 +911,12 @@ fn check_data_repo_git(report: &mut DoctorReport) {
 /// adapter table, which are executed on this host and mean nothing on
 /// another. Tracked copies are either leftovers or imports, and delivery
 /// refuses to run while they exist.
-fn check_local_state_untracked(report: &mut DoctorReport) {
-    let dir = data_dir();
+fn check_local_state_untracked(env: &Env, report: &mut DoctorReport) {
+    let dir = env.paths.data_dir();
     if !dir.join(".git").exists() {
         return;
     }
-    let tracked = crate::sync::git::tracked_local_paths(&dir, "HEAD");
+    let tracked = crate::sync::git::tracked_local_paths(dir, "HEAD");
     if tracked.is_empty() {
         report.add(Check {
             name: "local_state_untracked".to_string(),
@@ -952,12 +954,12 @@ fn check_local_state_untracked(report: &mut DoctorReport) {
 /// today (bn-q131), and `git rm --cached` on someone's live history is not
 /// something to run without asking first. Kept in its own function so it
 /// merges cleanly alongside a sibling change adding `doctor --repair`.
-fn check_derived_files_untracked(report: &mut DoctorReport) {
-    let dir = data_dir();
+fn check_derived_files_untracked(env: &Env, report: &mut DoctorReport) {
+    let dir = env.paths.data_dir();
     if !dir.join(".git").exists() {
         return;
     }
-    let tracked = crate::sync::git::tracked_derived_paths(&dir);
+    let tracked = crate::sync::git::tracked_derived_paths(dir);
     if tracked.is_empty() {
         report.add(Check {
             name: "derived_files_untracked".to_string(),
@@ -1031,51 +1033,40 @@ fn print_report(report: &DoctorReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::project::DATA_DIR_ENV_VAR;
-    use serial_test::serial;
-    use std::env;
+    use crate::env::{Clock, Identity};
     use tempfile::TempDir;
 
+    /// An `Env` over `dir` with no ambient identity: the checks read the
+    /// data directory and identity from it, not from `RITE_DATA_DIR` or
+    /// `RITE_AGENT`, so these tests run in parallel.
+    fn env_over(dir: &Path) -> Env {
+        Env::new(Clock::System, dir)
+    }
+
     #[test]
-    #[serial]
     fn test_doctor_healthy_environment() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        // Set up environment
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-            env::set_var("RITE_AGENT", "test-agent");
-        }
+        let env = env_over(temp.path()).with_identity(Identity::named("test-agent"));
 
         // Create required directories
         let channels = temp.path().join("channels");
         fs::create_dir_all(&channels).unwrap();
 
         let mut report = DoctorReport::new();
-        check_data_dir(&mut report);
-        check_agent_identity(&mut report);
+        check_data_dir(&env, &mut report);
+        check_agent_identity(&env, &mut report);
 
         // Should have 2 passes (data_dir and agent_identity)
         assert_eq!(report.pass_count, 2);
         assert_eq!(report.fail_count, 0);
-
-        // Cleanup
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-            env::remove_var("RITE_AGENT");
-        }
     }
 
     #[test]
-    #[serial]
     fn test_doctor_reports_skipped_lines() {
         use std::io::Write;
 
         let temp = TempDir::new().unwrap();
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp.path().to_str().unwrap());
-        }
+        let env = env_over(temp.path());
 
         let channels = temp.path().join("channels");
         fs::create_dir_all(&channels).unwrap();
@@ -1108,7 +1099,7 @@ mod tests {
         }
 
         let mut report = DoctorReport::new();
-        check_record_readability(&mut report);
+        check_record_readability(&env, &mut report);
 
         assert_eq!(
             report.skipped_line_count, 2,
@@ -1134,28 +1125,21 @@ mod tests {
         fs::remove_file(&channel).unwrap();
         crate::storage::jsonl::append_record(&channel, &good).unwrap();
         let mut clean = DoctorReport::new();
-        check_record_readability(&mut clean);
+        check_record_readability(&env, &mut clean);
         assert_eq!(clean.skipped_line_count, 0);
         assert_eq!(clean.damaged_field_count, 0);
         assert_eq!(clean.pass_count, 1);
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-        }
     }
 
     /// A dropped reply anchor is data loss. It must be counted and named, not
     /// merely absent — an anchor that vanishes quietly stops an acknowledgment
     /// from correlating with the request it answers, and nothing would say why.
     #[test]
-    #[serial]
     fn test_doctor_reports_dropped_reply_anchors() {
         use std::io::Write;
 
         let temp = TempDir::new().unwrap();
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp.path().to_str().unwrap());
-        }
+        let env = env_over(temp.path());
 
         let channels = temp.path().join("channels");
         fs::create_dir_all(&channels).unwrap();
@@ -1195,7 +1179,7 @@ mod tests {
         }
 
         let mut report = DoctorReport::new();
-        check_record_readability(&mut report);
+        check_record_readability(&env, &mut report);
 
         assert_eq!(
             report.skipped_line_count, 0,
@@ -1235,35 +1219,20 @@ mod tests {
         crate::storage::jsonl::append_record(&channel, &question).unwrap();
         crate::storage::jsonl::append_record(&channel, &answer).unwrap();
         let mut clean = DoctorReport::new();
-        check_record_readability(&mut clean);
+        check_record_readability(&env, &mut clean);
         assert_eq!(clean.damaged_field_count, 0);
         assert_eq!(clean.pass_count, 1);
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-        }
     }
 
     #[test]
-    #[serial]
     fn test_doctor_missing_identity() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-            env::remove_var("RITE_AGENT");
-            env::remove_var("AGENT");
-        }
+        let env = env_over(temp.path());
 
         let mut report = DoctorReport::new();
-        check_agent_identity(&mut report);
+        check_agent_identity(&env, &mut report);
 
         assert_eq!(report.warn_count, 1);
         assert!(report.checks[0].suggestion.is_some());
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-        }
     }
 }

@@ -211,6 +211,7 @@ pub fn run(env: &Env, options: InboxOptions, explicit_agent: Option<&str>) -> Re
                         cursor.offset,
                         Some(&last_id_str),
                         channel_len(env, &channel),
+                        env.now(),
                     )?;
                 }
             } else {
@@ -220,6 +221,7 @@ pub fn run(env: &Env, options: InboxOptions, explicit_agent: Option<&str>) -> Re
                     output.next_offset,
                     output.last_id.as_deref(),
                     channel_len(env, &channel),
+                    env.now(),
                 )?;
             }
             true
@@ -588,7 +590,13 @@ fn run_mentions_mode(env: &Env, options: &InboxOptions, agent: &str) -> Result<(
             if channel_path.exists() {
                 let file_size = std::fs::metadata(&channel_path)?.len();
                 let last_id = latest_mention.message.id.to_string();
-                manager.advance_read(&channel, file_size, Some(&last_id), Some(file_size))?;
+                manager.advance_read(
+                    &channel,
+                    file_size,
+                    Some(&last_id),
+                    Some(file_size),
+                    env.now(),
+                )?;
             }
         }
     }

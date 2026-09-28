@@ -90,22 +90,57 @@ pub fn cache_dir() -> PathBuf {
     PathBuf::from(".rite_cache")
 }
 
-/// Ensure the cache directory exists (owner-only permissions on Unix).
-pub fn ensure_cache_dir() -> Result<PathBuf> {
-    let dir = cache_dir();
-    let created = !dir.exists();
+/// The paths rite keeps in its cache directory.
+///
+/// A sibling of [`Paths`] rather than part of it: the cache is a second,
+/// separately configured root (`RITE_CACHE_DIR` or the XDG cache), and it
+/// holds host-local secrets (the Telegram bot token) that must never land
+/// in the data directory sync pushes. The CLI builds this once, beside
+/// `Paths`, in `crate::env::Env`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachePaths {
+    dir: PathBuf,
+}
 
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create cache dir: {}", dir.display()))?;
-
-    #[cfg(unix)]
-    if created {
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(&dir, permissions)
-            .with_context(|| format!("Failed to set permissions on: {}", dir.display()))?;
+impl CachePaths {
+    /// Cache paths rooted at `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
     }
 
-    Ok(dir)
+    /// Cache paths rooted at the process's cache directory (see
+    /// [`cache_dir`]).
+    pub fn from_env() -> Self {
+        Self::new(cache_dir())
+    }
+
+    /// The cache directory itself.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Ensure the cache directory exists (owner-only permissions on Unix).
+    pub fn ensure(&self) -> Result<PathBuf> {
+        let dir = self.dir.clone();
+        let created = !dir.exists();
+
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create cache dir: {}", dir.display()))?;
+
+        #[cfg(unix)]
+        if created {
+            let permissions = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(&dir, permissions)
+                .with_context(|| format!("Failed to set permissions on: {}", dir.display()))?;
+        }
+
+        Ok(dir)
+    }
+
+    /// The Telegram bridge's config (bot token, topic mappings).
+    pub fn telegram_config_path(&self) -> PathBuf {
+        self.dir.join("telegram.json")
+    }
 }
 
 /// Every path rite derives from its data directory, computed from one root.
@@ -331,11 +366,6 @@ pub fn hook_queue_path() -> PathBuf {
     Paths::from_env().hook_queue_path()
 }
 
-/// Get the Telegram config path in the cache directory.
-pub fn telegram_config_path() -> PathBuf {
-    cache_dir().join("telegram.json")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +410,7 @@ mod tests {
 
         let dir = cache_dir();
         assert_eq!(dir, temp.path());
+        assert_eq!(CachePaths::from_env().dir(), temp.path());
 
         unsafe {
             env::remove_var(CACHE_DIR_ENV_VAR);
@@ -387,22 +418,11 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_telegram_config_path() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        unsafe {
-            env::set_var(CACHE_DIR_ENV_VAR, temp_path);
-        }
-
-        let path = telegram_config_path();
+        let path = CachePaths::new(temp.path()).telegram_config_path();
         assert!(path.ends_with("telegram.json"));
         assert!(path.starts_with(temp.path()));
-
-        unsafe {
-            env::remove_var(CACHE_DIR_ENV_VAR);
-        }
     }
 
     #[test]

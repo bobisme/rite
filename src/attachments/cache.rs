@@ -4,7 +4,7 @@
 //! Writes are atomic (write to `.tmp`, then rename).
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,12 +89,14 @@ impl AttachmentCache {
     /// Store bytes in the cache. Returns path, hash, MIME type, and size.
     ///
     /// If a file with the same hash already exists, it is not overwritten
-    /// (content-addressed deduplication).
+    /// (content-addressed deduplication). `now` is recorded as the
+    /// sidecar's `stored_at`.
     pub fn store(
         &self,
         bytes: &[u8],
         original_filename: &str,
         source: AttachmentSource,
+        now: DateTime<Utc>,
     ) -> Result<StoredAttachment> {
         let size = bytes.len() as u64;
         if size > MAX_ATTACHMENT_BYTES {
@@ -140,7 +142,7 @@ impl AttachmentCache {
 
         // Write or update metadata sidecar
         let meta_path = self.cache_dir.join(format!("{}.meta.json", filename));
-        let meta = build_metadata(original_filename, &mime_type, size, &hash, source);
+        let meta = build_metadata(original_filename, &mime_type, size, &hash, source, now);
         let meta_json = serde_json::to_string_pretty(&meta)
             .with_context(|| "Failed to serialize attachment metadata")?;
         let meta_tmp = self.cache_dir.join(format!("{}.meta.json.tmp", hash));
@@ -190,9 +192,12 @@ impl AttachmentCache {
     /// 1. Remove files older than `max_age_days`
     /// 2. If total size still exceeds `max_size_mb`, remove oldest first
     /// 3. Remove orphaned `.meta.json` and stale `.tmp` files
-    pub fn cleanup(&self) -> Result<CleanupStats> {
+    ///
+    /// Ages are measured from `now` back to each file's mtime.
+    pub fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupStats> {
         let mut stats = CleanupStats::default();
-        let cutoff = SystemTime::now() - Duration::from_secs(self.max_age_days * 24 * 60 * 60);
+        let now = SystemTime::from(now);
+        let cutoff = now - Duration::from_secs(self.max_age_days * 24 * 60 * 60);
         let max_bytes = self.max_size_mb * 1024 * 1024;
 
         // Collect data files (not metadata, not tmp)
@@ -207,7 +212,7 @@ impl AttachmentCache {
             // Clean up stale tmp files (older than 1 hour)
             if name.ends_with(".tmp") {
                 if let Ok(meta) = entry.metadata() {
-                    let one_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+                    let one_hour_ago = now - Duration::from_secs(3600);
                     if meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) < one_hour_ago {
                         let _ = fs::remove_file(&path);
                     }
@@ -292,6 +297,7 @@ fn build_metadata(
     size_bytes: u64,
     sha256: &str,
     source: AttachmentSource,
+    now: DateTime<Utc>,
 ) -> AttachmentMetadata {
     match source {
         AttachmentSource::Telegram {
@@ -304,7 +310,7 @@ fn build_metadata(
             mime_type: mime_type.to_string(),
             size_bytes,
             sha256: sha256.to_string(),
-            stored_at: Utc::now(),
+            stored_at: now,
             stored_by: "telegram-daemon".to_string(),
             source: "telegram".to_string(),
             telegram_file_id: Some(file_id),
@@ -317,7 +323,7 @@ fn build_metadata(
             mime_type: mime_type.to_string(),
             size_bytes,
             sha256: sha256.to_string(),
-            stored_at: Utc::now(),
+            stored_at: now,
             stored_by: agent,
             source: "cli".to_string(),
             telegram_file_id: None,
@@ -365,6 +371,7 @@ mod tests {
                     agent: "test-agent".to_string(),
                     channel: "general".to_string(),
                 },
+                Utc::now(),
             )
             .unwrap();
 
@@ -396,6 +403,7 @@ mod tests {
                     agent: "a".to_string(),
                     channel: "c".to_string(),
                 },
+                Utc::now(),
             )
             .unwrap();
         let second = cache
@@ -406,6 +414,7 @@ mod tests {
                     agent: "b".to_string(),
                     channel: "c".to_string(),
                 },
+                Utc::now(),
             )
             .unwrap();
 
@@ -430,6 +439,7 @@ mod tests {
                     message_id: "msg-001".to_string(),
                     channel: "general".to_string(),
                 },
+                Utc::now(),
             )
             .unwrap();
 
@@ -456,6 +466,7 @@ mod tests {
                 agent: "a".to_string(),
                 channel: "c".to_string(),
             },
+            Utc::now(),
         );
         assert!(result.is_ok());
     }
@@ -470,7 +481,7 @@ mod tests {
         fs::write(&orphan, r#"{"test": true}"#).unwrap();
         assert!(orphan.exists());
 
-        cache.cleanup().unwrap();
+        cache.cleanup(Utc::now()).unwrap();
 
         // Orphan should be removed
         assert!(!orphan.exists());
@@ -486,8 +497,46 @@ mod tests {
         fs::write(&tmp, "stale").unwrap();
 
         // Cleanup runs without error
-        let stats = cache.cleanup().unwrap();
+        let stats = cache.cleanup(Utc::now()).unwrap();
         // The tmp file is too new to be cleaned (< 1 hour), so stats should show 0
         assert_eq!(stats.files_removed, 0);
+    }
+
+    /// Ages and stamps come from the caller's `now`: the same fresh files
+    /// are kept today and expire when `now` is eight days on, and the
+    /// sidecar records the `now` it was stored at.
+    #[test]
+    fn cleanup_and_stored_at_use_the_callers_now() {
+        let dir = TempDir::new().unwrap();
+        let cache = AttachmentCache::new(dir.path().to_path_buf()).unwrap();
+        let at = DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stored = cache
+            .store(
+                b"kept until next week",
+                "a.txt",
+                AttachmentSource::Cli {
+                    agent: "a".to_string(),
+                    channel: "general".to_string(),
+                },
+                at,
+            )
+            .unwrap();
+        assert_eq!(cache.read_metadata(&stored.path).unwrap().stored_at, at);
+        let tmp = dir.path().join("abc123.tmp");
+        fs::write(&tmp, "half-written").unwrap();
+
+        let today = Utc::now();
+        assert_eq!(cache.cleanup(today).unwrap().files_removed, 0);
+        assert!(stored.path.exists() && tmp.exists());
+
+        let next_week = today + chrono::Duration::days(8);
+        assert_eq!(cache.cleanup(next_week).unwrap().files_removed, 1);
+        assert!(
+            !stored.path.exists(),
+            "older than max_age_days at next_week"
+        );
+        assert!(!tmp.exists(), "a tmp file over an hour old is swept");
     }
 }

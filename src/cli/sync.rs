@@ -6,7 +6,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use super::OutputFormat;
-use crate::core::project::data_dir;
+use crate::env::Env;
 use crate::sync::git;
 
 /// Output of `sync init` under `--format json`. Pretty/text keep their
@@ -20,8 +20,8 @@ struct SyncInitOutput {
 }
 
 /// Initialize git repository in data directory.
-pub fn init(remote_url: Option<String>, format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn init(env: &Env, remote_url: Option<String>, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     if format != OutputFormat::Json {
         println!(
@@ -78,8 +78,8 @@ struct SyncPushOutput {
 }
 
 /// Push local commits to remote.
-pub fn push(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn push(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     if format != OutputFormat::Json {
         println!("{} Pushing to remote...", "Sync:".cyan());
@@ -125,14 +125,14 @@ struct SyncPullIndexOutput {
 }
 
 /// Pull and merge changes from remote.
-pub fn pull(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn pull(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     if format != OutputFormat::Json {
         println!("{} Pulling from remote...", "Sync:".cyan());
     }
 
-    let changed = git::pull(&dir)?;
+    let changed = git::pull(&dir, env.now())?;
     let mut index_output = None;
 
     if format != OutputFormat::Json {
@@ -146,7 +146,7 @@ pub fn pull(format: OutputFormat) -> Result<()> {
             println!("{} Rebuilding search index...", "Sync:".cyan());
         }
 
-        match crate::index::IndexSyncer::new() {
+        match crate::index::IndexSyncer::new(&env.paths) {
             Ok(mut syncer) => match syncer.rebuild() {
                 Ok(stats) => {
                     if format != OutputFormat::Json {
@@ -211,8 +211,8 @@ pub fn pull(format: OutputFormat) -> Result<()> {
 }
 
 /// Show git status.
-pub fn status(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn status(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     let info = git::get_status_info(&dir)?;
 
@@ -280,8 +280,8 @@ pub fn status(format: OutputFormat) -> Result<()> {
 }
 
 /// Show recent git log entries.
-pub fn log(count: usize, format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn log(env: &Env, count: usize, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     let entries = git::get_log(&dir, count)?;
 
@@ -328,8 +328,8 @@ pub struct SyncCheckResult {
     pub advice: Vec<String>,
 }
 
-pub fn check(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn check(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
 
     let git_available = git::check_git_available();
     let is_git_repo = git::is_git_repo(&dir);
@@ -348,7 +348,7 @@ pub fn check(format: OutputFormat) -> Result<()> {
     };
 
     // Check if index needs rebuild (reuse logic from index.rs)
-    let index_up_to_date = check_index_up_to_date();
+    let index_up_to_date = check_index_up_to_date(env);
 
     // Build advice based on the check results
     let mut advice = Vec::new();
@@ -473,11 +473,9 @@ pub fn check(format: OutputFormat) -> Result<()> {
 }
 
 /// Check if index is up to date (helper function).
-fn check_index_up_to_date() -> bool {
-    use crate::core::project::{channels_dir, index_path};
-
-    let index_db = index_path();
-    let channels = channels_dir();
+fn check_index_up_to_date(env: &Env) -> bool {
+    let index_db = env.paths.index_path();
+    let channels = env.paths.channels_dir();
 
     // If index doesn't exist, rebuild is needed
     if !index_db.exists() {
@@ -533,7 +531,7 @@ struct SyncCommitOutput {
 }
 
 /// Commit all uncommitted changes in the data directory.
-pub fn commit(env: &crate::env::Env, message: Option<String>, format: OutputFormat) -> Result<()> {
+pub fn commit(env: &Env, message: Option<String>, format: OutputFormat) -> Result<()> {
     let dir = env.paths.data_dir().to_path_buf();
     let msg = match message {
         Some(m) => m,
@@ -580,12 +578,12 @@ pub fn commit(env: &crate::env::Env, message: Option<String>, format: OutputForm
 }
 
 /// Pull and push (sync both ways).
-pub fn pull_and_push(format: OutputFormat) -> Result<()> {
-    pull(format)?;
+pub fn pull_and_push(env: &Env, format: OutputFormat) -> Result<()> {
+    pull(env, format)?;
     if format != OutputFormat::Json {
         println!();
     }
-    push(format)?;
+    push(env, format)?;
 
     Ok(())
 }

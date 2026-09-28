@@ -9,11 +9,3 @@ pub mod metadata;
 
 pub use cache::{AttachmentCache, AttachmentSource, CleanupStats, StoredAttachment};
 pub use metadata::AttachmentMetadata;
-
-use crate::core::project::data_dir;
-use std::path::PathBuf;
-
-/// Get the default attachments cache directory.
-pub fn attachments_dir() -> PathBuf {
-    data_dir().join("attachments")
-}

@@ -105,12 +105,12 @@ pub fn run(
     // so this can't regress the cursor (bn-8vog).
     let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
     if options.offset.is_some() {
-        manager.mark_read(channel, offset, last_id.as_deref())?;
+        manager.mark_read(channel, offset, last_id.as_deref(), env.now())?;
     } else {
         let channel_len = std::fs::metadata(env.paths.channel_path(channel))
             .ok()
             .map(|m| m.len());
-        manager.advance_read(channel, offset, last_id.as_deref(), channel_len)?;
+        manager.advance_read(channel, offset, last_id.as_deref(), channel_len, env.now())?;
     }
 
     emit(

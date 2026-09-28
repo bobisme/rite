@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::cli::OutputFormat;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::Message;
-use crate::core::project::{channel_path, channels_dir};
+use crate::env::Env;
 use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
 
 /// Stream new messages in real-time.
@@ -18,8 +18,13 @@ use crate::storage::watch::{debounce_events, filter_channel_events, watch_direct
 /// line, and every header and banner below moves to nothing at all rather
 /// than stderr, since there is no human on the other end to read it. Pretty
 /// and text output are unchanged from before this format existed.
-pub fn run(channel: Option<String>, watch_all: bool, format: OutputFormat) -> Result<()> {
-    let channels = channels_dir();
+pub fn run(
+    env: &Env,
+    channel: Option<String>,
+    watch_all: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let channels = env.paths.channels_dir();
 
     if !channels.exists() {
         if format != OutputFormat::Json {
@@ -67,7 +72,7 @@ pub fn run(channel: Option<String>, watch_all: bool, format: OutputFormat) -> Re
     let mut followers: HashMap<String, ChannelFollower> = HashMap::new();
 
     for ch in &watching {
-        let (follower, live) = ChannelFollower::at_end(&channel_path(ch))
+        let (follower, live) = ChannelFollower::at_end(&env.paths.channel_path(ch))
             .with_context(|| format!("Failed to read #{ch}"))?;
         for msg in &live[live.len().saturating_sub(10)..] {
             print_message(msg, watching.len() > 1, format)?;
@@ -97,7 +102,7 @@ pub fn run(channel: Option<String>, watch_all: bool, format: OutputFormat) -> Re
                 continue;
             }
 
-            let path = channel_path(&ch);
+            let path = env.paths.channel_path(&ch);
             let follower = followers.entry(ch.clone()).or_default();
 
             match follower.poll(&path) {

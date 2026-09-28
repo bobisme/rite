@@ -45,9 +45,9 @@ use ulid::Ulid;
 use crate::cli::OutputFormat;
 use crate::cli::output::{CommandError, ErrorKind};
 use crate::core::follow::ChannelFollower;
-use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, MessageMeta};
-use crate::core::project::channels_dir;
+use crate::core::project::Paths;
+use crate::env::Env;
 use crate::index::IndexSyncer;
 use crate::storage::jsonl::read_records;
 use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
@@ -103,8 +103,13 @@ pub struct WaitOutput {
 }
 
 /// Wait for a relevant message to arrive.
-pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()> {
-    let agent = resolve_agent(explicit_agent);
+///
+/// The timeout is measured on the monotonic `Instant`, not `env.now()`: it is
+/// a duration this process sleeps through against a real filesystem watcher,
+/// not a timestamp any decision is recorded against, and a manual clock
+/// could not advance it without the watcher's events.
+pub fn run(env: &Env, mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()> {
+    let agent = env.resolve_agent(explicit_agent);
 
     // For --mentions, we need an agent identity
     if options.mentions && agent.is_none() {
@@ -148,7 +153,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
         Some(options.channels.iter().map(|s| s.as_str()).collect())
     };
 
-    let channels_path = channels_dir();
+    let channels_path = env.paths.channels_dir();
     if !channels_path.exists() {
         std::fs::create_dir_all(&channels_path)?;
     }
@@ -230,7 +235,9 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
     let mut seen: HashSet<Ulid> = HashSet::new();
 
     if let Some(parent) = target {
-        for (channel_name, msg) in replies_already_present(parent, watch_channels.as_deref()) {
+        for (channel_name, msg) in
+            replies_already_present(&env.paths, parent, watch_channels.as_deref())
+        {
             seen.insert(msg.id);
 
             if agent.as_ref().is_some_and(|a| a == &msg.agent) {
@@ -255,7 +262,7 @@ pub fn run(mut options: WaitOptions, explicit_agent: Option<&str>) -> Result<()>
         //
         // The index was just synced by the startup query, so the cheap lookup
         // is usually enough and the JSONL scan is the rare fallback.
-        if !options.allow_missing_parent && !parent_is_known(parent) {
+        if !options.allow_missing_parent && !parent_is_known(&env.paths, parent) {
             return Err(bad_parent(
                 &parent.to_string(),
                 "unknown_parent",
@@ -474,16 +481,16 @@ fn bad_parent(id: &str, reason: &str, human: &str, format: OutputFormat) -> anyh
 /// synced by [`replies_already_present`]. A negative from the index is never
 /// trusted on its own — it is also what an unwritable, absent, or partly synced
 /// index says — so the JSONL, which is the source of truth, decides.
-fn parent_is_known(parent: Ulid) -> bool {
+fn parent_is_known(paths: &Paths, parent: Ulid) -> bool {
     let id = parent.to_string();
 
-    if let Ok(syncer) = IndexSyncer::new()
+    if let Ok(syncer) = IndexSyncer::new(paths)
         && syncer.index().has_message(&id).unwrap_or(false)
     {
         return true;
     }
 
-    for path in channel_files(None) {
+    for path in channel_files(paths, None) {
         let messages: Vec<Message> = read_records(&path).unwrap_or_default();
         if messages.iter().any(|m| m.id == parent) {
             return true;
@@ -497,19 +504,27 @@ fn parent_is_known(parent: Ulid) -> bool {
 ///
 /// Ordered oldest first, so the earliest acknowledgment wins when several
 /// arrived before the wait started.
-fn replies_already_present(parent: Ulid, watch: Option<&[&str]>) -> Vec<(String, Message)> {
-    match indexed_replies(parent, watch) {
+fn replies_already_present(
+    paths: &Paths,
+    parent: Ulid,
+    watch: Option<&[&str]>,
+) -> Vec<(String, Message)> {
+    match indexed_replies(paths, parent, watch) {
         Ok(found) => found,
         // The index is derived and optional. When it cannot answer, read the
         // channels directly rather than pretend there are no replies — a false
         // "no answer yet" here is the retry storm this command exists to stop.
-        Err(_) => scanned_replies(parent, watch),
+        Err(_) => scanned_replies(paths, parent, watch),
     }
 }
 
 /// Startup half via the index: one query instead of reading every channel.
-fn indexed_replies(parent: Ulid, watch: Option<&[&str]>) -> Result<Vec<(String, Message)>> {
-    let mut syncer = IndexSyncer::new()?;
+fn indexed_replies(
+    paths: &Paths,
+    parent: Ulid,
+    watch: Option<&[&str]>,
+) -> Result<Vec<(String, Message)>> {
+    let mut syncer = IndexSyncer::new(paths)?;
     let stats = syncer.sync_all()?;
     if !stats.errors.is_empty() {
         // A channel that failed to sync is a channel whose replies the index
@@ -531,7 +546,7 @@ fn indexed_replies(parent: Ulid, watch: Option<&[&str]>) -> Result<Vec<(String, 
 
     let mut found = Vec::new();
     for (channel, ids) in wanted {
-        let path = channels_dir().join(format!("{}.jsonl", channel));
+        let path = paths.channels_dir().join(format!("{}.jsonl", channel));
         let messages: Vec<Message> = read_records(&path).unwrap_or_default();
         for msg in messages {
             // The edge says which channel to open; the record itself decides
@@ -547,10 +562,10 @@ fn indexed_replies(parent: Ulid, watch: Option<&[&str]>) -> Result<Vec<(String, 
 }
 
 /// Startup half without the index: read the channel files.
-fn scanned_replies(parent: Ulid, watch: Option<&[&str]>) -> Vec<(String, Message)> {
+fn scanned_replies(paths: &Paths, parent: Ulid, watch: Option<&[&str]>) -> Vec<(String, Message)> {
     let mut found = Vec::new();
 
-    for path in channel_files(watch) {
+    for path in channel_files(paths, watch) {
         let Some(channel) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -579,8 +594,8 @@ fn scanned_replies(parent: Ulid, watch: Option<&[&str]>) -> Vec<(String, Message
 }
 
 /// Channel JSONL paths, optionally restricted to named channels.
-fn channel_files(filter: Option<&[&str]>) -> Vec<std::path::PathBuf> {
-    let channels_path = channels_dir();
+fn channel_files(paths: &Paths, filter: Option<&[&str]>) -> Vec<std::path::PathBuf> {
+    let channels_path = paths.channels_dir();
     let Ok(entries) = std::fs::read_dir(&channels_path) else {
         return Vec::new();
     };

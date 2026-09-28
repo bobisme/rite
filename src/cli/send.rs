@@ -380,6 +380,7 @@ fn store_file_in_cache(
             agent: agent.to_string(),
             channel: channel.to_string(),
         },
+        env.now(),
     )?;
 
     Ok(Attachment::file(name, stored.path.to_string_lossy()))

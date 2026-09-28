@@ -11,8 +11,7 @@ pub mod tui;
 
 // Re-export commonly used types
 pub use core::{
-    Agent, AgentEvent, ClaimEvent, FileClaim, Hook, HookCondition, HookFiring, Message,
-    MessageMeta, SystemEvent,
+    ClaimEvent, FileClaim, Hook, HookCondition, HookFiring, Message, MessageMeta, SystemEvent,
 };
 pub use index::{IndexSyncer, SearchIndex};
 pub use storage::{ProjectState, State};

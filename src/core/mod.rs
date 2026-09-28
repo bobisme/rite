@@ -1,4 +1,3 @@
-pub mod agent;
 pub mod channel;
 pub mod claim;
 pub mod claim_pattern;
@@ -19,11 +18,10 @@ pub mod statuses;
 pub mod thread;
 pub mod wire;
 
-pub use agent::{Agent, AgentEvent};
 pub use claim::{ClaimEvent, FileClaim};
 pub use flags::{HookFlags, parse_flags};
 pub use hook::{Hook, HookCondition, HookFiring};
-pub use identity::{AGENT_ENV_VAR, require_agent, resolve_agent};
+pub use identity::AGENT_ENV_VAR;
 pub use message::{Message, MessageMeta, SystemEvent};
 pub use thread::{Anchor, RootKind, Thread, collect_thread, resolve_anchor};
 

@@ -856,6 +856,12 @@ impl App {
         self.channels.len() + self.dm_channels.len()
     }
 
+    /// Who a message typed here is from: the human at the keyboard
+    /// (`$USER`), not the `RITE_AGENT` cascade. See `Identity::user`.
+    fn sender(&self) -> String {
+        self.env.identity.user().to_string()
+    }
+
     fn send_input_message(&mut self) -> Result<()> {
         use crate::core::post::Draft;
 
@@ -873,9 +879,7 @@ impl App {
             None => return Ok(()), // No channel selected
         };
 
-        // Get user from $USER environment variable
-        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-        let agent_name = self.env.require_agent(Some(&user))?;
+        let agent_name = self.sender();
 
         // The same post pipeline as `rite send`. The append happens here; the
         // hooks, pushes and auto-commit run in a detached child, so they
@@ -1256,6 +1260,23 @@ mod tests {
     /// process environment.
     fn test_env(temp: &TempDir) -> Env {
         Env::new(Clock::System, temp.path()).with_identity(Identity::named("test-agent"))
+    }
+
+    /// Typed messages are from `$USER` even when `RITE_AGENT` names an
+    /// agent in the same shell.
+    #[test]
+    fn the_sender_is_the_keyboard_user_not_rite_agent() {
+        let temp = TempDir::new().unwrap();
+        let env = Env::new(Clock::System, temp.path()).with_identity(Identity {
+            user: Some("human".to_string()),
+            ..Identity::named("test-agent")
+        });
+        let app = App::new(env, None).unwrap();
+        assert_eq!(app.current_agent(), Some("test-agent"));
+        assert_eq!(app.sender(), "human");
+
+        let app = App::new(test_env(&temp), None).unwrap();
+        assert_eq!(app.sender(), "unknown", "no USER at all");
     }
 
     #[test]

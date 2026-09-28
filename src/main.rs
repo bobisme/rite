@@ -180,7 +180,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
     match cli.command {
         Commands::Init => cli::init::run(env, format),
 
-        Commands::Doctor { repair: false, .. } => cli::doctor::run(format),
+        Commands::Doctor { repair: false, .. } => cli::doctor::run(env, format),
         Commands::Doctor {
             repair: true,
             yes,
@@ -269,7 +269,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             },
         ),
 
-        Commands::Watch { channel, all } => cli::watch::run(channel, all, format),
+        Commands::Watch { channel, all } => cli::watch::run(env, channel, all, format),
 
         Commands::Channels { command } => {
             use cli::ChannelsCommands;
@@ -437,6 +437,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             allow_missing_parent,
             timeout,
         } => cli::wait::run(
+            env,
             cli::wait::WaitOptions {
                 mentions,
                 channels,
@@ -676,18 +677,18 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Sync { command } => {
             use cli::SyncCommands;
             match command.as_ref() {
-                Some(SyncCommands::Init { remote }) => cli::sync::init(remote.clone(), format),
-                Some(SyncCommands::Push) => cli::sync::push(format),
-                Some(SyncCommands::Pull) => cli::sync::pull(format),
-                Some(SyncCommands::Status) => cli::sync::status(format),
-                Some(SyncCommands::Log { count }) => cli::sync::log(*count, format),
-                Some(SyncCommands::Check) => cli::sync::check(format),
+                Some(SyncCommands::Init { remote }) => cli::sync::init(env, remote.clone(), format),
+                Some(SyncCommands::Push) => cli::sync::push(env, format),
+                Some(SyncCommands::Pull) => cli::sync::pull(env, format),
+                Some(SyncCommands::Status) => cli::sync::status(env, format),
+                Some(SyncCommands::Log { count }) => cli::sync::log(env, *count, format),
+                Some(SyncCommands::Check) => cli::sync::check(env, format),
                 Some(SyncCommands::Commit { message }) => {
                     cli::sync::commit(env, message.clone(), format)
                 }
                 None => {
                     // Default: push
-                    cli::sync::push(format)
+                    cli::sync::push(env, format)
                 }
             }
         }
@@ -695,8 +696,8 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Index { command } => {
             use cli::IndexCommands;
             match command {
-                IndexCommands::Rebuild { if_needed } => cli::index::rebuild(if_needed, format),
-                IndexCommands::Status => cli::index::status(format),
+                IndexCommands::Rebuild { if_needed } => cli::index::rebuild(env, if_needed, format),
+                IndexCommands::Status => cli::index::status(env, format),
             }
         }
     }

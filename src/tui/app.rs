@@ -1235,6 +1235,13 @@ mod legacy_differential {
     }
 
     proptest! {
+        // About half the generated logs straddle the one-second boundary
+        // and are rejected; the default budget of 1024 global rejects runs
+        // out under `just verify`'s 2048 cases. Scale it with the case count.
+        #![proptest_config(ProptestConfig {
+            max_global_rejects: 64 * ProptestConfig::default().cases,
+            ..ProptestConfig::default()
+        })]
         #[test]
         fn claim_presence_matches_legacy(log in arb_log(), now in arb_now()) {
             // The old `agent://` pass compared whole seconds truncated toward

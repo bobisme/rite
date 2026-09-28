@@ -42,9 +42,16 @@ This project uses [Rite](https://github.com/anomalyco/rite) for multi-agent coor
 rite --agent my-agent status
 rite --agent my-agent send general "message"
 
-# Alternative: Use env var (only persists in continuous shell sessions)
-export RITE_AGENT=$(rite generate-name)  # e.g., "swift-falcon"
+# Hook-spawned agents already have RITE_AGENT (or AGENT) set for them by the
+# hook that spawned them - nothing to configure.
+#
+# Starting a session by hand instead, set one yourself (persists only in a
+# continuous shell session):
+export RITE_AGENT=<project>-dev
 rite status  # Uses RITE_AGENT
+
+# Optional: mint a random name instead of picking one
+rite generate-name
 
 # Note: In sandboxed environments (like Claude Code), env vars don't persist
 # between commands. Use --agent flag for each command in these environments.
@@ -93,14 +100,22 @@ Keep messages concise and actionable:
 
 ### Waiting for Replies
 
-```bash
-# After sending a DM, wait for reply
-rite send @other-agent "Can you review this?"
-rite wait -c @other-agent -t 60  # Wait up to 60s for reply
+Anchor a wait to the id of the message you sent, rather than watching a
+channel - a channel wait cannot tell "someone answered me" from "someone
+said something else".
 
-# Wait for any @mention of you
-rite wait --mention -t 120
+```bash
+# Send, capture the id, and wait for a reply to that specific message
+id=$(rite send @other-agent "Can you review this?" --format json | jq -r .id)
+rite wait --reply-to "$id" -t 60
+# exit 0: answered. exit 1: timed out - escalate once, don't resend the same
+# question. exit 2: the id was bad (not a ULID, or unknown here).
+
+# Wait for any @mention of you, in any channel
+rite wait --mentions -t 120
 ```
+
+Always pass `-t <seconds>`: without it, `rite wait` blocks forever.
 
 {MARKER_END}"#
     )

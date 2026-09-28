@@ -163,6 +163,28 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **`rite tldr` and `rite agentsmd show` taught a broken wait pattern and a
+  dropped flag** (bn-2h2d). The AGENTS.md template `agentsmd init` writes
+  into *other* projects told agents to `rite wait -c @other-agent -t 60`,
+  which can never match — `-c`/`--channels` matches a channel name
+  literally and never resolves `@agent` to its DM channel the way `rite
+  send` does — and to `rite wait --mention`, which exits 2 (the correct
+  flag is `--mentions`; this exact typo had already reached 15 downstream
+  repos once). Both docs now show the anchored pattern instead: capture the
+  sent message's id with `rite send ... --format json | jq -r .id`, then
+  `rite wait --reply-to <id> -t <secs>`, escalating once (never resending)
+  on a timeout. `rite tldr` also now says a `wait` without `-t` blocks
+  forever (the `-t 0`/no-timeout default itself is unchanged — scripts may
+  rely on it), documents that `RITE_MESSAGE_ID` is always the last id in a
+  lease-batched hook's `RITE_BATCH_MESSAGE_IDS`, and no longer leads
+  with `rite generate-name` for identity: a hook-spawned agent already has
+  `RITE_AGENT`/`AGENT` set, and a manual session is told to pick
+  `<project>-dev` instead (`generate-name` is kept as an explicit option).
+  A new integration test (`tests/tldr.rs`) extracts every `rite ...`
+  command line from both docs' output and runs each with `--help`
+  appended, asserting clap accepts it (no exit-2 "unrecognized" error) —
+  so a future rename in either doc without updating it fails CI instead of
+  waiting for another downstream repo to hit it.
 - **Stake-conflict hints named removed commands** (bn-3nmg). `rite claims
   stake`'s conflict hints, and the same hints in `rite send` and the
   `agentsmd init` template, suggested `rite claim`/`rite release`/`rite

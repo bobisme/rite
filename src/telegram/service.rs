@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
-use crate::attachments::{AttachmentCache, AttachmentSource, attachments_dir};
+use crate::attachments::{AttachmentCache, AttachmentSource};
 use crate::cli::send;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::{Attachment, AttachmentContent, Message, MessageMeta};
-use crate::core::project::{channel_path, channels_dir, state_path};
+use crate::env::Env;
 use crate::storage::state::ProjectState;
 use crate::telegram::client::{TelegramClient, TelegramMessage, Update};
 use crate::telegram::config::{TelegramConfig, TelegramConfigStore};
@@ -23,7 +23,9 @@ const SYSTEM_CHANNEL_PREFIX: char = '_';
 /// Maximum incoming message size (10KB) to prevent memory exhaustion
 const MAX_INCOMING_MESSAGE_LEN: usize = 10 * 1024;
 
-pub async fn run(config: TelegramConfig, store: TelegramConfigStore) -> Result<()> {
+/// Run the bridge until Ctrl+C. `env` is shared by the poll and watch
+/// tasks (and the blocking sends), hence the `Arc`.
+pub async fn run(env: Arc<Env>, config: TelegramConfig, store: TelegramConfigStore) -> Result<()> {
     let client = TelegramClient::new(&config.bot_token)?;
     let config = Arc::new(Mutex::new(config));
 
@@ -41,7 +43,7 @@ pub async fn run(config: TelegramConfig, store: TelegramConfigStore) -> Result<(
     // Initial topic sync
     {
         let mut guard = config.lock().await;
-        if sync_topics(&client, &mut guard).await? {
+        if sync_topics(&env, &client, &mut guard).await? {
             store.save(&guard)?;
         }
     }
@@ -52,7 +54,8 @@ pub async fn run(config: TelegramConfig, store: TelegramConfigStore) -> Result<(
         let config = Arc::clone(&config);
         let store = store.clone();
         let shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move { poll_loop(client, config, store, shutdown_rx).await })
+        let env = Arc::clone(&env);
+        tokio::spawn(async move { poll_loop(env, client, config, store, shutdown_rx).await })
     };
 
     // Spawn watch task
@@ -61,7 +64,8 @@ pub async fn run(config: TelegramConfig, store: TelegramConfigStore) -> Result<(
         let config = Arc::clone(&config);
         let store = store.clone();
         let shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move { watch_loop(client, config, store, shutdown_rx).await })
+        let env = Arc::clone(&env);
+        tokio::spawn(async move { watch_loop(env, client, config, store, shutdown_rx).await })
     };
 
     // Wait for either task to complete (or fail)
@@ -80,6 +84,7 @@ pub async fn run(config: TelegramConfig, store: TelegramConfigStore) -> Result<(
 }
 
 async fn poll_loop(
+    env: Arc<Env>,
     client: TelegramClient,
     config: Arc<Mutex<TelegramConfig>>,
     store: TelegramConfigStore,
@@ -115,7 +120,7 @@ async fn poll_loop(
 
                 for update in updates {
                     offset = Some(update.update_id + 1);
-                    if let Err(err) = handle_update(&client, &config, &store, update).await {
+                    if let Err(err) = handle_update(&env, &client, &config, &store, update).await {
                         eprintln!("Telegram update error: {err}");
                     }
                 }
@@ -145,6 +150,7 @@ async fn poll_loop(
 }
 
 async fn handle_update(
+    env: &Arc<Env>,
     client: &TelegramClient,
     config: &Arc<Mutex<TelegramConfig>>,
     store: &TelegramConfigStore,
@@ -231,7 +237,7 @@ async fn handle_update(
     // Download media attachment if present
     let mut attachments = Vec::new();
     if let Some(info) = media_info {
-        match download_telegram_media(client, &info, &channel).await {
+        match download_telegram_media(env, client, &info, &channel).await {
             Ok(attachment) => {
                 attachments.push(attachment);
             }
@@ -255,8 +261,10 @@ async fn handle_update(
     // Post through the same pipeline as `rite send`. Its hooks and pushes
     // block (a push may wait seconds for an adapter), so keep them off the
     // async workers.
+    let env = Arc::clone(env);
     tokio::task::spawn_blocking(move || {
         send::run_with_attachments(
+            &env,
             channel,
             body,
             None,
@@ -358,13 +366,14 @@ fn extract_media_info(msg: &TelegramMessage) -> Option<MediaInfo> {
 
 /// Download a Telegram media file and store it in the attachment cache.
 async fn download_telegram_media(
+    env: &Env,
     client: &TelegramClient,
     info: &MediaInfo,
     channel: &str,
 ) -> Result<Attachment> {
     let bytes = client.download_file(&info.file_id).await?;
 
-    let cache = AttachmentCache::new(attachments_dir())?;
+    let cache = AttachmentCache::new(env.paths.attachments_dir())?;
     let stored = cache.store(
         &bytes,
         &info.filename,
@@ -454,13 +463,14 @@ fn parse_command(text: &str) -> Option<String> {
 }
 
 async fn watch_loop(
+    env: Arc<Env>,
     client: TelegramClient,
     config: Arc<Mutex<TelegramConfig>>,
     store: TelegramConfigStore,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut followers = baseline_existing_channel_followers()?;
-    let mut active = active_channels_set()?;
+    let mut followers = baseline_existing_channel_followers(&env)?;
+    let mut active = active_channels_set(&env)?;
 
     let mut last_sync = tokio::time::Instant::now();
     let mut interval = tokio::time::interval(WATCH_INTERVAL);
@@ -475,7 +485,7 @@ async fn watch_loop(
         // Periodic topic sync
         if last_sync.elapsed() >= SYNC_INTERVAL {
             let mut guard = config.lock().await;
-            if sync_topics(&client, &mut guard).await? {
+            if sync_topics(&env, &client, &mut guard).await? {
                 store.save(&guard)?;
             }
             drop(guard);
@@ -484,7 +494,7 @@ async fn watch_loop(
         }
 
         // Check for new channels and messages
-        let current_channels = active_channels_set()?;
+        let current_channels = active_channels_set(&env)?;
 
         for channel in &current_channels {
             if !is_eligible_channel(channel) {
@@ -493,7 +503,7 @@ async fn watch_loop(
 
             // New channel appeared
             if !active.contains(channel) {
-                if is_channel_closed(channel)? {
+                if is_channel_closed(&env, channel)? {
                     continue;
                 }
 
@@ -503,7 +513,7 @@ async fn watch_loop(
             }
 
             // Check for new messages
-            let path = channel_path(channel);
+            let path = env.paths.channel_path(channel);
             // A follower, not a raw offset: a sync merge that inserts lines
             // before the old end of file must neither skip them nor relay
             // anything twice (bn-10ov).
@@ -797,26 +807,26 @@ fn channel_for_topic(map: &HashMap<String, i64>, thread_id: i64) -> Option<Strin
     })
 }
 
-fn active_channels_set() -> Result<HashSet<String>> {
-    let channels = list_active_channels()?;
+fn active_channels_set(env: &Env) -> Result<HashSet<String>> {
+    let channels = list_active_channels(env)?;
     Ok(channels.into_iter().collect())
 }
 
 /// A follower for every eligible channel on disk, at its end: what is
 /// already there was relayed (or predates the bridge).
-fn baseline_existing_channel_followers() -> Result<HashMap<String, ChannelFollower>> {
-    let channels = list_existing_eligible_channels()?;
+fn baseline_existing_channel_followers(env: &Env) -> Result<HashMap<String, ChannelFollower>> {
+    let channels = list_existing_eligible_channels(env)?;
     channels
         .into_iter()
         .map(|channel| {
-            let (follower, _) = ChannelFollower::at_end(&channel_path(&channel))?;
+            let (follower, _) = ChannelFollower::at_end(&env.paths.channel_path(&channel))?;
             Ok((channel, follower))
         })
         .collect()
 }
 
-fn list_existing_eligible_channels() -> Result<Vec<String>> {
-    let dir = channels_dir();
+fn list_existing_eligible_channels(env: &Env) -> Result<Vec<String>> {
+    let dir = env.paths.channels_dir();
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -837,13 +847,15 @@ fn list_existing_eligible_channels() -> Result<Vec<String>> {
     Ok(channels)
 }
 
-fn list_active_channels() -> Result<Vec<String>> {
-    let dir = channels_dir();
+fn list_active_channels(env: &Env) -> Result<Vec<String>> {
+    let dir = env.paths.channels_dir();
     if !dir.exists() {
         return Ok(Vec::new());
     }
 
-    let closed = ProjectState::new(state_path()).load()?.closed_channels;
+    let closed = ProjectState::new(env.paths.state_path())
+        .load()?
+        .closed_channels;
     let closed_set: HashSet<String> = closed.into_iter().collect();
 
     let mut channels = Vec::new();
@@ -863,8 +875,8 @@ fn list_active_channels() -> Result<Vec<String>> {
     Ok(channels)
 }
 
-fn is_channel_closed(channel: &str) -> Result<bool> {
-    let state = ProjectState::new(state_path()).load()?;
+fn is_channel_closed(env: &Env, channel: &str) -> Result<bool> {
+    let state = ProjectState::new(env.paths.state_path()).load()?;
     Ok(state.closed_channels.iter().any(|c| c == channel))
 }
 
@@ -897,8 +909,12 @@ async fn ensure_topic_for_channel(
     Ok(())
 }
 
-async fn sync_topics(client: &TelegramClient, config: &mut TelegramConfig) -> Result<bool> {
-    let channels = list_active_channels()?;
+async fn sync_topics(
+    env: &Env,
+    client: &TelegramClient,
+    config: &mut TelegramConfig,
+) -> Result<bool> {
+    let channels = list_active_channels(env)?;
     let active: HashSet<String> = channels.iter().cloned().collect();
     let mut changed = false;
 
@@ -1003,13 +1019,12 @@ fn is_system_message(msg: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
     struct TestEnv {
         _dir: TempDir,
+        env: Env,
     }
 
     impl TestEnv {
@@ -1023,67 +1038,67 @@ mod tests {
 
         fn with_data_dir(create_data_dir: bool) -> Self {
             let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-
+            let env = Env::new(Clock::System, dir.path().join("data"));
             if create_data_dir {
-                ensure_data_dir().unwrap();
+                env.paths.ensure_data_dir().unwrap();
             }
-
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
+            Self { _dir: dir, env }
         }
     }
 
     #[test]
-    #[serial]
     fn baseline_followers_do_not_require_channels_dir() {
-        let _env = TestEnv::without_data_dir();
+        let t = TestEnv::without_data_dir();
+        let env = &t.env;
 
-        let followers = baseline_existing_channel_followers().unwrap();
+        let followers = baseline_existing_channel_followers(env).unwrap();
 
         assert!(followers.is_empty());
     }
 
     #[test]
-    #[serial]
     fn baseline_followers_start_existing_channels_at_end() {
-        let _env = TestEnv::new();
-        let message = Message::new("alice", "general", "already relayed", chrono::Utc::now());
-        crate::storage::jsonl::append_record(&channel_path("general"), &message).unwrap();
+        let t = TestEnv::new();
+        let env = &t.env;
+        let message = Message::new(
+            "alice",
+            "general",
+            "already relayed",
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
+        crate::storage::jsonl::append_record(&env.paths.channel_path("general"), &message).unwrap();
 
-        let mut followers = baseline_existing_channel_followers().unwrap();
+        let mut followers = baseline_existing_channel_followers(env).unwrap();
         let general = followers.get_mut("general").unwrap();
         assert!(
             general
-                .poll(&channel_path("general"))
+                .poll(&env.paths.channel_path("general"))
                 .unwrap()
                 .messages
                 .is_empty()
         );
 
-        let next = Message::new("bob", "general", "new", chrono::Utc::now());
-        crate::storage::jsonl::append_record(&channel_path("general"), &next).unwrap();
-        let polled = general.poll(&channel_path("general")).unwrap();
+        let next = Message::new(
+            "bob",
+            "general",
+            "new",
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
+        crate::storage::jsonl::append_record(&env.paths.channel_path("general"), &next).unwrap();
+        let polled = general.poll(&env.paths.channel_path("general")).unwrap();
         assert_eq!(polled.messages.len(), 1);
         assert_eq!(polled.messages[0].id, next.id);
     }
 
     #[test]
-    #[serial]
     fn baseline_followers_skip_system_channels() {
-        let _env = TestEnv::new();
-        std::fs::write(channel_path("_dm_alice_bob"), "{}\n").unwrap();
+        let t = TestEnv::new();
+        let env = &t.env;
+        std::fs::write(env.paths.channel_path("_dm_alice_bob"), "{}\n").unwrap();
 
-        let followers = baseline_existing_channel_followers().unwrap();
+        let followers = baseline_existing_channel_followers(env).unwrap();
 
         assert!(!followers.contains_key("_dm_alice_bob"));
     }

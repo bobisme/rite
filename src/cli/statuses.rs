@@ -3,11 +3,9 @@ use chrono::Utc;
 use colored::Colorize;
 
 use super::OutputFormat;
-use crate::core::identity::require_agent;
-use crate::core::project::data_dir;
-use crate::core::project::statuses_path;
 use crate::core::status::AgentStatusEntry;
 use crate::core::statuses;
+use crate::env::Env;
 use crate::storage::jsonl::read_records;
 use crate::storage::segments::Rotated;
 
@@ -51,14 +49,20 @@ fn truncate_status_message(message: &str) -> String {
     message.chars().take(MAX_STATUS_MESSAGE_CHARS).collect()
 }
 
-pub fn set(message: &str, ttl: &str, agent: Option<&str>, _format: OutputFormat) -> Result<()> {
-    let agent_name = require_agent(agent)?;
+pub fn set(
+    env: &Env,
+    message: &str,
+    ttl: &str,
+    agent: Option<&str>,
+    _format: OutputFormat,
+) -> Result<()> {
+    let agent_name = env.require_agent(agent)?;
 
     let message = truncate_status_message(message);
 
     let ttl_secs = parse_ttl(ttl)?;
-    let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, Utc::now());
-    statuses::append(&statuses_path(), &entry)?;
+    let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, env.now());
+    statuses::append(&env.paths.statuses_path(), &entry)?;
 
     println!(
         "{} Status set for {}",
@@ -90,6 +94,23 @@ mod tests {
         assert!(parse_ttl(&(i64::MAX as u64 + 1).to_string()).is_err());
     }
 
+    /// The entry is stamped by the Env's clock, not the wall clock.
+    #[test]
+    fn a_status_is_stamped_by_the_env_clock() {
+        use crate::env::Clock;
+        use chrono::TimeZone;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = Utc.with_ymd_and_hms(2031, 1, 2, 3, 4, 5).unwrap();
+        let env = Env::new(Clock::manual(at), dir.path());
+        env.paths.ensure_data_dir().unwrap();
+        set(&env, "busy", "1h", Some("alice"), OutputFormat::Text).unwrap();
+        let entries: Vec<AgentStatusEntry> = read_records(&env.paths.statuses_path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ts, at);
+        assert_eq!(entries[0].expires_at, at + chrono::Duration::hours(1));
+    }
+
     #[test]
     fn truncate_status_message_uses_char_boundaries() {
         let message = "🙂".repeat(MAX_STATUS_MESSAGE_CHARS + 4);
@@ -100,29 +121,30 @@ mod tests {
     }
 }
 
-pub fn clear(agent: Option<&str>, _format: OutputFormat) -> Result<()> {
-    let agent_name = require_agent(agent)?;
+pub fn clear(env: &Env, agent: Option<&str>, _format: OutputFormat) -> Result<()> {
+    let agent_name = env.require_agent(agent)?;
 
-    let entry = AgentStatusEntry::clear(&agent_name, Utc::now());
-    statuses::append(&statuses_path(), &entry)?;
+    let entry = AgentStatusEntry::clear(&agent_name, env.now());
+    statuses::append(&env.paths.statuses_path(), &entry)?;
 
     println!("{} Status cleared", "Success:".green());
 
     Ok(())
 }
 
-pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
-    let all_entries: Vec<AgentStatusEntry> = read_records(&statuses_path()).unwrap_or_default();
+pub fn list(env: &Env, format: OutputFormat, _agent: Option<&str>) -> Result<()> {
+    let all_entries: Vec<AgentStatusEntry> =
+        read_records(&env.paths.statuses_path()).unwrap_or_default();
 
     // Latest status per agent
     let latest = statuses::latest_per_agent(all_entries);
 
-    let now = Utc::now();
+    let now = env.now();
 
     // Filter to active or recently expired statuses
     let mut statuses: Vec<_> = latest
         .into_values()
-        .filter(|e| e.is_valid(Utc::now()) || e.is_recently_expired(Utc::now()))
+        .filter(|e| e.is_valid(now) || e.is_recently_expired(now))
         .collect();
 
     statuses.sort_by_key(|status| std::cmp::Reverse(status.ts));
@@ -147,7 +169,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
         .map(|s| StatusInfo {
             agent: s.agent.clone(),
             message: s.message.clone(),
-            active: s.is_valid(Utc::now()),
+            active: s.is_valid(now),
             expires_in_secs: (s.expires_at - now).num_seconds(),
         })
         .collect();
@@ -165,7 +187,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
                 println!("No active statuses.");
             } else {
                 for s in &statuses {
-                    let indicator = if s.is_valid(Utc::now()) {
+                    let indicator = if s.is_valid(now) {
                         "●".green()
                     } else {
                         "●".dimmed()
@@ -176,7 +198,7 @@ pub fn list(format: OutputFormat, _agent: Option<&str>) -> Result<()> {
         }
         OutputFormat::Text => {
             for s in &statuses {
-                let time_ago = format_time_ago(s.ts);
+                let time_ago = format_time_ago(s.ts, now);
                 println!("{}  \"{}\"  {}", s.agent, s.message, time_ago);
             }
         }
@@ -197,8 +219,7 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
-fn format_time_ago(ts: chrono::DateTime<Utc>) -> String {
-    let now = Utc::now();
+fn format_time_ago(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(ts);
 
     if duration.num_seconds() < 60 {
@@ -234,11 +255,14 @@ struct CompactOutput {
 /// `rite statuses compact`: rotate the statuses log now (see
 /// `core::statuses`, "Rotation"), waiting for the data directory if it is
 /// busy. Same shape as `rite claims compact`.
-pub fn compact(format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
-    let rotated = statuses::rotate(&statuses_path(), statuses::Wait::Block, Utc::now(), || {
-        statuses::sync_anchor(&dir)
-    })?;
+pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
+    let rotated = statuses::rotate(
+        &env.paths.statuses_path(),
+        statuses::Wait::Block,
+        env.now(),
+        || statuses::sync_anchor(&dir),
+    )?;
     let output = match &rotated {
         Rotated::Done(r) => {
             crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);

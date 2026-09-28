@@ -33,7 +33,7 @@ pub struct AgentState {
     /// Timestamp of the agent's most recent heartbeat.
     ///
     /// Written on every `rite` invocation that resolves this agent's
-    /// identity (see `record_heartbeat` and `main.rs`), so it doubles as a
+    /// identity (see `record_heartbeat_at` and `main.rs`), so it doubles as a
     /// "last seen alive" marker. Used by `crate::core::presence` to derive
     /// whether the agent is currently live, without the agent having to
     /// remember to set or clear anything itself.
@@ -280,15 +280,9 @@ impl AgentStateManager {
         Ok(self.load()?.subscribed_channels)
     }
 
-    /// Record a heartbeat for this agent at the current time.
-    ///
-    /// Returns the timestamp that was recorded, so callers can reuse it
-    /// (e.g. for logging) without a second clock read.
-    pub fn record_heartbeat(&self) -> Result<DateTime<Utc>> {
-        self.record_heartbeat_at(Utc::now())
-    }
-
-    /// Record a heartbeat for this agent at `now`.
+    /// Record a heartbeat for this agent at `now` (the caller's clock: see
+    /// `core::presence::record_heartbeat`, which `main` calls with
+    /// `env.now()`). Returns `now`.
     pub fn record_heartbeat_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
         self.update(|s| {
             s.last_heartbeat = Some(now);
@@ -873,7 +867,7 @@ mod tests {
 
         assert_eq!(manager.get_last_heartbeat().unwrap(), None);
 
-        let recorded = manager.record_heartbeat().unwrap();
+        let recorded = manager.record_heartbeat_at(Utc::now()).unwrap();
         let loaded = manager.get_last_heartbeat().unwrap();
         assert_eq!(loaded, Some(recorded));
     }
@@ -884,7 +878,7 @@ mod tests {
         let path = temp.path().join("state.json");
         let manager = AgentStateManager::from_path(&path);
 
-        let first = manager.record_heartbeat().unwrap();
+        let first = manager.record_heartbeat_at(Utc::now()).unwrap();
         // Force a distinguishable second timestamp regardless of clock resolution.
         manager
             .update(|s| {

@@ -2235,6 +2235,7 @@ mod model_counterexamples {
             ttl_secs,
             Some("live harness session".to_string()),
             chrono::Utc::now(),
+            ulid::Ulid::new(),
         )
         .with_owner(owner.to_string());
         c.id = claim_id;
@@ -2311,6 +2312,7 @@ mod model_counterexamples {
             SessionKind::Push,
             Ulid::new(),
             chrono::Utc::now(),
+            ulid::Ulid::new(),
         )
         .replacing(p);
         decoy.ts = chrono::Utc::now() - chrono::Duration::seconds(120);
@@ -2324,6 +2326,7 @@ mod model_counterexamples {
             SessionKind::Push,
             claim,
             chrono::Utc::now(),
+            ulid::Ulid::new(),
         )
         .replacing(p)
         .with_pending_window(2);
@@ -2389,6 +2392,7 @@ mod model_counterexamples {
             SessionKind::Push,
             claim,
             chrono::Utc::now(),
+            ulid::Ulid::new(),
         )
         .replacing(p);
         append_record(&sessions_file(&project), &s).unwrap();

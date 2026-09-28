@@ -295,7 +295,13 @@ mod tests {
     }
 
     fn message(body: &str) -> Message {
-        let mut msg = Message::new("agent", "general", body, chrono::Utc::now());
+        let mut msg = Message::new(
+            "agent",
+            "general",
+            body,
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
         msg.id = next_id();
         msg
     }
@@ -512,7 +518,13 @@ mod proptests {
     }
 
     fn node_message(i: u64) -> Message {
-        let mut m = Message::new("agent", "general", format!("body {i}"), chrono::Utc::now());
+        let mut m = Message::new(
+            "agent",
+            "general",
+            format!("body {i}"),
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
         m.id = id_for(i);
         m
     }

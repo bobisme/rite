@@ -9,9 +9,8 @@ use tracing::instrument;
 use crate::cli::OutputFormat;
 use crate::cli::history::{self, HistoryOptions, HistoryOutput};
 use crate::core::channel::{dm_agents, is_dm_channel};
-use crate::core::identity::require_agent;
 use crate::core::message::{Message, offset_after_message_id, read_messages_from_offset};
-use crate::core::project::{channel_path, channels_dir, data_dir};
+use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
 
 pub struct InboxOptions {
@@ -75,23 +74,23 @@ pub struct MentionsOutput {
 /// Show unread messages for the current agent.
 /// The channel file's current length, for [`AgentStateManager::advance_read`]
 /// to tell a stale cursor from one left beyond a file that has since shrunk.
-fn channel_len(channel: &str) -> Option<u64> {
-    std::fs::metadata(channel_path(channel))
+fn channel_len(env: &Env, channel: &str) -> Option<u64> {
+    std::fs::metadata(env.paths.channel_path(channel))
         .ok()
         .map(|m| m.len())
 }
 
 #[instrument(skip(options, explicit_agent), fields(all = options.all, mentions = options.mentions, count = options.count, mark_read = options.mark_read))]
-pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
-    let agent = require_agent(explicit_agent)?;
+pub fn run(env: &Env, options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
+    let agent = env.require_agent(explicit_agent)?;
 
     // Handle mentions mode: scan all channels for @mentions
     if options.mentions {
-        return run_mentions_mode(&options, &agent);
+        return run_mentions_mode(env, &options, &agent);
     }
 
     // Get the agent's state manager
-    let manager = AgentStateManager::new(&data_dir(), &agent);
+    let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
 
     // Determine which channels to check
     let channels_to_check = if !options.channels.is_empty() {
@@ -103,10 +102,10 @@ pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
             .collect()
     } else if options.all {
         // Get all channels
-        get_all_channels()?
+        get_all_channels(env)?
     } else {
         // Default: only DM channels for this agent
-        get_dm_channels_for_agent(&agent)?
+        get_dm_channels_for_agent(env, &agent)?
     };
 
     // Collect inbox data for each channel
@@ -151,7 +150,7 @@ pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
             agent: Some(agent.clone()),
         };
 
-        let output: HistoryOutput = history::run_with_output(history_options)?;
+        let output: HistoryOutput = history::run_with_output(env, history_options)?;
 
         // Track if history truncated results due to count limit
         // (total_available is the count before the limit was applied)
@@ -211,7 +210,7 @@ pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
                         &channel,
                         cursor.offset,
                         Some(&last_id_str),
-                        channel_len(&channel),
+                        channel_len(env, &channel),
                     )?;
                 }
             } else {
@@ -220,7 +219,7 @@ pub fn run(options: InboxOptions, explicit_agent: Option<&str>) -> Result<()> {
                     &channel,
                     output.next_offset,
                     output.last_id.as_deref(),
-                    channel_len(&channel),
+                    channel_len(env, &channel),
                 )?;
             }
             true
@@ -361,8 +360,8 @@ fn build_advice_command(options: &InboxOptions) -> String {
 }
 
 /// Get all DM channels that involve the specified agent.
-fn get_dm_channels_for_agent(agent: &str) -> Result<Vec<String>> {
-    let channels_path = channels_dir();
+fn get_dm_channels_for_agent(env: &Env, agent: &str) -> Result<Vec<String>> {
+    let channels_path = env.paths.channels_dir();
     if !channels_path.exists() {
         return Ok(Vec::new());
     }
@@ -394,8 +393,8 @@ fn get_dm_channels_for_agent(agent: &str) -> Result<Vec<String>> {
 }
 
 /// Get all channels (for --all flag).
-fn get_all_channels() -> Result<Vec<String>> {
-    let channels_path = channels_dir();
+fn get_all_channels(env: &Env) -> Result<Vec<String>> {
+    let channels_path = env.paths.channels_dir();
     if !channels_path.exists() {
         return Ok(Vec::new());
     }
@@ -450,8 +449,8 @@ fn print_channel_inbox(inbox: &ChannelInbox, current_agent: &str) {
 }
 
 /// Scan all channels for messages mentioning the current agent.
-fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
-    let channels_path = channels_dir();
+fn run_mentions_mode(env: &Env, options: &InboxOptions, agent: &str) -> Result<()> {
+    let channels_path = env.paths.channels_dir();
 
     if !channels_path.exists() {
         match options.format {
@@ -492,7 +491,7 @@ fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
         .collect();
 
     // Get agent state manager to check read cursors
-    let manager = AgentStateManager::new(&data_dir(), agent);
+    let manager = AgentStateManager::new(env.paths.data_dir(), agent);
 
     // Collect all messages that mention this agent
     let mut all_mentions: Vec<MentionedMessage> = Vec::new();
@@ -585,7 +584,7 @@ fn run_mentions_mode(options: &InboxOptions, agent: &str) -> Result<()> {
         // mark_read) re-checks it against the current stored offset under
         // the lock, so an overlapping reader can't be regressed (bn-8vog).
         for (channel, latest_mention) in channel_latest {
-            let channel_path = channels_dir().join(format!("{}.jsonl", channel));
+            let channel_path = env.paths.channels_dir().join(format!("{}.jsonl", channel));
             if channel_path.exists() {
                 let file_size = std::fs::metadata(&channel_path)?.len();
                 let last_id = latest_mention.message.id.to_string();

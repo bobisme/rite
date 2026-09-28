@@ -8,9 +8,8 @@ use std::collections::HashMap;
 
 use super::OutputFormat;
 use crate::core::claims::{self as claimset, ClaimSet};
-use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_messages};
-use crate::core::project::{channels_dir, claims_path, data_dir};
+use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
 use crate::storage::jsonl::count_records;
 
@@ -49,15 +48,15 @@ pub struct ClaimStatus {
 }
 
 /// Run status command.
-pub fn run(format: OutputFormat, explicit_agent: Option<&str>) -> Result<()> {
-    let output = collect_status(explicit_agent)?;
+pub fn run(env: &Env, format: OutputFormat, explicit_agent: Option<&str>) -> Result<()> {
+    let output = collect_status(env, explicit_agent)?;
 
     match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
         OutputFormat::Pretty => {
-            print_status(&output);
+            print_status(&output, env.now());
         }
         OutputFormat::Text => {
             print_status_text(&output);
@@ -67,12 +66,12 @@ pub fn run(format: OutputFormat, explicit_agent: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn collect_status(explicit_agent: Option<&str>) -> Result<StatusOutput> {
-    let current_agent = resolve_agent(explicit_agent);
-    let now = Utc::now();
+fn collect_status(env: &Env, explicit_agent: Option<&str>) -> Result<StatusOutput> {
+    let current_agent = env.resolve_agent(explicit_agent);
+    let now = env.now();
 
     // Get last seen times from message history
-    let last_seen = get_last_seen_times();
+    let last_seen = get_last_seen_times(env);
 
     // Find active agents (seen in last 30 min)
     let active_agents: Vec<String> = last_seen
@@ -82,7 +81,7 @@ fn collect_status(explicit_agent: Option<&str>) -> Result<StatusOutput> {
         .collect();
 
     // Load channels
-    let channels = collect_channels(current_agent.as_deref())?;
+    let channels = collect_channels(env, current_agent.as_deref())?;
 
     // Calculate total unread
     let unread_total = if current_agent.is_some() {
@@ -92,7 +91,7 @@ fn collect_status(explicit_agent: Option<&str>) -> Result<StatusOutput> {
     };
 
     // Load claims
-    let (my_claims, other_claims) = collect_claims(current_agent.as_deref())?;
+    let (my_claims, other_claims) = collect_claims(env, current_agent.as_deref(), now)?;
 
     // Build advice
     let mut advice = Vec::new();
@@ -113,14 +112,14 @@ fn collect_status(explicit_agent: Option<&str>) -> Result<StatusOutput> {
     })
 }
 
-fn collect_channels(current_agent: Option<&str>) -> Result<Vec<ChannelStatus>> {
-    let channels_path = channels_dir();
+fn collect_channels(env: &Env, current_agent: Option<&str>) -> Result<Vec<ChannelStatus>> {
+    let channels_path = env.paths.channels_dir();
     if !channels_path.exists() {
         return Ok(Vec::new());
     }
 
     let mut results = Vec::new();
-    let state_manager = current_agent.map(|a| AgentStateManager::new(&data_dir(), a));
+    let state_manager = current_agent.map(|a| AgentStateManager::new(env.paths.data_dir(), a));
 
     for entry in std::fs::read_dir(&channels_path)? {
         let entry = entry?;
@@ -183,12 +182,16 @@ fn collect_channels(current_agent: Option<&str>) -> Result<Vec<ChannelStatus>> {
     Ok(results)
 }
 
-fn collect_claims(current_agent: Option<&str>) -> Result<(Vec<ClaimStatus>, Vec<ClaimStatus>)> {
+fn collect_claims(
+    env: &Env,
+    current_agent: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<ClaimStatus>, Vec<ClaimStatus>)> {
     // Neither an I/O or lock error nor a damaged record may read as "no
     // claims" -- this overview is what agents check before assuming a path
     // is free, so it is a decision, not a listing.
-    let claims = claimset::read_for_decision(&claims_path())?;
-    Ok(claim_statuses(&claims, current_agent, Utc::now()))
+    let claims = claimset::read_for_decision(&env.paths.claims_path())?;
+    Ok(claim_statuses(&claims, current_agent, now))
 }
 
 /// The held claims, split into `current_agent`'s and everyone else's, in
@@ -218,9 +221,9 @@ fn claim_statuses(
     (my_claims, other_claims)
 }
 
-fn get_last_seen_times() -> HashMap<String, DateTime<Utc>> {
+fn get_last_seen_times(env: &Env) -> HashMap<String, DateTime<Utc>> {
     let mut last_seen = HashMap::new();
-    let channels = channels_dir();
+    let channels = env.paths.channels_dir();
 
     if !channels.exists() {
         return last_seen;
@@ -245,7 +248,7 @@ fn get_last_seen_times() -> HashMap<String, DateTime<Utc>> {
     last_seen
 }
 
-fn print_status(status: &StatusOutput) {
+fn print_status(status: &StatusOutput, now: DateTime<Utc>) {
     // Header
     println!("{}", "Rite Status".bold());
     println!();
@@ -298,7 +301,7 @@ fn print_status(status: &StatusOutput) {
 
             let activity = ch
                 .last_activity
-                .map(format_time_ago)
+                .map(|ts| format_time_ago(ts, now))
                 .unwrap_or_else(|| "no activity".to_string());
 
             println!(
@@ -353,8 +356,7 @@ fn print_status_text(status: &StatusOutput) {
     }
 }
 
-fn format_time_ago(ts: DateTime<Utc>) -> String {
-    let now = Utc::now();
+fn format_time_ago(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(ts);
 
     if duration.num_seconds() < 60 {
@@ -385,7 +387,11 @@ mod tests {
     #[test]
     fn test_format_time_ago() {
         let now = Utc::now();
-        assert_eq!(format_time_ago(now), "just now");
+        assert_eq!(format_time_ago(now, now), "just now");
+        assert_eq!(
+            format_time_ago(now - chrono::Duration::minutes(5), now),
+            "5m ago"
+        );
     }
 
     #[test]

@@ -60,8 +60,9 @@ impl FileClaim {
         patterns: Vec<String>,
         ttl_secs: u64,
         now: DateTime<Utc>,
+        id: Ulid,
     ) -> Self {
-        Self::with_message(agent, patterns, ttl_secs, None, now)
+        Self::with_message(agent, patterns, ttl_secs, None, now, id)
     }
 
     /// Create a new file claim with an optional message.
@@ -71,10 +72,11 @@ impl FileClaim {
         ttl_secs: u64,
         message: Option<String>,
         now: DateTime<Utc>,
+        id: Ulid,
     ) -> Self {
         Self {
             ts: now,
-            id: Ulid::new(),
+            id,
             agent: agent.into(),
             patterns,
             expires_at: now + Duration::seconds(ttl_secs as i64),
@@ -224,7 +226,13 @@ mod tests {
 
     #[test]
     fn test_claim_roundtrip() {
-        let claim = FileClaim::new("Agent1", vec!["src/**/*.rs".to_string()], 3600, Utc::now());
+        let claim = FileClaim::new(
+            "Agent1",
+            vec!["src/**/*.rs".to_string()],
+            3600,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
 
         let json = serde_json::to_string(&claim).unwrap();
         let parsed: FileClaim = serde_json::from_str(&json).unwrap();
@@ -240,7 +248,13 @@ mod tests {
     fn test_claim_validity() {
         use crate::core::claims::is_active;
         let now = Utc::now();
-        let claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 3600, Utc::now());
+        let claim = FileClaim::new(
+            "Agent1",
+            vec!["*.rs".to_string()],
+            3600,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert!(is_active(&claim, now));
 
         let released = claim.release(Utc::now());
@@ -252,7 +266,13 @@ mod tests {
     fn test_claim_expiration() {
         use crate::core::claims::{is_active, is_expired};
         let now = Utc::now();
-        let mut claim = FileClaim::new("Agent1", vec!["*.rs".to_string()], 0, Utc::now());
+        let mut claim = FileClaim::new(
+            "Agent1",
+            vec!["*.rs".to_string()],
+            0,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         claim.expires_at = now - Duration::seconds(1);
 
         assert!(is_expired(&claim, now));
@@ -264,7 +284,13 @@ mod tests {
     /// never lose the fold to the extend it releases.
     #[test]
     fn test_derived_records_are_stamped_after_their_source() {
-        let mut ahead = FileClaim::new("a", vec!["x".to_string()], 60, Utc::now());
+        let mut ahead = FileClaim::new(
+            "a",
+            vec!["x".to_string()],
+            60,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         ahead.ts = Utc::now() + Duration::hours(1);
         for derived in [
             ahead.release(Utc::now()),
@@ -276,7 +302,13 @@ mod tests {
         let set = crate::core::claims::ClaimSet::fold(&[ahead.clone(), ahead.release(Utc::now())]);
         assert_eq!(set.get(ahead.id).unwrap().event, ClaimEvent::Released);
         // A source in the past leaves the real clock alone.
-        let past = FileClaim::new("a", vec!["x".to_string()], 60, Utc::now());
+        let past = FileClaim::new(
+            "a",
+            vec!["x".to_string()],
+            60,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let before = Utc::now();
         assert!(past.release(Utc::now()).ts >= before);
     }

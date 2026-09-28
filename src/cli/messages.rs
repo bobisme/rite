@@ -1,15 +1,14 @@
 //! Message retrieval and deletion by ID.
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local};
 use colored::Colorize;
 use serde::Serialize;
 
 use super::OutputFormat;
 use super::output::{CommandOutput, emit};
-use crate::core::identity::require_agent;
 use crate::core::message::{Message, MessageMeta};
-use crate::core::project::channels_dir;
+use crate::env::Env;
 use crate::storage::jsonl::{append_record, read_records};
 
 /// Output for a single message retrieval.
@@ -67,8 +66,8 @@ impl From<&Message> for MessageOutput {
 ///
 /// Searches all channels for the message with the given ID.
 /// If the message has been deleted, shows deletion metadata instead.
-pub fn get(id: &str, format: OutputFormat) -> Result<()> {
-    let channels_path = channels_dir();
+pub fn get(env: &Env, id: &str, format: OutputFormat) -> Result<()> {
+    let channels_path = env.paths.channels_dir();
 
     if !channels_path.exists() {
         return Err(anyhow!("Message not found: {}", id));
@@ -186,6 +185,7 @@ impl CommandOutput for MessageDeleteOutput {
 }
 
 pub fn delete(
+    env: &Env,
     id: &str,
     skip_confirm: bool,
     explicit_agent: Option<&str>,
@@ -193,8 +193,8 @@ pub fn delete(
 ) -> Result<()> {
     use std::io::{self, Write};
 
-    let agent = require_agent(explicit_agent)?;
-    let channels_path = channels_dir();
+    let agent = env.require_agent(explicit_agent)?;
+    let channels_path = env.paths.channels_dir();
 
     if !channels_path.exists() {
         return Err(anyhow!("Message not found: {}", id));
@@ -271,13 +271,19 @@ pub fn delete(
     }
 
     // Append tombstone
-    let tombstone = Message::new(&agent, &msg.channel, "[message deleted]", Utc::now()).with_meta(
-        MessageMeta::Deleted {
-            target_id: target_ulid,
-            deleted_by: agent.clone(),
-            deleted_at: Utc::now(),
-        },
-    );
+    let now = env.now();
+    let tombstone = Message::new(
+        &agent,
+        &msg.channel,
+        "[message deleted]",
+        now,
+        env.ids.next(now),
+    )
+    .with_meta(MessageMeta::Deleted {
+        target_id: target_ulid,
+        deleted_by: agent.clone(),
+        deleted_at: now,
+    });
 
     append_record(&channel_file, &tombstone)?;
 
@@ -373,62 +379,52 @@ fn colorize_agent(name: &str) -> colored::ColoredString {
 mod tests {
     use super::*;
     use crate::core::message::Message;
-    use crate::core::project::{DATA_DIR_ENV_VAR, channel_path, ensure_data_dir};
+    use crate::env::Clock;
     use crate::storage::jsonl::append_record;
-    use serial_test::serial;
-    use std::env;
     use tempfile::TempDir;
 
     struct TestEnv {
         _dir: TempDir,
+        env: Env,
     }
 
     impl TestEnv {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
+            let env = Env::new(Clock::System, dir.path());
+            env.paths.ensure_data_dir().unwrap();
+            Self { _dir: dir, env }
         }
     }
 
     #[test]
-    #[serial]
     fn test_get_nonexistent_message() {
-        let _env = TestEnv::new();
-        let result = get("01ABCDEFGHIJKLMNOP123456", OutputFormat::Text);
+        let t = TestEnv::new();
+        let env = &t.env;
+        let result = get(env, "01ABCDEFGHIJKLMNOP123456", OutputFormat::Text);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
     }
 
     #[test]
-    #[serial]
     fn test_get_existing_message() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
 
         // Create a message directly
         let msg = Message::new(
             "test-agent",
             "test-messages",
             "Test message body",
-            Utc::now(),
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
         );
         let msg_id = msg.id.to_string();
-        let path = channel_path("test-messages");
+        let path = env.paths.channel_path("test-messages");
         append_record(&path, &msg).unwrap();
 
         // Now retrieve it
-        let result = get(&msg_id, OutputFormat::Json);
+        let result = get(env, &msg_id, OutputFormat::Json);
         assert!(result.is_ok());
     }
 }

@@ -199,7 +199,13 @@ mod tests {
     use std::io::Write;
 
     fn msg(body: &str) -> Message {
-        Message::new("alice", "general", body, chrono::Utc::now())
+        Message::new(
+            "alice",
+            "general",
+            body,
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        )
     }
 
     fn line(m: &Message) -> String {

@@ -7,8 +7,7 @@ use serde::Serialize;
 use super::OutputFormat;
 use super::output::{CommandOutput, emit};
 
-use crate::core::identity::require_agent;
-use crate::core::project::{channel_path, data_dir};
+use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
 
 pub struct MarkReadOptions {
@@ -47,11 +46,12 @@ impl CommandOutput for MarkReadOutput {
 
 /// Mark a channel as read for the current agent.
 pub fn run(
+    env: &Env,
     options: MarkReadOptions,
     explicit_agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let agent = require_agent(explicit_agent)?;
+    let agent = env.require_agent(explicit_agent)?;
 
     // Strip # prefix if present (common user pattern)
     let channel = options
@@ -59,7 +59,7 @@ pub fn run(
         .strip_prefix('#')
         .unwrap_or(&options.channel);
 
-    let channel_file = channel_path(channel);
+    let channel_file = env.paths.channel_path(channel);
 
     // Get the offset to use
     let offset = if let Some(o) = options.offset {
@@ -103,11 +103,11 @@ pub fn run(
     // by the time it lands if another process (e.g. `inbox --mark-read`)
     // raced ahead in the meantime. advance_read re-checks it under the lock
     // so this can't regress the cursor (bn-8vog).
-    let manager = AgentStateManager::new(&data_dir(), &agent);
+    let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
     if options.offset.is_some() {
         manager.mark_read(channel, offset, last_id.as_deref())?;
     } else {
-        let channel_len = std::fs::metadata(channel_path(channel))
+        let channel_len = std::fs::metadata(env.paths.channel_path(channel))
             .ok()
             .map(|m| m.len());
         manager.advance_read(channel, offset, last_id.as_deref(), channel_len)?;

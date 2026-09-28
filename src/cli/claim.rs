@@ -11,7 +11,6 @@ use super::output::{self, CommandError, CommandOutput, ErrorBody, ErrorKind};
 use crate::core::claim::FileClaim;
 use crate::core::claim_pattern::{self, is_uri};
 use crate::core::claims::{self as claimset, ClaimSet};
-use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
 use crate::env::Env;
@@ -266,7 +265,7 @@ impl CommandOutput for ReleaseOutput {
 /// Claim files for editing.
 #[instrument(skip(options), fields(pattern_count = options.patterns.len(), ttl = options.ttl, extend = options.extend.is_some()))]
 pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
-    let agent_name = require_agent(options.agent.as_deref())?;
+    let agent_name = env.require_agent(options.agent.as_deref())?;
 
     // Handle --extend option: extend TTL on existing claims
     if let Some(extend_patterns) = &options.extend {
@@ -298,6 +297,7 @@ pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
         options.ttl,
         options.message.clone(),
         env.now(),
+        env.new_id(),
     );
 
     // Atomic check-and-stake: fail if ANY active claim (including our own) holds overlapping patterns
@@ -408,11 +408,12 @@ pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
         format!("Claimed {}", display_patterns.join(", "))
     };
 
-    let claim_msg =
-        Message::new(&agent_name, "claims", &body, env.now()).with_meta(MessageMeta::Claim {
+    let claim_msg = Message::new(&agent_name, "claims", &body, env.now(), env.new_id()).with_meta(
+        MessageMeta::Claim {
             patterns: display_patterns.clone(),
             ttl_secs: options.ttl,
-        });
+        },
+    );
 
     append_record(&env.paths.channel_path("claims"), &claim_msg)?;
     auto_commit_after_claim(env.paths.data_dir(), &display_patterns);
@@ -484,7 +485,7 @@ fn extend_claims(
             agent_name,
             format_duration(ttl)
         );
-        let msg = Message::new(agent_name, "claims", &body, env.now()).with_meta(
+        let msg = Message::new(agent_name, "claims", &body, env.now(), env.new_id()).with_meta(
             MessageMeta::ClaimExtended {
                 patterns: display_patterns,
                 ttl_secs: ttl,
@@ -579,7 +580,7 @@ pub fn claims(
     since: Option<String>,
     agent: Option<&str>,
 ) -> Result<()> {
-    let current_agent = resolve_agent(agent).unwrap_or_default();
+    let current_agent = env.resolve_agent(agent).unwrap_or_default();
 
     // A listing: it shows what it could read (the storage layer warns about
     // any unreadable line) rather than refusing. `--all` shows history, and
@@ -780,7 +781,7 @@ pub fn release(
     agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let agent_name = require_agent(agent)?;
+    let agent_name = env.require_agent(agent)?;
 
     // Expand release patterns to absolute paths
     let expanded_patterns: Vec<String> = patterns.iter().map(|p| expand_pattern(p)).collect();
@@ -833,6 +834,7 @@ pub fn release(
             "claims",
             format!("Released {}", display_patterns.join(", ")),
             env.now(),
+            env.new_id(),
         )
         .with_meta(MessageMeta::Release {
             patterns: display_patterns,
@@ -957,7 +959,7 @@ pub fn check_claim(
     format: OutputFormat,
     agent: Option<&str>,
 ) -> Result<bool> {
-    let current_agent = resolve_agent(agent).unwrap_or_default();
+    let current_agent = env.resolve_agent(agent).unwrap_or_default();
     let now = env.now();
 
     // Expand path to absolute for matching against stored claims

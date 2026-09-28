@@ -6,9 +6,9 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 use super::OutputFormat;
-use crate::core::identity::{AGENT_ENV_VAR, resolve_agent};
+use crate::core::identity::AGENT_ENV_VAR;
 use crate::core::names::generate_name;
-use crate::core::project::data_dir;
+use crate::env::Env;
 
 /// Find the project root directory by walking up from current directory
 /// looking for .git or .jj directories.
@@ -47,11 +47,12 @@ pub struct WhoamiOutput {
 
 /// Display current agent identity.
 pub fn run(
+    env: &Env,
     format: OutputFormat,
     agent: Option<&str>,
     suggest_project_suffix: Option<String>,
 ) -> Result<()> {
-    let agent_name = match resolve_agent(agent) {
+    let agent_name = match env.resolve_agent(agent) {
         Some(name) => name,
         None => {
             // No identity configured - suggest a name
@@ -103,7 +104,7 @@ pub fn run(
     };
 
     // Check where identity came from
-    let env_value = std::env::var(AGENT_ENV_VAR).ok();
+    let env_value = env.identity.rite_agent.clone();
     let from_env = env_value.as_deref() == Some(&agent_name);
 
     // Determine if --agent was explicitly used (different from env or env not set)
@@ -130,7 +131,7 @@ pub fn run(
     let output = WhoamiOutput {
         agent: agent_name.clone(),
         source,
-        data_dir: data_dir().display().to_string(),
+        data_dir: env.paths.data_dir().display().to_string(),
         warning: warning.clone(),
         advice: vec![], // Informational command, no specific next action
     };
@@ -142,7 +143,7 @@ pub fn run(
         OutputFormat::Pretty => {
             println!("{}: {}", "Agent".bold(), agent_name.cyan());
             println!("{}: {}", "Source".bold(), output.source);
-            println!("{}: {}", "Data".bold(), data_dir().display());
+            println!("{}: {}", "Data".bold(), env.paths.data_dir().display());
 
             if let Some(warn) = warning {
                 println!();
@@ -160,53 +161,50 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-    use std::env;
+    use crate::env::{Clock, Identity};
+
+    /// whoami only reads: an Env over a path that does not exist is enough.
+    fn env_as(identity: Identity) -> Env {
+        Env::new(Clock::System, "/nonexistent/rite-whoami").with_identity(identity)
+    }
 
     #[test]
-    #[serial]
     fn test_whoami_shows_agent() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::set_var(AGENT_ENV_VAR, "test-agent");
-        }
-
-        run(OutputFormat::Text, None, None).unwrap();
-
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-        }
+        run(
+            &env_as(Identity::named("test-agent")),
+            OutputFormat::Text,
+            None,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
     fn test_whoami_json() {
-        run(OutputFormat::Json, Some("test-agent"), None).unwrap();
+        run(
+            &env_as(Identity::default()),
+            OutputFormat::Json,
+            Some("test-agent"),
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_whoami_no_agent() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::remove_var("AGENT");
-        }
-
-        let result = run(OutputFormat::Text, None, None);
+        let result = run(&env_as(Identity::default()), OutputFormat::Text, None, None);
         assert!(result.is_err());
     }
 
     #[test]
-    #[serial]
     fn test_whoami_suggest_project_suffix() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::remove_var("AGENT");
-        }
-
         // If we're in a git/jj project, the error message should contain the project name
-        let result = run(OutputFormat::Text, None, Some("dev".to_string()));
+        let result = run(
+            &env_as(Identity::default()),
+            OutputFormat::Text,
+            None,
+            Some("dev".to_string()),
+        );
         assert!(result.is_err());
 
         // Check that the error message contains a suggested name and "rite-dev"

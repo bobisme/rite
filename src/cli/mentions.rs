@@ -18,9 +18,8 @@ use ulid::Ulid;
 
 use crate::cli::OutputFormat;
 use crate::core::channel::{dm_agents, is_dm_channel};
-use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, filter_deleted, read_messages_continuing};
-use crate::core::project::channels_dir;
+use crate::env::Env;
 use crate::storage::jsonl::Continuation;
 use crate::storage::watch::{debounce_events_checked, filter_channel_events, watch_directory};
 
@@ -360,15 +359,16 @@ impl Cursors {
 }
 
 /// Stream every message mentioning `agent` across all channels (plus its DMs).
-pub fn follow(options: FollowOptions, explicit_agent: Option<&str>) -> Result<()> {
+pub fn follow(env: &Env, options: FollowOptions, explicit_agent: Option<&str>) -> Result<()> {
     let format = options.format;
-    follow_with(options, explicit_agent, |record| emit(record, format))
+    follow_with(env, options, explicit_agent, |record| emit(record, format))
 }
 
 /// The stream behind `follow`, handing each record to `on_record` instead of
 /// printing it. `rite channel` runs this in-process and turns records into
 /// MCP notifications.
 pub fn follow_with<F>(
+    env: &Env,
     options: FollowOptions,
     explicit_agent: Option<&str>,
     on_record: F,
@@ -376,7 +376,7 @@ pub fn follow_with<F>(
 where
     F: FnMut(&MentionRecord) -> Result<()>,
 {
-    follow_with_ready(options, explicit_agent, || {}, on_record)
+    follow_with_ready(env, options, explicit_agent, || {}, on_record)
 }
 
 /// [`follow_with`] plus a readiness callback, invoked once the directory
@@ -384,6 +384,7 @@ where
 /// every new message is guaranteed to be seen. A consumer that must not
 /// claim to be reachable before it can deliver waits for this.
 pub fn follow_with_ready<R, F>(
+    env: &Env,
     options: FollowOptions,
     explicit_agent: Option<&str>,
     on_ready: R,
@@ -393,7 +394,7 @@ where
     R: FnOnce(),
     F: FnMut(&MentionRecord) -> Result<()>,
 {
-    let agent = resolve_agent(explicit_agent).ok_or_else(|| {
+    let agent = env.resolve_agent(explicit_agent).ok_or_else(|| {
         anyhow::anyhow!(
             "mentions follow requires agent identity. Set RITE_AGENT or use --agent <name>."
         )
@@ -401,7 +402,7 @@ where
 
     let filter = MentionFilter::new(&agent, options.include_dms, options.labels.clone());
 
-    let channels_path = channels_dir();
+    let channels_path = env.paths.channels_dir();
     if !channels_path.exists() {
         std::fs::create_dir_all(&channels_path).with_context(|| {
             format!(
@@ -616,7 +617,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn msg(agent: &str, channel: &str, body: &str) -> Message {
-        Message::new(agent, channel, body, chrono::Utc::now())
+        Message::new(agent, channel, body, chrono::Utc::now(), ulid::Ulid::new())
     }
 
     #[test]

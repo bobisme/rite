@@ -8,8 +8,7 @@ use super::OutputFormat;
 use super::output::{CommandOutput, emit};
 
 use crate::core::channel::is_valid_channel_name;
-use crate::core::identity::require_agent;
-use crate::core::project::data_dir;
+use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
 
 fn normalize_channel(channel: &str) -> Result<&str> {
@@ -66,12 +65,13 @@ impl CommandOutput for SubscriptionList {
 
 /// Subscribe to a channel.
 pub fn subscribe(
+    env: &Env,
     channel: String,
     explicit_agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let agent = require_agent(explicit_agent)?;
-    let manager = AgentStateManager::new(&data_dir(), &agent);
+    let agent = env.require_agent(explicit_agent)?;
+    let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
 
     let channel = normalize_channel(&channel)?;
 
@@ -89,12 +89,13 @@ pub fn subscribe(
 
 /// Unsubscribe from a channel.
 pub fn unsubscribe(
+    env: &Env,
     channel: String,
     explicit_agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let agent = require_agent(explicit_agent)?;
-    let manager = AgentStateManager::new(&data_dir(), &agent);
+    let agent = env.require_agent(explicit_agent)?;
+    let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
 
     let channel = normalize_channel(&channel)?;
 
@@ -111,9 +112,13 @@ pub fn unsubscribe(
 }
 
 /// List subscribed channels.
-pub fn list_subscriptions(explicit_agent: Option<&str>, format: OutputFormat) -> Result<()> {
-    let agent = require_agent(explicit_agent)?;
-    let manager = AgentStateManager::new(&data_dir(), &agent);
+pub fn list_subscriptions(
+    env: &Env,
+    explicit_agent: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let agent = env.require_agent(explicit_agent)?;
+    let manager = AgentStateManager::new(env.paths.data_dir(), &agent);
 
     let channels = manager.get_subscribed_channels()?;
 
@@ -123,32 +128,14 @@ pub fn list_subscriptions(explicit_agent: Option<&str>, format: OutputFormat) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
-    struct TestEnv {
-        _dir: TempDir,
-    }
-
-    impl TestEnv {
-        fn new() -> Self {
-            let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
-        }
+    fn temp_env() -> (TempDir, Env) {
+        let dir = TempDir::new().unwrap();
+        let env = Env::new(Clock::System, dir.path());
+        env.paths.ensure_data_dir().unwrap();
+        (dir, env)
     }
 
     #[test]
@@ -164,34 +151,34 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn subscribe_rejects_invalid_channel_without_persisting_state() {
-        let _env = TestEnv::new();
+        let (_dir, env) = temp_env();
 
         let result = subscribe(
+            &env,
             "Bad Channel".to_string(),
             Some("test-agent"),
             OutputFormat::Text,
         );
 
         assert!(result.is_err());
-        let manager = AgentStateManager::new(&data_dir(), "test-agent");
+        let manager = AgentStateManager::new(env.paths.data_dir(), "test-agent");
         assert!(manager.get_subscribed_channels().unwrap().is_empty());
     }
 
     #[test]
-    #[serial]
     fn subscribe_stores_normalized_channel_name() {
-        let _env = TestEnv::new();
+        let (_dir, env) = temp_env();
 
         subscribe(
+            &env,
             "#general".to_string(),
             Some("test-agent"),
             OutputFormat::Text,
         )
         .unwrap();
 
-        let manager = AgentStateManager::new(&data_dir(), "test-agent");
+        let manager = AgentStateManager::new(env.paths.data_dir(), "test-agent");
         assert_eq!(
             manager.get_subscribed_channels().unwrap(),
             vec!["general".to_string()]

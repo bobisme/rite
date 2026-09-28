@@ -58,7 +58,6 @@ use super::format::format_output;
 use super::mentions::MentionFilter;
 use crate::core::claim::{ClaimEvent, FileClaim};
 use crate::core::claims::{self as claimset, ClaimSet};
-use crate::core::identity::{require_agent, resolve_agent};
 use crate::core::message::Message;
 use crate::core::project::DATA_DIR_ENV_VAR;
 use crate::core::session::{AdapterTable, builtin_adapters, host_pid};
@@ -328,9 +327,9 @@ fn occupy(
         ttl_secs,
         Some(message.to_string()),
         env.now(),
+        claim_id,
     )
     .with_owner(attachment.to_string());
-    extended.id = claim_id;
     extended.event = ClaimEvent::Extended;
     if append_claim_if(env, &extended, |latest| {
         latest.holder_of(pattern, env.now()).is_some_and(entitled)
@@ -340,15 +339,15 @@ fn occupy(
         return Ok(Occupancy::Extended(extended));
     }
 
-    let mut created = FileClaim::with_message(
+    let created = FileClaim::with_message(
         occupancy_principal(attachment),
         vec![pattern.to_string()],
         ttl_secs,
         Some(message.to_string()),
         env.now(),
+        claim_id,
     )
     .with_owner(attachment.to_string());
-    created.id = claim_id;
     if append_claim_if(env, &created, |latest| {
         latest.holder_of(pattern, env.now()).is_none() && still_reserved(env, attachment)
     })? {
@@ -730,7 +729,7 @@ struct ReserveOutput {
 /// --attachment <id> --session <sid>` binds the session id once known. An
 /// unbound reservation lapses after `window_secs` and is reconciled away.
 pub fn reserve(env: &Env, options: ReserveOptions) -> Result<()> {
-    let agent = require_agent(options.agent.as_deref())?;
+    let agent = env.require_agent(options.agent.as_deref())?;
     let kind = SessionKind::parse(&options.kind).with_context(|| {
         format!(
             "Unknown session kind '{}': use push, stream, or pull",
@@ -751,7 +750,7 @@ pub fn reserve(env: &Env, options: ReserveOptions) -> Result<()> {
     }
     reconcile(env, &agent)?;
 
-    let claim_id = Ulid::new();
+    let claim_id = env.new_id();
     let pending = SessionRecord::attaching(
         &agent,
         &options.harness,
@@ -759,6 +758,7 @@ pub fn reserve(env: &Env, options: ReserveOptions) -> Result<()> {
         kind.clone(),
         claim_id,
         env.now(),
+        env.new_id(),
     )
     .with_pending_window(options.window_secs)
     .with_adapter(options.adapter.clone());
@@ -980,7 +980,7 @@ fn bind_reservation(
 }
 
 pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
-    let agent = require_agent(options.agent.as_deref())?;
+    let agent = env.require_agent(options.agent.as_deref())?;
     if options.session.trim().is_empty() {
         bail!("--session must be the harness's session id");
     }
@@ -1062,7 +1062,7 @@ pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
     });
     let claim_id = match inherited {
         Some(id) => id,
-        None => Ulid::new(),
+        None => env.new_id(),
     };
 
     // 1. Reserve. Uniqueness is decided under the sessions-file lock: no
@@ -1075,6 +1075,7 @@ pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
         kind.clone(),
         claim_id,
         env.now(),
+        env.new_id(),
     );
     if let Some(old) = replace {
         pending = pending.replacing(old);
@@ -1570,7 +1571,7 @@ pub fn list(
     agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let filter = name.or_else(|| resolve_agent(agent)).filter(|_| !all);
+    let filter = name.or_else(|| env.resolve_agent(agent)).filter(|_| !all);
     let (state, issues) = load_state_reporting(env)?;
     if !issues.is_empty() {
         eprintln!(
@@ -2208,7 +2209,7 @@ mod tests {
     fn a_push_adapter_is_pointed_at_the_env_data_dir() {
         let temp = tempfile::TempDir::new().unwrap();
         let env = Env::new(Clock::System, temp.path().join("data"));
-        let msg = Message::new("alice", "general", "hi", env.now());
+        let msg = Message::new("alice", "general", "hi", env.now(), ulid::Ulid::new());
         let command = push_command(
             &env,
             &["true".to_string()],

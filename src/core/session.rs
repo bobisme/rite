@@ -204,10 +204,11 @@ impl SessionRecord {
         kind: SessionKind,
         claim_id: Ulid,
         now: DateTime<Utc>,
+        attachment_id: Ulid,
     ) -> Self {
         Self {
             ts: now,
-            attachment_id: Ulid::new(),
+            attachment_id,
             agent: agent.into(),
             harness: harness.into(),
             session: session.into(),
@@ -290,10 +291,11 @@ impl SessionRecord {
         kind: SessionKind,
         claim_id: Option<Ulid>,
         now: DateTime<Utc>,
+        attachment_id: Ulid,
     ) -> Self {
         Self {
             ts: now,
-            attachment_id: Ulid::new(),
+            attachment_id,
             agent: agent.into(),
             harness: harness.into(),
             session: session.into(),
@@ -631,6 +633,7 @@ mod tests {
             SessionKind::Push,
             None,
             Utc::now(),
+            ulid::Ulid::new(),
         );
         let json = serde_json::to_string(&r).unwrap();
         let back: SessionRecord = serde_json::from_str(&json).unwrap();
@@ -658,9 +661,24 @@ mod tests {
 
     #[test]
     fn fold_keeps_latest_per_attachment_in_first_seen_order() {
-        let a = SessionRecord::attached("a", "codex", "s-a", SessionKind::Push, None, Utc::now());
-        let b =
-            SessionRecord::attached("b", "claude", "s-b", SessionKind::Stream, None, Utc::now());
+        let a = SessionRecord::attached(
+            "a",
+            "codex",
+            "s-a",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
+        let b = SessionRecord::attached(
+            "b",
+            "claude",
+            "s-b",
+            SessionKind::Stream,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let a_done = a.detached(None, Utc::now());
         let state = fold(&[a.clone(), b.clone(), a_done]);
         assert_eq!(state.len(), 2);
@@ -682,6 +700,7 @@ mod tests {
             SessionKind::Push,
             Ulid::new(),
             Utc::now(),
+            ulid::Ulid::new(),
         );
         let now = Utc::now();
         assert!(p.is_pending() && p.is_reserved(now) && !p.is_attached() && !p.is_abandoned(now));
@@ -702,7 +721,15 @@ mod tests {
     /// `is_reserved` treats as "may still be live" — see its docs.
     #[test]
     fn an_unknown_latest_event_reserves_the_identity_within_its_window() {
-        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
+        let a = SessionRecord::attached(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let now = Utc::now();
         let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS - 5);
         let json = format!(
@@ -728,7 +755,15 @@ mod tests {
     /// makes this test fail.
     #[test]
     fn an_unknown_latest_event_stops_reserving_after_its_window() {
-        let a = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
+        let a = SessionRecord::attached(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let now = Utc::now();
         let ts = now - chrono::Duration::seconds(UNKNOWN_EVENT_WINDOW_SECS + 5);
         let json = format!(
@@ -750,19 +785,49 @@ mod tests {
     #[test]
     fn push_command_resolves_names_on_the_sending_host() {
         let none = AdapterTable::new();
-        let codex = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now());
+        let codex = SessionRecord::attached(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert_eq!(codex.push_command(&none).unwrap()[0], "codex");
-        let named = SessionRecord::attached("a", "codex", "s", SessionKind::Push, None, Utc::now())
-            .with_adapter(Some("mine".into()));
+        let named = SessionRecord::attached(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_adapter(Some("mine".into()));
         assert!(named.push_command(&none).is_none(), "unknown on this host");
         let mut table = AdapterTable::new();
         table.insert("mine".into(), vec!["my-push".into(), "{rendered}".into()]);
         assert_eq!(named.push_command(&table).unwrap()[0], "my-push");
-        let unknown =
-            SessionRecord::attached("a", "tmux", "s", SessionKind::Push, None, Utc::now());
+        let unknown = SessionRecord::attached(
+            "a",
+            "tmux",
+            "s",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert!(unknown.push_command(&none).is_none());
-        let stream =
-            SessionRecord::attached("a", "codex", "s", SessionKind::Stream, None, Utc::now());
+        let stream = SessionRecord::attached(
+            "a",
+            "codex",
+            "s",
+            SessionKind::Stream,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert!(stream.push_command(&table).is_none());
         let json = serde_json::to_string(&named).unwrap();
         assert!(!json.contains("my-push"), "records never carry a command");
@@ -784,7 +849,15 @@ mod tests {
         // arriving with an empty `session` either (a mangled adapter, a
         // future field default). The guard in `reserved_for_session` and
         // `active_for_session` must hold regardless.
-        let r = SessionRecord::attached("a", "codex", "", SessionKind::Push, None, Utc::now());
+        let r = SessionRecord::attached(
+            "a",
+            "codex",
+            "",
+            SessionKind::Push,
+            None,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let state = fold(&[r]);
         assert!(reserved_for_session(&state, "", Utc::now()).is_none());
         assert!(active_for_session(&state, "").is_none());

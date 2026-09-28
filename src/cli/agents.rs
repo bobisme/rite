@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::OutputFormat;
 use crate::core::message::read_messages;
-use crate::core::project::channels_dir;
+use crate::env::Env;
 
 #[derive(Debug, Serialize)]
 pub struct AgentInfo {
@@ -38,25 +38,24 @@ pub struct AgentsOutput {
 }
 
 /// List agents derived from message history.
-pub fn run(format: OutputFormat, _active_only: bool) -> Result<()> {
-    let agent_stats = get_agent_stats();
-    let now = Utc::now();
-    let mut sessions: HashMap<String, AgentSession> =
-        super::sessions::live_sessions(&crate::env::Env::from_process())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| {
-                (
-                    s.agent.to_lowercase(),
-                    AgentSession {
-                        harness: s.harness,
-                        kind: s.kind,
-                        session: s.session,
-                        occupancy: s.occupancy,
-                    },
-                )
-            })
-            .collect();
+pub fn run(env: &Env, format: OutputFormat, _active_only: bool) -> Result<()> {
+    let agent_stats = get_agent_stats(env);
+    let now = env.now();
+    let mut sessions: HashMap<String, AgentSession> = super::sessions::live_sessions(env)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            (
+                s.agent.to_lowercase(),
+                AgentSession {
+                    harness: s.harness,
+                    kind: s.kind,
+                    session: s.session,
+                    occupancy: s.occupancy,
+                },
+            )
+        })
+        .collect();
 
     let mut agent_infos: Vec<AgentInfo> = agent_stats
         .into_iter()
@@ -94,7 +93,7 @@ pub fn run(format: OutputFormat, _active_only: bool) -> Result<()> {
             println!("{}", "Agents (from message history):".bold());
 
             for info in &output.agents {
-                let last_seen_str = format_time_ago(info.last_seen);
+                let last_seen_str = format_time_ago(info.last_seen, now);
 
                 let indicator = if info.active {
                     "●".green()
@@ -119,7 +118,7 @@ pub fn run(format: OutputFormat, _active_only: bool) -> Result<()> {
         }
         OutputFormat::Text => {
             for info in &output.agents {
-                let last_seen_str = format_time_ago(info.last_seen);
+                let last_seen_str = format_time_ago(info.last_seen, now);
                 let status = if info.active { "online" } else { "afk" };
 
                 // Simple format: agent-name  status  N messages  last-seen
@@ -135,10 +134,10 @@ pub fn run(format: OutputFormat, _active_only: bool) -> Result<()> {
 }
 
 /// Scan all channels and collect agent statistics.
-fn get_agent_stats() -> HashMap<String, (DateTime<Utc>, usize)> {
+fn get_agent_stats(env: &Env) -> HashMap<String, (DateTime<Utc>, usize)> {
     let mut stats: HashMap<String, (DateTime<Utc>, usize)> = HashMap::new();
 
-    let channels = channels_dir();
+    let channels = env.paths.channels_dir();
     if !channels.exists() {
         return stats;
     }
@@ -163,8 +162,7 @@ fn get_agent_stats() -> HashMap<String, (DateTime<Utc>, usize)> {
     stats
 }
 
-fn format_time_ago(ts: DateTime<Utc>) -> String {
-    let now = Utc::now();
+fn format_time_ago(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(ts);
 
     if duration.num_seconds() < 60 {
@@ -182,55 +180,37 @@ fn format_time_ago(ts: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use crate::cli::send;
-    use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
-    struct TestEnv {
-        _dir: TempDir,
-    }
-
-    impl TestEnv {
-        fn new() -> Self {
-            let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
-        }
+    fn temp_env() -> (TempDir, Env) {
+        let dir = TempDir::new().unwrap();
+        let env = Env::new(Clock::System, dir.path());
+        env.paths.ensure_data_dir().unwrap();
+        (dir, env)
     }
 
     #[test]
-    #[serial]
     fn test_list_agents() {
-        let _env = TestEnv::new();
+        let (_dir, env) = temp_env();
 
         // Send a message to create an agent in history
         send::run_simple(
+            &env,
             "test-agents-channel".to_string(),
             "test message".to_string(),
             Some("test-agent-1"),
         )
         .unwrap();
 
-        run(OutputFormat::Pretty, false).unwrap();
+        assert!(get_agent_stats(&env).contains_key("test-agent-1"));
+        run(&env, OutputFormat::Pretty, false).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_list_agents_json() {
-        let _env = TestEnv::new();
+        let (_dir, env) = temp_env();
 
-        run(OutputFormat::Json, false).unwrap();
+        run(&env, OutputFormat::Json, false).unwrap();
     }
 }

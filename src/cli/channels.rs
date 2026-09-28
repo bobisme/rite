@@ -9,9 +9,8 @@ use tracing::warn;
 use super::OutputFormat;
 use super::output::{CommandOutput, emit};
 use crate::core::channel::{dm_agents, is_dm_channel};
-use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_last_n_messages, read_messages};
-use crate::core::project::{channel_path, channels_dir, index_path, state_path};
+use crate::env::Env;
 use crate::storage::jsonl::count_records;
 use crate::storage::state::ProjectState;
 
@@ -36,16 +35,18 @@ pub struct ChannelsOutput {
 /// If `mine_only` is true, only show channels where the agent has participated.
 /// If `show_all` is true, include closed channels.
 pub fn list(
+    env: &Env,
     format: OutputFormat,
     mine_only: bool,
     show_all: bool,
     agent: Option<&str>,
 ) -> Result<()> {
-    let current_agent = resolve_agent(agent);
-    let channels_path = channels_dir();
+    let current_agent = env.resolve_agent(agent);
+    let now = env.now();
+    let channels_path = env.paths.channels_dir();
 
     // Load closed channels list from state
-    let state_file = ProjectState::new(state_path());
+    let state_file = ProjectState::new(env.paths.state_path());
     let state = state_file.load()?;
     let closed_channels = &state.closed_channels;
 
@@ -168,7 +169,7 @@ pub fn list(
             for info in &output.channels {
                 let time_ago = info
                     .last_activity
-                    .map(format_time_ago)
+                    .map(|ts| format_time_ago(ts, now))
                     .unwrap_or_else(|| "never".to_string());
 
                 let prefix = if info.is_dm { "" } else { "#" };
@@ -186,7 +187,7 @@ pub fn list(
             for info in &output.channels {
                 let time_ago = info
                     .last_activity
-                    .map(format_time_ago)
+                    .map(|ts| format_time_ago(ts, now))
                     .unwrap_or_else(|| "never".to_string());
 
                 let prefix = if info.is_dm { "" } else { "#" };
@@ -234,8 +235,7 @@ fn has_participated(path: &std::path::Path, agent: &str, channel_name: &str) -> 
     false
 }
 
-fn format_time_ago(ts: DateTime<Utc>) -> String {
-    let now = Utc::now();
+fn format_time_ago(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(ts);
 
     if duration.num_seconds() < 60 {
@@ -267,8 +267,8 @@ impl CommandOutput for ChannelToggleOutput {
     }
 }
 
-pub fn close(channel: &str, format: OutputFormat) -> Result<()> {
-    let state_file = ProjectState::new(state_path());
+pub fn close(env: &Env, channel: &str, format: OutputFormat) -> Result<()> {
+    let state_file = ProjectState::new(env.paths.state_path());
 
     // Check-and-set under one exclusive lock: a plain load()-then-save()
     // would let a concurrent state write (e.g. another close/reopen, or a
@@ -298,8 +298,8 @@ pub fn close(channel: &str, format: OutputFormat) -> Result<()> {
 }
 
 /// Reopen a closed channel.
-pub fn reopen(channel: &str, format: OutputFormat) -> Result<()> {
-    let state_file = ProjectState::new(state_path());
+pub fn reopen(env: &Env, channel: &str, format: OutputFormat) -> Result<()> {
+    let state_file = ProjectState::new(env.paths.state_path());
 
     // See `close` above for why this is a check-and-set inside `update`
     // rather than a separate load()/save() (bn-202k).
@@ -346,7 +346,7 @@ impl CommandOutput for ChannelDeleteOutput {
     }
 }
 
-pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
+pub fn delete(env: &Env, channel: &str, format: OutputFormat) -> Result<()> {
     use std::io::{self, Write};
 
     // Print admin warning
@@ -355,7 +355,7 @@ pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     eprintln!("It permanently deletes all channel data.\n");
 
     // Check if channel exists
-    let channel_file = channel_path(channel);
+    let channel_file = env.paths.channel_path(channel);
     if !channel_file.exists() {
         anyhow::bail!("Channel '{}' does not exist", channel);
     }
@@ -378,7 +378,7 @@ pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     // data-directory fence exclusive until every step is done, so no rite
     // process has a data file open (see storage::fence). Taken after the
     // prompt, never across it, and the file is checked again under it.
-    let _fence = crate::storage::fence::exclusive()?;
+    let _fence = crate::storage::fence::exclusive_in(env.paths.data_dir())?;
     if !channel_file.exists() {
         anyhow::bail!("Channel '{}' does not exist", channel);
     }
@@ -389,7 +389,7 @@ pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     // `update` for a single exclusive lock across the read-modify-write, not
     // a separate load()/save(), so a concurrent state write isn't lost
     // (bn-202k).
-    let state_file = ProjectState::new(state_path());
+    let state_file = ProjectState::new(env.paths.state_path());
     state_file.update(|state| {
         state.channel_offsets.remove(channel);
         state.last_seen.remove(channel);
@@ -399,10 +399,9 @@ pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     eprintln!("✓ Removed from state");
 
     // 2. Remove from per-agent state
-    use crate::core::project::data_dir;
     use crate::storage::agent_state::remove_channel_from_agent_states;
-    let updated_agents =
-        remove_channel_from_agent_states(&data_dir(), channel).with_context(|| {
+    let updated_agents = remove_channel_from_agent_states(env.paths.data_dir(), channel)
+        .with_context(|| {
             format!(
                 "Failed to remove channel '{}' from per-agent state",
                 channel
@@ -413,7 +412,7 @@ pub fn delete(channel: &str, format: OutputFormat) -> Result<()> {
     }
 
     // 3. Remove from FTS index
-    if remove_channel_from_index(&index_path(), channel)? {
+    if remove_channel_from_index(&env.paths.index_path(), channel)? {
         eprintln!("✓ Removed from search index");
     }
 
@@ -485,7 +484,7 @@ impl CommandOutput for ChannelRenameOutput {
     }
 }
 
-pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()> {
+pub fn rename(env: &Env, old_name: &str, new_name: &str, format: OutputFormat) -> Result<()> {
     use std::io::{self, Write};
 
     // Print admin warning
@@ -494,13 +493,13 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
     eprintln!("It renames a channel and updates all references.\n");
 
     // Check if old channel exists
-    let old_file = channel_path(old_name);
+    let old_file = env.paths.channel_path(old_name);
     if !old_file.exists() {
         anyhow::bail!("Channel '{}' does not exist", old_name);
     }
 
     // Check if new channel already exists
-    let new_file = channel_path(new_name);
+    let new_file = env.paths.channel_path(new_name);
     if new_file.exists() {
         anyhow::bail!("Channel '{}' already exists", new_name);
     }
@@ -527,7 +526,7 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
     // data-directory fence exclusive until every step is done, so no rite
     // process has a data file open (see storage::fence). Taken after the
     // prompt, never across it; the names are checked again under it.
-    let _fence = crate::storage::fence::exclusive()?;
+    let _fence = crate::storage::fence::exclusive_in(env.paths.data_dir())?;
     if !old_file.exists() {
         anyhow::bail!("Channel '{}' does not exist", old_name);
     }
@@ -541,7 +540,7 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
     // `update` for a single exclusive lock across the read-modify-write, not
     // a separate load()/save(), so a concurrent state write isn't lost
     // (bn-202k).
-    let state_file = ProjectState::new(state_path());
+    let state_file = ProjectState::new(env.paths.state_path());
     state_file.update(|state| {
         // Rename in channel_offsets
         if let Some(offset) = state.channel_offsets.remove(old_name) {
@@ -568,21 +567,20 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
     eprintln!("✓ Updated state");
 
     // 2. Update agent states
-    use crate::core::project::data_dir;
     use crate::storage::agent_state::rename_channel_in_agent_states;
-    let updated_agents = rename_channel_in_agent_states(&data_dir(), old_name, new_name)
+    let updated_agents = rename_channel_in_agent_states(env.paths.data_dir(), old_name, new_name)
         .with_context(|| {
-            format!(
-                "Failed to update agent states for channel rename: {} → {}",
-                old_name, new_name
-            )
-        })?;
+        format!(
+            "Failed to update agent states for channel rename: {} → {}",
+            old_name, new_name
+        )
+    })?;
     if updated_agents > 0 {
         eprintln!("✓ Updated {} agent state(s)", updated_agents);
     }
 
     // 3. Update FTS index
-    let index = index_path();
+    let index = env.paths.index_path();
     if index.exists() {
         use rusqlite::Connection;
         let conn = Connection::open(&index)?;
@@ -609,11 +607,7 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
     }
 
     // 4. Update hooks that reference this channel
-    let updated_hooks = super::hooks::rename_channel_in_hooks(
-        &crate::env::Env::from_process(),
-        old_name,
-        new_name,
-    )?;
+    let updated_hooks = super::hooks::rename_channel_in_hooks(env, old_name, new_name)?;
     if updated_hooks > 0 {
         eprintln!("✓ Updated {} hook(s)", updated_hooks);
     }
@@ -653,39 +647,29 @@ pub fn rename(old_name: &str, new_name: &str, format: OutputFormat) -> Result<()
 mod tests {
     use super::*;
     use crate::cli::send;
-    use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
     struct TestEnv {
         _dir: TempDir,
+        env: Env,
     }
 
     impl TestEnv {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
+            let env = Env::new(Clock::System, dir.path());
+            env.paths.ensure_data_dir().unwrap();
+            Self { _dir: dir, env }
         }
     }
 
     #[test]
-    #[serial]
     fn test_list_channels() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
         send::run_simple(
+            env,
             "test-backend".to_string(),
             "test".to_string(),
             Some("test-agent"),
@@ -693,22 +677,23 @@ mod tests {
         .unwrap();
 
         // Show all channels (default)
-        list(OutputFormat::Pretty, false, false, None).unwrap();
+        list(env, OutputFormat::Pretty, false, false, None).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_list_channels_json() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
 
-        list(OutputFormat::Json, false, false, None).unwrap();
+        list(env, OutputFormat::Json, false, false, None).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_list_with_mine_filter() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
         send::run_simple(
+            env,
             "@test-other".to_string(),
             "dm".to_string(),
             Some("test-agent"),
@@ -716,18 +701,19 @@ mod tests {
         .unwrap();
 
         // With --mine filter, should only show channels where agent participated
-        list(OutputFormat::Pretty, true, false, Some("test-agent")).unwrap();
+        list(env, OutputFormat::Pretty, true, false, Some("test-agent")).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_rename_updates_agent_states() {
         use crate::storage::agent_state::AgentStateManager;
 
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
 
         // Send a message to create a channel
         send::run_simple(
+            env,
             "old-channel".to_string(),
             "test message".to_string(),
             Some("test-agent"),
@@ -735,7 +721,7 @@ mod tests {
         .unwrap();
 
         // Set up agent state with references to old channel
-        let data_dir = crate::core::project::data_dir();
+        let data_dir = env.paths.data_dir().to_path_buf();
         let manager = AgentStateManager::new(&data_dir, "test-agent");
 
         // Add channel to agent state
@@ -788,33 +774,34 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_remove_channel_from_index_uses_fts_tables() {
         use crate::core::message::Message;
-        use crate::core::project::index_path;
         use crate::index::SearchIndex;
 
-        let _env = TestEnv::new();
-        let mut index = SearchIndex::open(&index_path()).unwrap();
+        let t = TestEnv::new();
+        let env = &t.env;
+        let mut index = SearchIndex::open(&env.paths.index_path()).unwrap();
         let messages = vec![
             Message::new(
                 "test-agent",
                 "delete-me",
                 "delete this indexed message",
                 Utc::now(),
+                ulid::Ulid::new(),
             ),
             Message::new(
                 "test-agent",
                 "keep-me",
                 "keep this indexed message",
                 Utc::now(),
+                ulid::Ulid::new(),
             ),
         ];
         index.index_messages(&messages).unwrap();
         index.set_sync_offset("delete-me", 123).unwrap();
         index.set_sync_offset("keep-me", 456).unwrap();
 
-        let removed = remove_channel_from_index(&index_path(), "delete-me").unwrap();
+        let removed = remove_channel_from_index(&env.paths.index_path(), "delete-me").unwrap();
         assert!(removed);
 
         let delete_results = index

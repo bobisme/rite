@@ -1,4 +1,4 @@
-//! The environment a command runs in: its clock and its paths.
+//! The environment a command runs in: its clock, id source, paths and identity.
 //!
 //! Decision code that used to call `Utc::now()` and re-read `RITE_DATA_DIR`
 //! on every path lookup takes an `&Env` instead. `main` builds the real one
@@ -7,15 +7,19 @@
 //! mutable state: two tests with two `Env`s run side by side without
 //! `#[serial]`, and a test that moves its clock moves nothing else.
 //!
-//! Not every command takes an `Env` yet. The claims, sessions and hooks
-//! paths do (with the post executor that drives hooks and pushes); the rest
-//! still use the free functions in [`crate::core::project`], which build the
-//! same [`Paths`] from the environment on each call.
+//! Not every command takes an `Env` yet. Those that do are listed in
+//! `cli::env_seam_guard`, which keeps them off the process environment;
+//! the rest (doctor, index, sync, wait, watch) still use the free functions
+//! in [`crate::core::project`] and [`crate::core::identity`], which build
+//! the same values from the environment on each call.
 
 use std::sync::{Arc, Mutex};
 
+use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use ulid::Ulid;
 
+pub use crate::core::identity::Identity;
 pub use crate::core::project::Paths;
 
 /// Where "now" comes from.
@@ -63,11 +67,61 @@ impl Clock {
     }
 }
 
-/// A command's clock and paths.
+/// Where fresh ids come from.
+///
+/// `core` never mints an id (see `core::no_ids_in_core`); like `now`, the
+/// shell draws one here and passes it down. That is what lets a simulation
+/// replay a seed and get the same bytes on disk twice.
+#[derive(Debug, Clone)]
+pub enum Ids {
+    /// `Ulid::new()`: the wall clock and the thread RNG.
+    System,
+    /// ULIDs whose time part is the `now` they are drawn at and whose
+    /// random part comes from a seeded SplitMix64. Clones share one stream,
+    /// so ids stay distinct across every clone of an `Env`.
+    Seeded(Arc<Mutex<u64>>),
+}
+
+impl Ids {
+    /// A deterministic id stream: the same seed and the same sequence of
+    /// `now`s give the same ids.
+    pub fn seeded(seed: u64) -> Self {
+        Ids::Seeded(Arc::new(Mutex::new(seed)))
+    }
+
+    /// A fresh id, drawn at `now`. The system source ignores `now` and
+    /// reads the wall clock, exactly as `Ulid::new()` always did.
+    pub fn next(&self, now: DateTime<Utc>) -> Ulid {
+        match self {
+            Ids::System => Ulid::new(),
+            Ids::Seeded(state) => {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                let hi = splitmix64(&mut state);
+                let lo = splitmix64(&mut state);
+                let random = ((u128::from(hi) << 64) | u128::from(lo)) & ((1u128 << 80) - 1);
+                Ulid::from_parts(now.timestamp_millis().max(0) as u64, random)
+            }
+        }
+    }
+}
+
+/// SplitMix64: tiny, seedable, and the same on every machine.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A command's clock, id source, paths and identity.
 #[derive(Debug, Clone)]
 pub struct Env {
     pub clock: Clock,
+    pub ids: Ids,
     pub paths: Paths,
+    /// `RITE_AGENT`/`AGENT`/`USER` as the process started with them.
+    pub identity: Identity,
 }
 
 impl Env {
@@ -76,21 +130,55 @@ impl Env {
     pub fn from_process() -> Self {
         Self {
             clock: Clock::System,
+            ids: Ids::System,
             paths: Paths::from_env(),
+            identity: Identity::from_process(),
         }
     }
 
-    /// An environment over `data_dir` with the given clock, for tests.
+    /// An environment over `data_dir` with the given clock, system ids and
+    /// no ambient identity (only `--agent` names anyone), for tests.
+    /// [`Env::with_ids`] and [`Env::with_identity`] fill in the rest.
     pub fn new(clock: Clock, data_dir: impl Into<std::path::PathBuf>) -> Self {
         Self {
             clock,
+            ids: Ids::System,
             paths: Paths::new(data_dir),
+            identity: Identity::default(),
         }
+    }
+
+    /// This environment with `identity` standing in for the process's
+    /// `RITE_AGENT`/`AGENT`/`USER`.
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// The acting agent: `explicit` (`--agent`), else the captured identity.
+    pub fn resolve_agent(&self, explicit: Option<&str>) -> Option<String> {
+        self.identity.resolve(explicit)
+    }
+
+    /// [`Env::resolve_agent`], or the "set RITE_AGENT" error.
+    pub fn require_agent(&self, explicit: Option<&str>) -> Result<String> {
+        self.identity.require(explicit)
+    }
+
+    /// This environment with `ids` as its id source.
+    pub fn with_ids(mut self, ids: Ids) -> Self {
+        self.ids = ids;
+        self
     }
 
     /// Shorthand for `self.clock.now()`.
     pub fn now(&self) -> DateTime<Utc> {
         self.clock.now()
+    }
+
+    /// A fresh id, drawn at this environment's `now`.
+    pub fn new_id(&self) -> Ulid {
+        self.ids.next(self.now())
     }
 }
 
@@ -109,6 +197,30 @@ mod tests {
         assert_eq!(clock.now(), start + Duration::seconds(90));
         handle.set(start);
         assert_eq!(clock.now(), start);
+    }
+
+    #[test]
+    fn seeded_ids_replay_and_stamp_the_given_instant() {
+        let at = Utc::now();
+        let a = Ids::seeded(7);
+        let b = Ids::seeded(7);
+        let first: Vec<Ulid> = (0..4).map(|_| a.next(at)).collect();
+        let again: Vec<Ulid> = (0..4).map(|_| b.next(at)).collect();
+        assert_eq!(first, again, "one seed, one stream");
+        let mut distinct = first.clone();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4, "a stream never repeats itself");
+        assert!(
+            first
+                .iter()
+                .all(|id| id.timestamp_ms() == at.timestamp_millis() as u64)
+        );
+        assert_ne!(Ids::seeded(8).next(at), first[0]);
+        // Clones share the stream.
+        let c = Ids::seeded(7);
+        let d = c.clone();
+        assert_eq!(d.next(at), first[0]);
+        assert_eq!(c.next(at), first[1]);
     }
 
     #[test]

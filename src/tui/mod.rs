@@ -14,7 +14,7 @@ use ratatui::prelude::*;
 use std::io;
 
 /// Run the TUI application.
-pub fn run(initial_channel: Option<String>) -> Result<()> {
+pub fn run(env: &crate::env::Env, initial_channel: Option<String>) -> Result<()> {
     // Strip # prefix from channel if present (common user pattern)
     let initial_channel = initial_channel.map(|ch| ch.strip_prefix('#').unwrap_or(&ch).to_string());
 
@@ -26,7 +26,7 @@ pub fn run(initial_channel: Option<String>) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     // Create app
-    let mut app = App::new(initial_channel)?;
+    let mut app = App::new(env.clone(), initial_channel)?;
 
     // Run main loop
     let result = app.run(&mut terminal);

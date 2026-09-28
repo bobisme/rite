@@ -16,57 +16,80 @@ use std::io::IsTerminal;
 /// Environment variable name for agent identity.
 pub const AGENT_ENV_VAR: &str = "RITE_AGENT";
 
-/// Resolve the current agent identity.
+/// The identity-bearing part of the process environment, captured once.
 ///
-/// Checks in order:
-/// 1. Explicit agent name (from --agent flag)
-/// 2. RITE_AGENT environment variable
-/// 3. AGENT environment variable (generic fallback)
-/// 4. USER environment variable (only when stdout is a TTY)
+/// `main` captures it with [`Identity::from_process`] into the `Env`; a test
+/// builds one directly ([`Identity::named`], [`Identity::default`] for none)
+/// instead of setting `RITE_AGENT` on the whole process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    /// `RITE_AGENT`, if set and non-empty.
+    pub rite_agent: Option<String>,
+    /// `AGENT`, if set and non-empty.
+    pub agent: Option<String>,
+    /// `USER`, if set and non-empty, and only when stdout is a TTY.
+    pub tty_user: Option<String>,
+}
+
+impl Identity {
+    /// Read `RITE_AGENT`, `AGENT`, and (on a TTY) `USER` from the process.
+    pub fn from_process() -> Self {
+        let var = |key: &str| env::var(key).ok().filter(|v| !v.is_empty());
+        Self {
+            rite_agent: var(AGENT_ENV_VAR),
+            agent: var("AGENT"),
+            tty_user: if std::io::stdout().is_terminal() {
+                var("USER")
+            } else {
+                None
+            },
+        }
+    }
+
+    /// An identity whose `RITE_AGENT` is `name`.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            rite_agent: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Resolve the agent: the explicit name (from `--agent`), else
+    /// `RITE_AGENT`, else `AGENT`, else `USER` on a TTY. `None` if no
+    /// identity is configured.
+    pub fn resolve(&self, explicit: Option<&str>) -> Option<String> {
+        explicit
+            .map(str::to_string)
+            .or_else(|| self.rite_agent.clone())
+            .or_else(|| self.agent.clone())
+            .or_else(|| self.tty_user.clone())
+    }
+
+    /// [`Identity::resolve`], or an error that says how to set one.
+    pub fn require(&self, explicit: Option<&str>) -> Result<String> {
+        self.resolve(explicit).ok_or_else(|| {
+            anyhow!(
+                "RITE_AGENT environment variable not set.\n\n\
+                 Set your identity:\n  \
+                 export RITE_AGENT=$(rite generate-name)\n\n\
+                 Or choose your own name (kebab-case preferred):\n  \
+                 export RITE_AGENT=my-agent-name"
+            )
+        })
+    }
+}
+
+/// Resolve the current agent identity from the process environment.
 ///
-/// Returns None if no identity is configured.
+/// For commands that do not take an `Env` yet; the rest ask
+/// `env.identity`. See [`Identity::resolve`] for the order.
 pub fn resolve_agent(explicit: Option<&str>) -> Option<String> {
-    // 1. Explicit flag takes precedence
-    if let Some(name) = explicit {
-        return Some(name.to_string());
-    }
-
-    // 2. RITE_AGENT environment variable
-    if let Ok(name) = env::var(AGENT_ENV_VAR)
-        && !name.is_empty()
-    {
-        return Some(name);
-    }
-
-    // 3. AGENT environment variable (generic fallback)
-    if let Ok(name) = env::var("AGENT")
-        && !name.is_empty()
-    {
-        return Some(name);
-    }
-
-    // 4. USER env var — only in interactive TTY sessions (human convenience)
-    if std::io::stdout().is_terminal()
-        && let Ok(name) = env::var("USER")
-        && !name.is_empty()
-    {
-        return Some(name);
-    }
-
-    None
+    Identity::from_process().resolve(explicit)
 }
 
 /// Require an agent identity, returning an error with helpful message if not set.
 pub fn require_agent(explicit: Option<&str>) -> Result<String> {
-    resolve_agent(explicit).ok_or_else(|| {
-        anyhow!(
-            "RITE_AGENT environment variable not set.\n\n\
-             Set your identity:\n  \
-             export RITE_AGENT=$(rite generate-name)\n\n\
-             Or choose your own name (kebab-case preferred):\n  \
-             export RITE_AGENT=my-agent-name"
-        )
-    })
+    Identity::from_process().require(explicit)
 }
 
 /// Check if an agent identity is available.
@@ -85,102 +108,85 @@ mod tests {
     use serial_test::serial;
     use std::env;
 
+    fn ident(rite: Option<&str>, agent: Option<&str>, user: Option<&str>) -> Identity {
+        Identity {
+            rite_agent: rite.map(str::to_string),
+            agent: agent.map(str::to_string),
+            tty_user: user.map(str::to_string),
+        }
+    }
+
     #[test]
-    #[serial]
     fn test_explicit_takes_precedence() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::set_var(AGENT_ENV_VAR, "env-agent");
-        }
-
-        // Explicit should win
-        let result = resolve_agent(Some("explicit-agent"));
-        assert_eq!(result, Some("explicit-agent".to_string()));
-
-        // Clean up
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-        }
+        let id = ident(Some("env-agent"), Some("generic"), Some("user"));
+        assert_eq!(
+            id.resolve(Some("explicit-agent")),
+            Some("explicit-agent".to_string())
+        );
     }
 
     #[test]
-    #[serial]
     fn test_env_var_used_when_no_explicit() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::set_var(AGENT_ENV_VAR, "env-agent");
-        }
-
-        let result = resolve_agent(None);
-        assert_eq!(result, Some("env-agent".to_string()));
-
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-        }
+        assert_eq!(
+            Identity::named("env-agent").resolve(None),
+            Some("env-agent".to_string())
+        );
     }
 
     #[test]
-    #[serial]
     fn test_agent_env_fallback() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::set_var("AGENT", "generic-agent");
-        }
-
-        let result = resolve_agent(None);
-        assert_eq!(result, Some("generic-agent".to_string()));
-
-        unsafe {
-            env::remove_var("AGENT");
-        }
+        let id = ident(None, Some("generic-agent"), Some("user"));
+        assert_eq!(id.resolve(None), Some("generic-agent".to_string()));
     }
 
     #[test]
-    #[serial]
     fn test_rite_agent_takes_precedence_over_agent() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::set_var(AGENT_ENV_VAR, "rite-agent");
-            env::set_var("AGENT", "generic-agent");
-        }
-
-        let result = resolve_agent(None);
-        assert_eq!(result, Some("rite-agent".to_string()));
-
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::remove_var("AGENT");
-        }
+        let id = ident(Some("rite-agent"), Some("generic-agent"), None);
+        assert_eq!(id.resolve(None), Some("rite-agent".to_string()));
     }
 
     #[test]
-    #[serial]
+    fn a_tty_user_is_the_last_resort() {
+        assert_eq!(
+            ident(None, None, Some("human")).resolve(None),
+            Some("human".to_string())
+        );
+    }
+
+    #[test]
     fn test_no_identity() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::remove_var("AGENT");
-        }
-
-        let result = resolve_agent(None);
-        assert!(result.is_none());
+        assert!(Identity::default().resolve(None).is_none());
     }
 
     #[test]
-    #[serial]
     fn test_require_agent_error() {
-        // SAFETY: Test isolation
-        unsafe {
-            env::remove_var(AGENT_ENV_VAR);
-            env::remove_var("AGENT");
-        }
-
-        let result = require_agent(None);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
+        let err = Identity::default().require(None).unwrap_err().to_string();
         assert!(err.contains("RITE_AGENT"));
         assert!(err.contains("generate-name"));
+    }
+
+    /// The capture reads the variables the process was started with, and an
+    /// empty one counts as unset. This one genuinely tests the process
+    /// environment, so it stays serial.
+    #[test]
+    #[serial]
+    fn from_process_reads_rite_agent_then_agent_and_skips_empty_values() {
+        // SAFETY: serial; restored below.
+        unsafe {
+            env::set_var(AGENT_ENV_VAR, "");
+            env::set_var("AGENT", "generic-agent");
+        }
+        let captured = Identity::from_process();
+        assert_eq!(captured.rite_agent, None);
+        assert_eq!(resolve_agent(None), Some("generic-agent".to_string()));
+        unsafe {
+            env::set_var(AGENT_ENV_VAR, "rite-agent");
+        }
+        assert_eq!(require_agent(None).unwrap(), "rite-agent");
+        unsafe {
+            env::remove_var(AGENT_ENV_VAR);
+            env::remove_var("AGENT");
+        }
     }
 
     #[test]

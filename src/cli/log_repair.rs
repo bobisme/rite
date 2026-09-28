@@ -29,7 +29,7 @@
 //!   directories.
 
 use anyhow::{Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -41,9 +41,9 @@ use super::output::{CommandError, ErrorKind};
 use crate::core::claim::FileClaim;
 use crate::core::hook::{Hook, HookFiring, QueuedTrigger};
 use crate::core::message::Message;
-use crate::core::project::data_dir;
 use crate::core::session::SessionRecord;
 use crate::core::status::AgentStatusEntry;
+use crate::env::Env;
 use crate::storage::quarantine::{DamagedLine, LineClass, RepairOutcome, find_damaged, repair_log};
 
 /// The record type a log holds.
@@ -142,28 +142,33 @@ pub fn find(log: &Log) -> Result<Vec<DamagedLine>> {
     }
 }
 
-fn repair_as<T: DeserializeOwned>(data_dir: &Path, log: &Log) -> Result<RepairOutcome> {
+fn repair_as<T: DeserializeOwned>(
+    data_dir: &Path,
+    log: &Log,
+    now: DateTime<Utc>,
+) -> Result<RepairOutcome> {
     repair_log::<T>(
         data_dir,
         &log.path,
         &quarantine_path(data_dir, &log.name),
         &log.name,
         log.kind.key_fields(),
-        Utc::now(),
+        now,
     )
 }
 
 /// Quarantine one log's removable damaged lines. Takes the data-directory
-/// fence exclusive and re-reads the log under it.
-pub fn repair(data_dir: &Path, log: &Log) -> Result<RepairOutcome> {
+/// fence exclusive and re-reads the log under it. `now` stamps the
+/// quarantine records.
+pub fn repair(data_dir: &Path, log: &Log, now: DateTime<Utc>) -> Result<RepairOutcome> {
     match log.kind {
-        LogKind::Channel => repair_as::<Message>(data_dir, log),
-        LogKind::Claims => repair_as::<FileClaim>(data_dir, log),
-        LogKind::Statuses => repair_as::<AgentStatusEntry>(data_dir, log),
-        LogKind::Hooks => repair_as::<Hook>(data_dir, log),
-        LogKind::HookQueue => repair_as::<QueuedTrigger>(data_dir, log),
-        LogKind::HooksAudit => repair_as::<HookFiring>(data_dir, log),
-        LogKind::Sessions => repair_as::<SessionRecord>(data_dir, log),
+        LogKind::Channel => repair_as::<Message>(data_dir, log, now),
+        LogKind::Claims => repair_as::<FileClaim>(data_dir, log, now),
+        LogKind::Statuses => repair_as::<AgentStatusEntry>(data_dir, log, now),
+        LogKind::Hooks => repair_as::<Hook>(data_dir, log, now),
+        LogKind::HookQueue => repair_as::<QueuedTrigger>(data_dir, log, now),
+        LogKind::HooksAudit => repair_as::<HookFiring>(data_dir, log, now),
+        LogKind::Sessions => repair_as::<SessionRecord>(data_dir, log, now),
     }
 }
 
@@ -258,8 +263,8 @@ struct RepairReport {
 ///
 /// Dry run unless `apply`. Exits 1 when any damaged line was refused, so a
 /// script can tell a log that is still damaged from one that is clean.
-pub fn run(format: OutputFormat, apply: bool, only: &[String]) -> Result<()> {
-    let data_dir = data_dir();
+pub fn run(env: &Env, format: OutputFormat, apply: bool, only: &[String]) -> Result<()> {
+    let data_dir = env.paths.data_dir().to_path_buf();
     let mut targets = logs(&data_dir);
     if !only.is_empty() {
         for wanted in only {
@@ -286,7 +291,7 @@ pub fn run(format: OutputFormat, apply: bool, only: &[String]) -> Result<()> {
 
     for log in &targets {
         let damaged = if apply {
-            let outcome = repair(&data_dir, log)?;
+            let outcome = repair(&data_dir, log, env.now())?;
             if !outcome.quarantined.is_empty() {
                 rewritten.push(log.name.clone());
             }

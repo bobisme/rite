@@ -1081,8 +1081,13 @@ mod tests {
         fs::create_dir_all(&channels).unwrap();
         let channel = channels.join("general.jsonl");
 
-        let good =
-            crate::core::message::Message::new("agent", "general", "hello", chrono::Utc::now());
+        let good = crate::core::message::Message::new(
+            "agent",
+            "general",
+            "hello",
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
         crate::storage::jsonl::append_record(&channel, &good).unwrap();
         {
             let mut file = fs::OpenOptions::new().append(true).open(&channel).unwrap();
@@ -1156,11 +1161,21 @@ mod tests {
         fs::create_dir_all(&channels).unwrap();
         let channel = channels.join("general.jsonl");
 
-        let question =
-            crate::core::message::Message::new("alice", "general", "question", chrono::Utc::now());
-        let answer =
-            crate::core::message::Message::new("bob", "general", "answer", chrono::Utc::now())
-                .with_reply_to(question.id);
+        let question = crate::core::message::Message::new(
+            "alice",
+            "general",
+            "question",
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        );
+        let answer = crate::core::message::Message::new(
+            "bob",
+            "general",
+            "answer",
+            chrono::Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_reply_to(question.id);
         crate::storage::jsonl::append_record(&channel, &question).unwrap();
         crate::storage::jsonl::append_record(&channel, &answer).unwrap();
         {

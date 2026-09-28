@@ -172,20 +172,20 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         // so agents never have to remember to set or clear anything.
         // Best-effort — a heartbeat write failure must not block the actual
         // command.
-        if let Some(agent) = rite::core::identity::resolve_agent(cli.agent.as_deref()) {
+        if let Some(agent) = env.resolve_agent(cli.agent.as_deref()) {
             let _ = rite::core::presence::record_heartbeat(&env.paths, &agent, env.now());
         }
     }
 
     match cli.command {
-        Commands::Init => cli::init::run(format),
+        Commands::Init => cli::init::run(env, format),
 
         Commands::Doctor { repair: false, .. } => cli::doctor::run(format),
         Commands::Doctor {
             repair: true,
             yes,
             logs,
-        } => cli::log_repair::run(format, yes, &logs),
+        } => cli::log_repair::run(env, format, yes, &logs),
 
         Commands::GenerateName => cli::names::run(format),
 
@@ -193,7 +193,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
 
         Commands::Whoami {
             suggest_project_suffix,
-        } => cli::whoami::run(format, cli.agent.as_deref(), suggest_project_suffix),
+        } => cli::whoami::run(env, format, cli.agent.as_deref(), suggest_project_suffix),
 
         Commands::Send {
             target,
@@ -206,6 +206,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             id,
             format: local_format,
         } => cli::send::run(
+            env,
             cli::send::SendOptions {
                 target,
                 message,
@@ -241,29 +242,32 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             show_offset,
             show_system,
             format: local_format,
-        } => cli::history::run(cli::history::HistoryOptions {
-            channel: channel.or(channel_named),
-            count,
-            follow,
-            timeout,
-            follow_count,
-            since,
-            before,
-            from,
-            labels,
-            after_offset,
-            after_id,
-            thread,
-            show_offset,
-            show_system,
-            // Use local format if provided, otherwise default to Text for history
-            format: if cli.json {
-                OutputFormat::Json
-            } else {
-                local_format.unwrap_or(format)
+        } => cli::history::run(
+            env,
+            cli::history::HistoryOptions {
+                channel: channel.or(channel_named),
+                count,
+                follow,
+                timeout,
+                follow_count,
+                since,
+                before,
+                from,
+                labels,
+                after_offset,
+                after_id,
+                thread,
+                show_offset,
+                show_system,
+                // Use local format if provided, otherwise default to Text for history
+                format: if cli.json {
+                    OutputFormat::Json
+                } else {
+                    local_format.unwrap_or(format)
+                },
+                agent: cli.agent.clone(),
             },
-            agent: cli.agent.clone(),
-        }),
+        ),
 
         Commands::Watch { channel, all } => cli::watch::run(channel, all, format),
 
@@ -275,31 +279,34 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 all: false,
             }) {
                 ChannelsCommands::List { mine, all } => {
-                    cli::channels::list(format, *mine, *all, cli.agent.as_deref())
+                    cli::channels::list(env, format, *mine, *all, cli.agent.as_deref())
                 }
-                ChannelsCommands::Close { channel } => cli::channels::close(channel, format),
-                ChannelsCommands::Reopen { channel } => cli::channels::reopen(channel, format),
-                ChannelsCommands::Delete { channel } => cli::channels::delete(channel, format),
+                ChannelsCommands::Close { channel } => cli::channels::close(env, channel, format),
+                ChannelsCommands::Reopen { channel } => cli::channels::reopen(env, channel, format),
+                ChannelsCommands::Delete { channel } => cli::channels::delete(env, channel, format),
                 ChannelsCommands::Rename { old_name, new_name } => {
-                    cli::channels::rename(old_name, new_name, format)
+                    cli::channels::rename(env, old_name, new_name, format)
                 }
             }
         }
 
-        Commands::Agents { active } => cli::agents::run(format, active),
+        Commands::Agents { active } => cli::agents::run(env, format, active),
 
         Commands::Search {
             query,
             channel,
             count,
             from,
-        } => cli::search::run(cli::search::SearchOptions {
-            query,
-            channel,
-            count,
-            from,
-            format,
-        }),
+        } => cli::search::run(
+            env,
+            cli::search::SearchOptions {
+                query,
+                channel,
+                count,
+                from,
+                format,
+            },
+        ),
 
         Commands::Claims { command } => {
             use cli::ClaimsCommands;
@@ -350,13 +357,14 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             }
         }
 
-        Commands::Ui { channel } => cli::ui::run(channel),
+        Commands::Ui { channel } => cli::ui::run(env, channel),
 
         Commands::MarkRead {
             channel,
             offset,
             last_id,
         } => cli::mark_read::run(
+            env,
             cli::mark_read::MarkReadOptions {
                 channel,
                 offset,
@@ -376,6 +384,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             count_only,
             format: local_format,
         } => cli::inbox::run(
+            env,
             cli::inbox::InboxOptions {
                 channels,
                 count,
@@ -403,6 +412,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                     timeout,
                     count,
                 } => cli::mentions::follow(
+                    env,
                     cli::mentions::FollowOptions {
                         // DMs stream by default; --no-dms opts out.
                         include_dms: !no_dms,
@@ -416,7 +426,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             }
         }
 
-        Commands::Status => cli::status::run(format, cli.agent.as_deref()),
+        Commands::Status => cli::status::run(env, format, cli.agent.as_deref()),
 
         Commands::Wait {
             mentions,
@@ -451,13 +461,13 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             use cli::SubscriptionsCommands;
             match command {
                 SubscriptionsCommands::Add { channel } => {
-                    cli::subscribe::subscribe(channel, cli.agent.as_deref(), format)
+                    cli::subscribe::subscribe(env, channel, cli.agent.as_deref(), format)
                 }
                 SubscriptionsCommands::Remove { channel } => {
-                    cli::subscribe::unsubscribe(channel, cli.agent.as_deref(), format)
+                    cli::subscribe::unsubscribe(env, channel, cli.agent.as_deref(), format)
                 }
                 SubscriptionsCommands::List => {
-                    cli::subscribe::list_subscriptions(cli.agent.as_deref(), format)
+                    cli::subscribe::list_subscriptions(env, cli.agent.as_deref(), format)
                 }
             }
         }
@@ -567,12 +577,15 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             labels,
             renew,
             no_attach,
-        } => cli::channel::run(cli::channel::ChannelOptions {
-            labels,
-            renew_secs: cli::statuses::parse_ttl(&renew)?,
-            no_attach,
-            agent: cli.agent,
-        }),
+        } => cli::channel::run(
+            env,
+            cli::channel::ChannelOptions {
+                labels,
+                renew_secs: cli::statuses::parse_ttl(&renew)?,
+                no_attach,
+                agent: cli.agent,
+            },
+        ),
 
         Commands::Sessions { command } => {
             use cli::SessionsCommands;
@@ -634,15 +647,15 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             use cli::StatusesCommands;
             match command {
                 StatusesCommands::Set { message, ttl } => {
-                    cli::statuses::set(&message, &ttl, cli.agent.as_deref(), format)
+                    cli::statuses::set(env, &message, &ttl, cli.agent.as_deref(), format)
                 }
-                StatusesCommands::Clear => cli::statuses::clear(cli.agent.as_deref(), format),
-                StatusesCommands::List => cli::statuses::list(format, cli.agent.as_deref()),
-                StatusesCommands::Compact => cli::statuses::compact(format),
+                StatusesCommands::Clear => cli::statuses::clear(env, cli.agent.as_deref(), format),
+                StatusesCommands::List => cli::statuses::list(env, format, cli.agent.as_deref()),
+                StatusesCommands::Compact => cli::statuses::compact(env, format),
             }
         }
 
-        Commands::Telegram => cli::telegram::run(),
+        Commands::Telegram => cli::telegram::run(env),
 
         Commands::PostEffects {
             channel,
@@ -653,9 +666,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Messages { command } => {
             use cli::MessagesCommands;
             match command {
-                MessagesCommands::Get { id } => cli::messages::get(&id, format),
+                MessagesCommands::Get { id } => cli::messages::get(env, &id, format),
                 MessagesCommands::Delete { id, yes } => {
-                    cli::messages::delete(&id, yes, cli.agent.as_deref(), format)
+                    cli::messages::delete(env, &id, yes, cli.agent.as_deref(), format)
                 }
             }
         }
@@ -670,7 +683,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 Some(SyncCommands::Log { count }) => cli::sync::log(*count, format),
                 Some(SyncCommands::Check) => cli::sync::check(format),
                 Some(SyncCommands::Commit { message }) => {
-                    cli::sync::commit(message.clone(), format)
+                    cli::sync::commit(env, message.clone(), format)
                 }
                 None => {
                     // Default: push

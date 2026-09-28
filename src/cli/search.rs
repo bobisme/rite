@@ -25,7 +25,7 @@ pub struct SearchOutput {
 }
 
 /// Full-text search messages.
-pub fn run(mut options: SearchOptions) -> Result<()> {
+pub fn run(env: &crate::env::Env, mut options: SearchOptions) -> Result<()> {
     // Strip # prefix from channel if present (common user pattern)
     if let Some(ref ch) = options.channel {
         options.channel = Some(ch.strip_prefix('#').unwrap_or(ch).to_string());
@@ -89,7 +89,7 @@ pub fn run(mut options: SearchOptions) -> Result<()> {
             println!();
 
             for result in &results {
-                print_result(result);
+                print_result(result, env.now());
             }
         }
         OutputFormat::Text => {
@@ -105,9 +105,10 @@ pub fn run(mut options: SearchOptions) -> Result<()> {
     Ok(())
 }
 
-fn print_result(result: &SearchResult) {
+/// `now` stands in for a timestamp that does not parse.
+fn print_result(result: &SearchResult, now: DateTime<Utc>) {
     // Parse timestamp
-    let ts: DateTime<Utc> = result.ts.parse().unwrap_or_else(|_| Utc::now());
+    let ts: DateTime<Utc> = result.ts.parse().unwrap_or(now);
     let local_time: DateTime<Local> = ts.with_timezone(&Local);
     let time_str = local_time.format("%Y-%m-%d %H:%M").to_string();
 

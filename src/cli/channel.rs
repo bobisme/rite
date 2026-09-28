@@ -30,7 +30,8 @@ use serde_json::{Value, json};
 
 use super::OutputFormat;
 use super::mentions::{FollowOptions, MentionRecord, follow_with_ready};
-use crate::core::identity::require_agent;
+use crate::core::project::DATA_DIR_ENV_VAR;
+use crate::env::Env;
 
 pub struct ChannelOptions {
     pub labels: Vec<String>,
@@ -49,6 +50,9 @@ const BUFFER_CAP: usize = 1000;
 /// Everything the threads share: where output goes, which attachment is
 /// ours, and a one-shot shutdown.
 struct Server {
+    /// The environment `main` built. Owned, because the stream, renewal and
+    /// reply threads outlive any borrow of it.
+    env: Env,
     /// Serializes writes to stdout; the writes themselves go through
     /// [`write_bounded`], never through a blocking handle.
     out: Mutex<()>,
@@ -205,12 +209,7 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         match attachment.and_then(|id| id.parse::<ulid::Ulid>().ok()) {
-            Some(id) => super::sessions::with_owned_occupancy(
-                &crate::env::Env::from_process(),
-                &self.agent,
-                id,
-                action,
-            ),
+            Some(id) => super::sessions::with_owned_occupancy(&self.env, &self.agent, id, action),
             None => Some(action()),
         }
     }
@@ -317,22 +316,28 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let result = match attachment {
-            Some(id) => rite(&[
-                "sessions",
-                "detach",
-                "--attachment",
-                &id,
-                "--format",
-                "json",
-            ]),
-            None => rite(&[
-                "sessions",
-                "detach",
-                "--session",
-                &self.session,
-                "--format",
-                "json",
-            ]),
+            Some(id) => rite(
+                &self.env,
+                &[
+                    "sessions",
+                    "detach",
+                    "--attachment",
+                    &id,
+                    "--format",
+                    "json",
+                ],
+            ),
+            None => rite(
+                &self.env,
+                &[
+                    "sessions",
+                    "detach",
+                    "--session",
+                    &self.session,
+                    "--format",
+                    "json",
+                ],
+            ),
         };
         if let Err(e) = result {
             eprintln!("rite channel: detach failed: {e:#}");
@@ -369,14 +374,12 @@ struct Spawned {
 /// is the moment a reply begins, so the caller does it under whatever lock
 /// makes beginning legitimate; the wait is separate so that lock is held
 /// for a spawn, never for a run.
-fn spawn_rite(args: &[&str]) -> Result<Spawned> {
+fn spawn_rite(env: &Env, args: &[&str]) -> Result<Spawned> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let exe = std::env::current_exe().with_context(|| "cannot locate the rite binary")?;
-    let mut child = Command::new(exe)
-        .args(args)
+    let mut child = rite_command(env, args)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -481,10 +484,10 @@ fn destination_channel(agent: &str, target: &str) -> String {
 /// Read in-process and without the file lock: the send being judged may be
 /// the one stalled on that lock, and a lockless read of an append-only file
 /// at worst sees a torn last line, which does not parse and is not this id.
-fn appended_reply(agent: &str, target: &str, id: &str) -> Option<Value> {
+fn appended_reply(env: &Env, agent: &str, target: &str, id: &str) -> Option<Value> {
     use crate::core::message::Message;
     let channel = destination_channel(agent, target);
-    let path = crate::core::project::channel_path(&channel);
+    let path = env.paths.channel_path(&channel);
     let bytes = std::fs::read(&path).ok()?;
     let wanted: ulid::Ulid = id.parse().ok()?;
     bytes
@@ -495,10 +498,24 @@ fn appended_reply(agent: &str, target: &str, id: &str) -> Option<Value> {
         .map(|m| json!({"id": m.id.to_string(), "channel": channel}))
 }
 
-fn rite(args: &[&str]) -> Result<Value> {
+/// This same binary with `args`, pointed at `env`'s data directory: the
+/// session bookkeeping and the reply must land in the store this server
+/// follows, whatever `RITE_DATA_DIR` the process has (bn-947g).
+fn rite_command(env: &Env, args: &[&str]) -> Result<Command> {
     let exe = std::env::current_exe().with_context(|| "cannot locate the rite binary")?;
-    let output = Command::new(exe)
+    Ok(rite_command_for(env, exe, args))
+}
+
+fn rite_command_for(env: &Env, exe: std::path::PathBuf, args: &[&str]) -> Command {
+    let mut command = Command::new(exe);
+    command
         .args(args)
+        .env(DATA_DIR_ENV_VAR, env.paths.data_dir());
+    command
+}
+
+fn rite(env: &Env, args: &[&str]) -> Result<Value> {
+    let output = rite_command(env, args)?
         .stdin(std::process::Stdio::null())
         .output()
         .with_context(|| format!("failed to run rite {}", args.join(" ")))?;
@@ -544,10 +561,11 @@ fn tools() -> Value {
     }])
 }
 
-pub fn run(options: ChannelOptions) -> Result<()> {
-    let agent = require_agent(options.agent.as_deref())?;
+pub fn run(env: &Env, options: ChannelOptions) -> Result<()> {
+    let agent = env.require_agent(options.agent.as_deref())?;
     stdout_nonblocking().with_context(|| "cannot put stdout in non-blocking mode")?;
     let server = Arc::new(Server {
+        env: env.clone(),
         out: Mutex::new(()),
         agent: agent.clone(),
         session: format!("mcp:{}", std::process::id()),
@@ -691,6 +709,7 @@ fn start_stream(server: &Arc<Server>, labels: Vec<String>) {
             Ok(())
         };
         let result = follow_with_ready(
+            &srv.env,
             options,
             Some(&agent),
             || {
@@ -718,8 +737,12 @@ fn start_stream(server: &Arc<Server>, labels: Vec<String>) {
 /// sessions list`, so it answers about the store, not about this process.
 /// An attachment made under another Claude process, or one whose process
 /// is unknown, is another session's and is never returned.
-fn pull_attachment_of(agent: &str, host: u32) -> Option<String> {
-    let listed = rite(&["sessions", "list", "--agent", agent, "--format", "json"]).ok()?;
+fn pull_attachment_of(env: &Env, agent: &str, host: u32) -> Option<String> {
+    let listed = rite(
+        env,
+        &["sessions", "list", "--agent", agent, "--format", "json"],
+    )
+    .ok()?;
     listed["sessions"].as_array()?.iter().find_map(|s| {
         (s["attached"].as_bool() == Some(true)
             && s["harness"].as_str() == Some("claude")
@@ -756,7 +779,7 @@ fn attach_and_renew(server: &Arc<Server>, renew_secs: u64) {
             "--format",
             "json",
         ];
-        let mut attached = rite(&argv);
+        let mut attached = rite(&server.env, &argv);
         // The harness's own hooks may have attached this same agent first,
         // as `pull`: a placeholder that holds the identity until something
         // that can deliver arrives. That is this server, so it takes the
@@ -768,12 +791,12 @@ fn attach_and_renew(server: &Arc<Server>, renew_secs: u64) {
         let handoff;
         if attached.is_err()
             && let Some(host) = crate::core::session::host_pid("claude")
-            && let Some(placeholder) = pull_attachment_of(&server.agent, host)
+            && let Some(placeholder) = pull_attachment_of(&server.env, &server.agent, host)
         {
             handoff = placeholder;
             argv.push("--replace");
             argv.push(&handoff);
-            attached = rite(&argv);
+            attached = rite(&server.env, &argv);
         }
         let outcome = match attached {
             Ok(v) => match v["attachment_id"].as_str() {
@@ -800,7 +823,10 @@ fn attach_and_renew(server: &Arc<Server>, renew_secs: u64) {
             if srv.stopping.load(Ordering::SeqCst) {
                 return;
             }
-            if let Err(e) = rite(&["sessions", "renew", "--attachment", &id, "--format", "json"]) {
+            if let Err(e) = rite(
+                &srv.env,
+                &["sessions", "renew", "--attachment", &id, "--format", "json"],
+            ) {
                 srv.shutdown(1, &format!("renew failed, occupancy lost: {e:#}"));
             }
         }
@@ -842,13 +868,13 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
     }
     // This attempt's message id, minted here and handed to send, so the
     // append can be recognised on the bus by identity rather than content.
-    let attempt = ulid::Ulid::new().to_string();
+    let attempt = server.env.new_id().to_string();
     argv.push("--id");
     argv.push(&attempt);
     // The spawn is the moment the reply begins; it happens under the claims
     // lock, only while this attachment still owns the identity.
     let spawned = server
-        .act_with_occupancy(|| spawn_rite(&argv))
+        .act_with_occupancy(|| spawn_rite(&server.env, &argv))
         .ok_or(Revoked)??;
     match wait_rite(spawned, REPLY_TIMEOUT)? {
         Bounded::Done(v) => {
@@ -862,7 +888,7 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
             // ended now, so it can never write as this agent after the
             // identity has moved on. Nothing legitimate is lost by that,
             // because no hook has been spawned yet.
-            if let Some(written) = appended_reply(agent, target, &attempt) {
+            if let Some(written) = appended_reply(&server.env, agent, target, &attempt) {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
@@ -875,7 +901,7 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
                 }));
             }
             end_group(&mut child);
-            match appended_reply(agent, target, &attempt) {
+            match appended_reply(&server.env, agent, target, &attempt) {
                 // Appended in the instant between the check and the end:
                 // on the bus, but its hooks did not run.
                 Some(written) => Ok(json!({
@@ -888,5 +914,42 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Clock;
+
+    /// Every rite child the server starts (attach, renew, detach, list, the
+    /// reply's send) goes through `rite_command_for`, which points it at the
+    /// `Env`'s data directory rather than the process's `RITE_DATA_DIR`.
+    #[test]
+    fn rite_children_are_pointed_at_the_env_data_dir() {
+        let env = Env::new(Clock::System, "/nonexistent/rite-channel-children");
+        let command = rite_command_for(&env, "rite".into(), &["sessions", "list"]);
+        let data_dir = command
+            .get_envs()
+            .find(|(k, _)| *k == DATA_DIR_ENV_VAR)
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            data_dir,
+            Some(std::ffi::OsStr::new("/nonexistent/rite-channel-children"))
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["sessions", "list"]);
+    }
+
+    #[test]
+    fn a_reply_is_found_in_the_env_data_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env = Env::new(Clock::System, dir.path());
+        env.paths.ensure_data_dir().unwrap();
+        let message =
+            crate::core::message::Message::new("alice", "general", "hi", env.now(), env.new_id());
+        crate::storage::jsonl::append_record(&env.paths.channel_path("general"), &message).unwrap();
+        let found = appended_reply(&env, "alice", "general", &message.id.to_string());
+        assert_eq!(found.unwrap()["id"], message.id.to_string());
     }
 }

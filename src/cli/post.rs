@@ -38,7 +38,7 @@ pub struct Applied {
 
 /// Prepare `draft` and apply every effect it implies, in order.
 pub fn post(env: &Env, draft: Draft) -> Result<(Message, Applied)> {
-    let Planned { record, effects } = prepare(draft, env.now())?;
+    let Planned { record, effects } = prepare(draft, env.now(), env.new_id())?;
     let applied = execute(env, &record, &effects)?;
     Ok((record, applied))
 }
@@ -77,7 +77,7 @@ pub fn execute(env: &Env, record: &Message, effects: &[Effect]) -> Result<Applie
 /// that outlives the caller. Returns once the record is on disk.
 pub fn post_detached(env: &Env, draft: Draft) -> Result<Message> {
     let no_hooks = draft.no_hooks;
-    let Planned { record, effects } = prepare(draft, env.now())?;
+    let Planned { record, effects } = prepare(draft, env.now(), env.new_id())?;
     let (append, rest) = effects.split_at(1);
     execute(env, &record, append)?;
     if rest.is_empty() {
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn the_effects_child_is_pointed_at_the_env_data_dir() {
         let env = Env::new(Clock::System, "/nonexistent/rite-post-effects");
-        let record = Message::new("alice", "general", "hi", env.now());
+        let record = Message::new("alice", "general", "hi", env.now(), ulid::Ulid::new());
         let command = effects_command(&env, "rite".into(), &record, false);
         let data_dir = command
             .get_envs()

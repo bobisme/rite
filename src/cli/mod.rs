@@ -1098,3 +1098,165 @@ pub enum IndexCommands {
     /// Show index status (whether rebuild is needed)
     Status,
 }
+
+/// The commands that take main's `Env` must not reach around it. For the
+/// modules listed here, production code (as `core::no_clock_in_core` scans
+/// it: test modules and comments exempt) never reads the wall clock, never
+/// builds its own `Env`, never mints an id, and never resolves identity or
+/// a data path from the process environment; it asks `env.now()`,
+/// `env.new_id()`, `env.identity` and `env.paths`.
+///
+/// The list names files, so a newly migrated module is added by hand; one
+/// that is dropped from it, or renamed, fails `every_listed_module_exists`.
+#[cfg(test)]
+mod env_seam_guard {
+    use crate::core::no_clock_in_core::production_lines;
+
+    /// Fully on the `Env`.
+    const ON_THE_ENV: &[&str] = &[
+        "src/cli/agents.rs",
+        "src/cli/channel.rs",
+        "src/cli/channels.rs",
+        "src/cli/claim.rs",
+        "src/cli/history.rs",
+        "src/cli/hooks.rs",
+        "src/cli/inbox.rs",
+        "src/cli/init.rs",
+        "src/cli/log_repair.rs",
+        "src/cli/mark_read.rs",
+        "src/cli/mentions.rs",
+        "src/cli/messages.rs",
+        "src/cli/post.rs",
+        "src/cli/send.rs",
+        "src/cli/sessions.rs",
+        "src/cli/status.rs",
+        "src/cli/statuses.rs",
+        "src/cli/subscribe.rs",
+        "src/cli/telegram.rs",
+        "src/cli/whoami.rs",
+        "src/telegram/service.rs",
+        "src/tui/app.rs",
+    ];
+
+    /// Take `now` from the `Env`, though some of their paths still come
+    /// from the process (bn-1mwy follow-up).
+    const CLOCK_ONLY: &[&str] = &["src/cli/search.rs", "src/cli/sync.rs"];
+
+    const CLOCK_READS: &[&str] = &["Utc::now(", "Local::now(", "SystemTime::now("];
+    const REACHING_AROUND: &[&str] = &[
+        "Env::from_process(",
+        "Ulid::new(",
+        "Identity::from_process(",
+        "Paths::from_env(",
+    ];
+    /// Free functions that read `RITE_AGENT`/`RITE_DATA_DIR` on each call;
+    /// the `env.` (or `env.paths.`) method of the same name is fine.
+    const PROCESS_READS: &[&str] = &[
+        "resolve_agent(",
+        "require_agent(",
+        "has_identity(",
+        "data_dir()",
+        "ensure_data_dir()",
+        "channels_dir()",
+        "channel_path(",
+        "claims_path()",
+        "statuses_path()",
+        "state_path()",
+        "index_path()",
+        "hooks_path()",
+        "hooks_audit_path()",
+        "hook_queue_path()",
+        "sessions_path()",
+        "adapters_path()",
+        "attachments_dir()",
+        "fence::exclusive()",
+        "fence::shared()",
+    ];
+
+    fn offenders(files: &[&str], check: impl Fn(&str) -> bool) -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut out = Vec::new();
+        for file in files {
+            let src = std::fs::read_to_string(root.join(file)).unwrap();
+            for (n, code) in production_lines(&src) {
+                if check(code) {
+                    out.push(format!("{file}:{n}: {}", code.trim()));
+                }
+            }
+        }
+        out
+    }
+
+    /// `name` called as the process-reading free function: bare, or through
+    /// its module path, but not as a method (`env.paths.channel_path(`) and
+    /// not as the tail of a longer identifier.
+    fn process_call(code: &str, name: &str) -> bool {
+        code.match_indices(name).any(|(i, _)| {
+            let before = &code[..i];
+            if ["identity::", "project::", "attachments::", "storage::"]
+                .iter()
+                .any(|m| before.ends_with(m))
+                || name.starts_with("fence::")
+            {
+                return !before.ends_with('.');
+            }
+            !matches!(before.chars().next_back(), Some(c) if c == '.' || c == ':' || c == '_' || c.is_alphanumeric())
+        })
+    }
+
+    #[test]
+    fn migrated_modules_take_the_clock_from_the_env() {
+        let all: Vec<&str> = ON_THE_ENV.iter().chain(CLOCK_ONLY).copied().collect();
+        let found = offenders(&all, |code| CLOCK_READS.iter().any(|c| code.contains(c)));
+        assert!(
+            found.is_empty(),
+            "read the clock through env.now():\n{}",
+            found.join("\n")
+        );
+    }
+
+    #[test]
+    fn migrated_modules_do_not_reach_around_the_env() {
+        let found = offenders(ON_THE_ENV, |code| {
+            REACHING_AROUND.iter().any(|c| code.contains(c))
+                || PROCESS_READS.iter().any(|name| process_call(code, name))
+        });
+        assert!(
+            found.is_empty(),
+            "use the Env main built (env.new_id(), env.resolve_agent(), env.paths, ...):\n{}",
+            found.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_listed_module_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for file in ON_THE_ENV.iter().chain(CLOCK_ONLY) {
+            assert!(root.join(file).is_file(), "{file} is listed but missing");
+        }
+    }
+
+    #[test]
+    fn process_call_tells_a_process_read_from_an_env_one() {
+        assert!(process_call("let a = resolve_agent(x);", "resolve_agent("));
+        assert!(process_call("identity::require_agent(x)", "require_agent("));
+        assert!(process_call("let p = channel_path(&c);", "channel_path("));
+        assert!(process_call(
+            "crate::core::project::data_dir()",
+            "data_dir()"
+        ));
+        assert!(process_call(
+            "let _f = crate::storage::fence::exclusive()?;",
+            "fence::exclusive()"
+        ));
+        assert!(!process_call(
+            "let a = env.resolve_agent(x);",
+            "resolve_agent("
+        ));
+        assert!(!process_call("self.env.require_agent(x)", "require_agent("));
+        assert!(!process_call("env.paths.channel_path(&c)", "channel_path("));
+        assert!(!process_call("env.paths.data_dir()", "data_dir()"));
+        assert!(!process_call("fn try_resolve_agent(x)", "resolve_agent("));
+        assert!(!process_call("let d = self.data_dir();", "data_dir()"));
+    }
+}

@@ -252,7 +252,7 @@ pub fn add(
         });
 
         Ok(Some(Hook {
-            id: Hook::generate_id(&existing_ids),
+            id: Hook::generate_id(&existing_ids, env.new_id()),
             channel: hook_channel.clone(),
             condition,
             command,
@@ -1279,6 +1279,7 @@ fn acquire_lease(env: &Env, pattern: &str, owner: &str, ttl_secs: u64) -> Option
         ttl_secs,
         Some("hook spawn lease".to_string()),
         env.now(),
+        env.new_id(),
     );
     // An I/O error or a damaged log refuses the lease: the spawn does not
     // happen, and the storage layer has already warned about the damage.
@@ -1304,7 +1305,13 @@ fn stake_hook_claim(env: &Env, pattern: &str, agent: &str, ttl_secs: u64) -> Opt
     {
         crate::cli::sessions::reconcile_best_effort(env, name);
     }
-    let claim = FileClaim::new(agent, vec![pattern.to_string()], ttl_secs, env.now());
+    let claim = FileClaim::new(
+        agent,
+        vec![pattern.to_string()],
+        ttl_secs,
+        env.now(),
+        env.new_id(),
+    );
     // An I/O error or a damaged log refuses the stake, as for leases.
     let acquired = claimset::append_if(&env.paths.claims_path(), &claim, |claims| {
         // Read the session reservation *inside* the claims lock. `rite
@@ -1404,7 +1411,15 @@ fn enqueue_trigger(
         return Some("duplicate");
     }
 
-    let entry = QueuedTrigger::new(&hook.id, channel, message_id, sender, key, env.now());
+    let entry = QueuedTrigger::new(
+        &hook.id,
+        channel,
+        message_id,
+        sender,
+        key,
+        env.now(),
+        env.new_id(),
+    );
     match append_record(&env.paths.hook_queue_path(), &entry) {
         Ok(()) => None,
         Err(error) => {
@@ -1791,6 +1806,7 @@ pub(crate) fn sweep_stranded_queues(
                     &channel,
                     format!("Hook {} fired: {}", hook.id, shell_display(&hook.command)),
                     env.now(),
+                    env.new_id(),
                 )
                 .with_meta(MessageMeta::System {
                     event: SystemEvent::HookFired {
@@ -2358,6 +2374,7 @@ fn evaluate_hooks_inner(
                 channel,
                 format!("Hook {} fired: {}", hook.id, cmd_display),
                 env.now(),
+                env.new_id(),
             )
             .with_meta(MessageMeta::System {
                 event: SystemEvent::HookFired {
@@ -2640,6 +2657,7 @@ mod tests {
             vec!["spawn://hk-abc/rite".to_string()],
             600,
             Utc::now(),
+            ulid::Ulid::new(),
         );
         claim.ts = Utc::now() - chrono::Duration::seconds(PRESENCE_TTL_SECS / 2);
         assert!(lease_blocks(&env, &claim, Utc::now()));
@@ -2655,6 +2673,7 @@ mod tests {
             vec!["spawn://hk-abc/rite".to_string()],
             600,
             Utc::now(),
+            ulid::Ulid::new(),
         );
         claim.ts = Utc::now() - chrono::Duration::seconds(PRESENCE_TTL_SECS * 10);
         assert!(
@@ -2669,7 +2688,13 @@ mod tests {
     fn test_is_pattern_held_uses_overlap() {
         let now = Utc::now();
         let held = |existing: &str, pattern: &str| {
-            let claim = FileClaim::new("holder", vec![existing.to_string()], 600, Utc::now());
+            let claim = FileClaim::new(
+                "holder",
+                vec![existing.to_string()],
+                600,
+                Utc::now(),
+                ulid::Ulid::new(),
+            );
             is_pattern_held(pattern, &ClaimSet::fold(std::slice::from_ref(&claim)), now)
         };
         assert!(held("bone://p/bn-1", "bone://p/*"));
@@ -2686,7 +2711,13 @@ mod tests {
         let pattern = "spawn://hk-abc/rite";
         let now = Utc::now();
 
-        let mut expired = FileClaim::new("holder", vec![pattern.to_string()], 600, Utc::now());
+        let mut expired = FileClaim::new(
+            "holder",
+            vec![pattern.to_string()],
+            600,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         expired.expires_at = now - chrono::Duration::seconds(1);
         assert!(
             lease_available(
@@ -2698,7 +2729,13 @@ mod tests {
             "an expired lease is the TTL backstop doing its job"
         );
 
-        let live = FileClaim::new("holder", vec![pattern.to_string()], 600, Utc::now());
+        let live = FileClaim::new(
+            "holder",
+            vec![pattern.to_string()],
+            600,
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert!(!lease_available(
             &env,
             pattern,
@@ -2881,7 +2918,7 @@ mod tests {
         let ids = used_hook_ids(&[live, removed.clone()]);
         assert!(ids.contains(&"hk-bbb".to_string()));
         assert!(ids.contains(&"hk-aaa".to_string()));
-        assert_ne!(Hook::generate_id(&ids), "hk-bbb");
+        assert_ne!(Hook::generate_id(&ids, ulid::Ulid::new()), "hk-bbb");
         assert_eq!(ids.len(), 2, "one entry per id");
     }
 

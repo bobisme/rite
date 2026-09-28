@@ -38,10 +38,10 @@ pub use thread::{Anchor, RootKind, Thread, collect_thread, resolve_anchor};
 /// top-level `#[cfg(test)]` to the closing `}` in column 0) and comments are
 /// exempt.
 #[cfg(test)]
-mod no_clock_in_core {
+pub(crate) mod no_clock_in_core {
     const CLOCK_READS: &[&str] = &["Utc::now(", "Local::now(", "SystemTime::now("];
 
-    fn production_lines(src: &str) -> Vec<(usize, &str)> {
+    pub(crate) fn production_lines(src: &str) -> Vec<(usize, &str)> {
         let mut out = Vec::new();
         let mut in_tests = false;
         for (i, line) in src.lines().enumerate() {
@@ -61,8 +61,9 @@ mod no_clock_in_core {
         out
     }
 
-    #[test]
-    fn core_never_reads_the_clock() {
+    /// Every production line of `src/core/*.rs` that contains one of
+    /// `needles`, as `path:line: code`.
+    pub(super) fn scan(needles: &[&str]) -> Vec<String> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core");
         let mut offenders = Vec::new();
         let mut scanned = 0;
@@ -74,7 +75,7 @@ mod no_clock_in_core {
             scanned += 1;
             let src = std::fs::read_to_string(&path).unwrap();
             for (n, code) in production_lines(&src) {
-                if CLOCK_READS.iter().any(|c| code.contains(c)) {
+                if needles.iter().any(|c| code.contains(c)) {
                     offenders.push(format!("{}:{n}: {}", path.display(), code.trim()));
                 }
             }
@@ -84,6 +85,12 @@ mod no_clock_in_core {
             "scanned only {scanned} files in {}",
             dir.display()
         );
+        offenders
+    }
+
+    #[test]
+    fn core_never_reads_the_clock() {
+        let offenders = scan(CLOCK_READS);
         assert!(
             offenders.is_empty(),
             "core must take `now` from its caller, not read the clock:\n{}",
@@ -102,5 +109,30 @@ mod no_clock_in_core {
             .collect();
         assert_eq!(hits, vec![1]);
         assert!(lines.iter().any(|(n, _)| *n == 7));
+    }
+}
+
+/// `core` does not mint ids either: a constructor that needs a fresh ULID
+/// takes it from the caller, which draws it from `Env::ids`. With a seeded
+/// source, a simulation that replays a seed writes the same bytes twice
+/// (see `tests/env_dst.rs`). Same scan and exemptions as
+/// [`no_clock_in_core`].
+#[cfg(test)]
+mod no_ids_in_core {
+    const ID_MINTS: &[&str] = &[
+        "Ulid::new(",
+        "Ulid::generate(",
+        "Ulid::from_datetime(",
+        "Generator::new(",
+    ];
+
+    #[test]
+    fn core_never_mints_ids() {
+        let offenders = super::no_clock_in_core::scan(ID_MINTS);
+        assert!(
+            offenders.is_empty(),
+            "core must take fresh ids from its caller, not mint them:\n{}",
+            offenders.join("\n")
+        );
     }
 }

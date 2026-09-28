@@ -9,12 +9,11 @@ use ulid::Ulid;
 
 use super::OutputFormat;
 use crate::core::channel::resolve_channel;
-use crate::core::identity::resolve_agent;
 use crate::core::message::{
     Message, read_last_n_messages, read_messages, read_messages_from_offset_limited,
 };
-use crate::core::project::{channel_path, channels_dir};
 use crate::core::thread::{RootKind, collect_thread};
+use crate::env::Env;
 
 #[derive(Clone)]
 pub struct HistoryOptions {
@@ -102,9 +101,9 @@ pub struct ThreadInfo {
 }
 
 /// View message history.
-pub fn run(options: HistoryOptions) -> Result<()> {
+pub fn run(env: &Env, options: HistoryOptions) -> Result<()> {
     // Resolve channel name (handles @agent → DM channel)
-    let agent = options.agent.clone().or_else(|| resolve_agent(None));
+    let agent = options.agent.clone().or_else(|| env.resolve_agent(None));
     let raw_channel = options
         .channel
         .clone()
@@ -122,14 +121,14 @@ pub fn run(options: HistoryOptions) -> Result<()> {
     // and finds the channel, preferring the one the caller named.
     if let Some(raw_anchor) = &options.thread {
         let anchor = parse_message_id(raw_anchor)?;
-        channel = locate_thread_channel(anchor, &channel)?;
+        channel = locate_thread_channel(env, anchor, &channel)?;
     }
 
     let resolved_options = HistoryOptions {
         channel: Some(channel.clone()),
         ..options.clone()
     };
-    let output = run_with_output(resolved_options)?;
+    let output = run_with_output(env, resolved_options)?;
 
     match options.format {
         OutputFormat::Json => {
@@ -145,8 +144,9 @@ pub fn run(options: HistoryOptions) -> Result<()> {
                 // Continue streaming new messages as JSONL. Seed the follow
                 // cursor from the bounded read's next_offset so messages between
                 // that read and EOF are not skipped.
-                let path = channel_path(&channel);
+                let path = env.paths.channel_path(&channel);
                 follow_channel_json(
+                    env,
                     &path,
                     output.next_offset,
                     options.timeout,
@@ -180,11 +180,11 @@ pub fn run(options: HistoryOptions) -> Result<()> {
             if let Some(info) = &output.thread {
                 print_thread_header(info);
                 for (msg, depth) in output.messages.iter().zip(info.depths.iter()) {
-                    print_message_indented(msg, *depth);
+                    print_message_indented(msg, *depth, env.now());
                 }
             } else {
                 for msg in &output.messages {
-                    print_message(msg);
+                    print_message(msg, env.now());
                 }
             }
 
@@ -199,8 +199,9 @@ pub fn run(options: HistoryOptions) -> Result<()> {
 
             // Follow mode
             if options.follow {
-                let path = channel_path(&channel);
+                let path = env.paths.channel_path(&channel);
                 follow_channel(
+                    env,
                     &path,
                     output.next_offset,
                     options.timeout,
@@ -213,7 +214,7 @@ pub fn run(options: HistoryOptions) -> Result<()> {
             // A flat read keeps the exact line shape it has always had.
             if let Some(info) = &output.thread {
                 for (msg, depth) in output.messages.iter().zip(info.depths.iter()) {
-                    let time_ago = format_time_ago(msg.ts);
+                    let time_ago = format_time_ago(msg.ts, env.now());
                     let labels = format_label_badges(&msg.labels);
                     println!(
                         "{}  {}  {}  {}  {}{}",
@@ -228,7 +229,7 @@ pub fn run(options: HistoryOptions) -> Result<()> {
                 }
             } else {
                 for msg in &output.messages {
-                    let time_ago = format_time_ago(msg.ts);
+                    let time_ago = format_time_ago(msg.ts, env.now());
                     let labels = format_label_badges(&msg.labels);
                     println!(
                         "{}  {}  {}  {}{}",
@@ -254,8 +255,9 @@ pub fn run(options: HistoryOptions) -> Result<()> {
 
             // Follow mode
             if options.follow {
-                let path = channel_path(&channel);
+                let path = env.paths.channel_path(&channel);
                 follow_channel(
+                    env,
                     &path,
                     output.next_offset,
                     options.timeout,
@@ -285,13 +287,13 @@ fn format_label_badges(labels: &[String]) -> String {
 
 /// Run history and return structured output (for programmatic use).
 /// Note: channel should already be resolved (no @agent syntax).
-pub fn run_with_output(options: HistoryOptions) -> Result<HistoryOutput> {
+pub fn run_with_output(env: &Env, options: HistoryOptions) -> Result<HistoryOutput> {
     // Channel should be pre-resolved by run(), but handle defaults
     let channel = options
         .channel
         .clone()
         .unwrap_or_else(|| "general".to_string());
-    let path = channel_path(&channel);
+    let path = env.paths.channel_path(&channel);
 
     if !path.exists() {
         return Ok(HistoryOutput {
@@ -414,17 +416,17 @@ fn parse_message_id(raw: &str) -> Result<Ulid> {
 ///
 /// Scans every channel only when the preferred one does not have it, so the
 /// common case (the caller knows the channel) costs one file read.
-fn locate_thread_channel(anchor: Ulid, preferred: &str) -> Result<String> {
+fn locate_thread_channel(env: &Env, anchor: Ulid, preferred: &str) -> Result<String> {
     let anchor_text = anchor.to_string();
 
-    let preferred_path = channel_path(preferred);
+    let preferred_path = env.paths.channel_path(preferred);
     if preferred_path.exists()
         && crate::core::message::offset_after_message_id(&preferred_path, &anchor_text)?.is_some()
     {
         return Ok(preferred.to_string());
     }
 
-    let dir = channels_dir();
+    let dir = env.paths.channels_dir();
     if dir.exists() {
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .with_context(|| "Failed to read channels directory")?
@@ -444,7 +446,7 @@ fn locate_thread_channel(anchor: Ulid, preferred: &str) -> Result<String> {
             if name == preferred {
                 continue;
             }
-            let path = channel_path(&name);
+            let path = env.paths.channel_path(&name);
             if crate::core::message::offset_after_message_id(&path, &anchor_text)?.is_some() {
                 return Ok(name);
             }
@@ -719,16 +721,17 @@ fn print_thread_header(info: &ThreadInfo) {
     }
 }
 
-fn print_message_indented(msg: &Message, depth: usize) {
+fn print_message_indented(msg: &Message, depth: usize, now: DateTime<Utc>) {
     // Two spaces per level, capped so a deep thread stays on screen.
     let indent = "  ".repeat(depth.min(12));
     print!("{}", indent);
-    print_message(msg);
+    print_message(msg, now);
 }
 
-fn print_message(msg: &Message) {
+/// `now` is when the line is printed, for "Today"/"Yesterday".
+fn print_message(msg: &Message, now: DateTime<Utc>) {
     let local_time: DateTime<Local> = msg.ts.with_timezone(&Local);
-    let now = Local::now();
+    let now = now.with_timezone(&Local);
 
     // Format timestamp with relative dates for recent messages
     let time_str = if local_time.date_naive() == now.date_naive() {
@@ -801,8 +804,7 @@ fn colorize_agent(name: &str) -> colored::ColoredString {
     name.color(color).bold()
 }
 
-fn format_time_ago(ts: DateTime<Utc>) -> String {
-    let now = Utc::now();
+fn format_time_ago(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let duration = now.signed_duration_since(ts);
 
     if duration.num_seconds() < 60 {
@@ -817,18 +819,18 @@ fn format_time_ago(ts: DateTime<Utc>) -> String {
 }
 
 fn follow_channel_json(
+    env: &Env,
     path: &Path,
     start_offset: u64,
     timeout_secs: Option<u64>,
     follow_count: Option<usize>,
 ) -> Result<()> {
     use crate::core::follow::ChannelFollower;
-    use crate::core::project::channels_dir;
     use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
     use std::io::Write;
     use std::time::{Duration, Instant};
 
-    let channels = channels_dir();
+    let channels = env.paths.channels_dir();
     // Register the watcher before draining so any message written after the
     // drain is guaranteed to produce an event the loop will pick up.
     let (_watcher, rx) = watch_directory(&channels)?;
@@ -894,19 +896,19 @@ fn follow_channel_json(
 }
 
 fn follow_channel(
+    env: &Env,
     path: &Path,
     start_offset: u64,
     timeout_secs: Option<u64>,
     follow_count: Option<usize>,
 ) -> Result<()> {
     use crate::core::follow::ChannelFollower;
-    use crate::core::project::channels_dir;
     use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
     use std::time::{Duration, Instant};
 
     println!("{}", "--- Following (Ctrl+C to exit) ---".dimmed());
 
-    let channels = channels_dir();
+    let channels = env.paths.channels_dir();
     // Register the watcher before draining so any message written after the
     // drain is guaranteed to produce an event the loop will pick up.
     let (_watcher, rx) = watch_directory(&channels)?;
@@ -923,7 +925,7 @@ fn follow_channel(
     // Drain any startup backlog already present between the seed offset and EOF.
     {
         for msg in &backlog {
-            print_message(msg);
+            print_message(msg, env.now());
             messages_received += 1;
             if let Some(max_count) = follow_count
                 && messages_received >= max_count
@@ -967,7 +969,7 @@ fn follow_channel(
             let new_messages = follower.poll(path)?.messages;
 
             for msg in &new_messages {
-                print_message(msg);
+                print_message(msg, env.now());
                 messages_received += 1;
 
                 // Check if we've hit the message limit after each message
@@ -991,45 +993,36 @@ fn follow_channel(
 mod tests {
     use super::*;
     use crate::cli::send;
-    use crate::core::project::{DATA_DIR_ENV_VAR, ensure_data_dir};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
     struct TestEnv {
         _dir: TempDir,
+        env: Env,
     }
 
     impl TestEnv {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            unsafe {
-                env::set_var(DATA_DIR_ENV_VAR, dir.path());
-            }
-            ensure_data_dir().unwrap();
-            Self { _dir: dir }
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            unsafe {
-                env::remove_var(DATA_DIR_ENV_VAR);
-            }
+            let env = Env::new(Clock::System, dir.path());
+            env.paths.ensure_data_dir().unwrap();
+            Self { _dir: dir, env }
         }
     }
 
     #[test]
-    #[serial]
     fn test_history_basic() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
         send::run_simple(
+            env,
             "test-history".to_string(),
             "Message 1".to_string(),
             Some("test-historian"),
         )
         .unwrap();
         send::run_simple(
+            env,
             "test-history".to_string(),
             "Message 2".to_string(),
             Some("test-historian"),
@@ -1055,13 +1048,13 @@ mod tests {
             agent: None,
         };
 
-        run(options).unwrap();
+        run(env, options).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_history_empty_channel() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
 
         let options = HistoryOptions {
             channel: Some("nonexistent".to_string()),
@@ -1082,26 +1075,29 @@ mod tests {
             agent: None,
         };
 
-        run(options).unwrap();
+        run(env, options).unwrap();
     }
 
     #[test]
-    #[serial]
     fn test_history_after_offset_next_offset_does_not_skip_limited_messages() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
         send::run_simple(
+            env,
             "test-history-page".to_string(),
             "Message 1".to_string(),
             Some("test-historian"),
         )
         .unwrap();
         send::run_simple(
+            env,
             "test-history-page".to_string(),
             "Message 2".to_string(),
             Some("test-historian"),
         )
         .unwrap();
         send::run_simple(
+            env,
             "test-history-page".to_string(),
             "Message 3".to_string(),
             Some("test-historian"),
@@ -1127,32 +1123,36 @@ mod tests {
             agent: None,
         };
 
-        let first_page = run_with_output(options.clone()).unwrap();
+        let first_page = run_with_output(env, options.clone()).unwrap();
         assert_eq!(first_page.messages.len(), 1);
         assert_eq!(first_page.messages[0].body, "Message 1");
         assert!(first_page.next_offset > 0);
         assert!(
             first_page.next_offset
-                < std::fs::metadata(channel_path("test-history-page"))
+                < std::fs::metadata(env.paths.channel_path("test-history-page"))
                     .unwrap()
                     .len()
         );
 
-        let second_page = run_with_output(HistoryOptions {
-            after_offset: Some(first_page.next_offset),
-            ..options
-        })
+        let second_page = run_with_output(
+            env,
+            HistoryOptions {
+                after_offset: Some(first_page.next_offset),
+                ..options
+            },
+        )
         .unwrap();
         assert_eq!(second_page.messages.len(), 1);
         assert_eq!(second_page.messages[0].body, "Message 2");
     }
 
     #[test]
-    #[serial]
     fn test_after_id_pagination_does_not_skip_after_count_limit() {
-        let _env = TestEnv::new();
+        let t = TestEnv::new();
+        let env = &t.env;
         for i in 1..=4 {
             send::run_simple(
+                env,
                 "test-after-id".to_string(),
                 format!("Message {i}"),
                 Some("test-historian"),
@@ -1180,21 +1180,24 @@ mod tests {
         };
 
         // Grab the id of the first message.
-        let all = run_with_output(base.clone()).unwrap();
+        let all = run_with_output(env, base.clone()).unwrap();
         assert_eq!(all.messages.len(), 4);
         let first_id = all.messages[0].id.to_string();
 
         // Page after the first message, limited to 1 → "Message 2", and the
         // continuation cursor must point just past it, not at EOF.
-        let page1 = run_with_output(HistoryOptions {
-            after_id: Some(first_id),
-            count: 1,
-            ..base.clone()
-        })
+        let page1 = run_with_output(
+            env,
+            HistoryOptions {
+                after_id: Some(first_id),
+                count: 1,
+                ..base.clone()
+            },
+        )
         .unwrap();
         assert_eq!(page1.messages.len(), 1);
         assert_eq!(page1.messages[0].body, "Message 2");
-        let file_size = std::fs::metadata(channel_path("test-after-id"))
+        let file_size = std::fs::metadata(env.paths.channel_path("test-after-id"))
             .unwrap()
             .len();
         assert!(
@@ -1203,10 +1206,13 @@ mod tests {
         );
 
         // Continuing from that cursor must yield messages 3 and 4, not skip them.
-        let page2 = run_with_output(HistoryOptions {
-            after_offset: Some(page1.next_offset),
-            ..base
-        })
+        let page2 = run_with_output(
+            env,
+            HistoryOptions {
+                after_offset: Some(page1.next_offset),
+                ..base
+            },
+        )
         .unwrap();
         let bodies: Vec<String> = page2.messages.iter().map(|m| m.body.clone()).collect();
         assert_eq!(bodies, vec!["Message 3", "Message 4"]);

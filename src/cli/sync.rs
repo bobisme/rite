@@ -533,12 +533,15 @@ struct SyncCommitOutput {
 }
 
 /// Commit all uncommitted changes in the data directory.
-pub fn commit(message: Option<String>, format: OutputFormat) -> Result<()> {
-    let dir = data_dir();
+pub fn commit(env: &crate::env::Env, message: Option<String>, format: OutputFormat) -> Result<()> {
+    let dir = env.paths.data_dir().to_path_buf();
     let msg = match message {
         Some(m) => m,
         None => {
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let now = env
+                .now()
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S");
             let host = std::process::Command::new("hostname")
                 .output()
                 .ok()

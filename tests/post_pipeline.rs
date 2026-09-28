@@ -9,7 +9,6 @@ mod common;
 
 use common::{TestProject, TuiHarness};
 use serde_json::Value;
-use serial_test::serial;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -210,7 +209,6 @@ fn cli_send_has_every_effect() {
 /// The Telegram bridge posts through `run_with_attachments`, called here in
 /// process exactly as the bridge calls it.
 #[test]
-#[serial]
 fn telegram_post_has_every_effect_and_is_not_pushed_back_to_the_bridge() {
     let mut fx = fixture("post-telegram");
     // The bridge's own agent has a live session too. The post must not be
@@ -222,12 +220,11 @@ fn telegram_post_has_every_effect_and_is_not_pushed_back_to_the_bridge() {
 
     // It names the bridge's agent as well, so only the sender rule stops it.
     let body = format!("@{TARGET} @bridge-owner from telegram");
-    // SAFETY: #[serial] — no other test in this binary touches the env
-    // concurrently; subprocess-driven tests pass RITE_DATA_DIR explicitly.
-    unsafe {
-        std::env::set_var("RITE_DATA_DIR", fx.project.data_path());
-    }
+    // The bridge hands its Env down; this one is over the fixture's data
+    // directory, so the process environment is left alone.
+    let env = rite::env::Env::new(rite::env::Clock::System, fx.project.data_path());
     let result = rite::cli::send::run_with_attachments(
+        &env,
         "general".to_string(),
         body.clone(),
         None,
@@ -236,9 +233,6 @@ fn telegram_post_has_every_effect_and_is_not_pushed_back_to_the_bridge() {
         false,
         Some("bridge-owner"),
     );
-    unsafe {
-        std::env::remove_var("RITE_DATA_DIR");
-    }
     result.unwrap();
 
     let id = posted_id(&fx.project, &body);

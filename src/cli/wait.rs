@@ -776,7 +776,7 @@ mod tests {
     }
 
     fn test_message(agent: &str, channel: &str, body: &str) -> Message {
-        Message::new(agent, channel, body, chrono::Utc::now())
+        Message::new(agent, channel, body, chrono::Utc::now(), ulid::Ulid::new())
     }
 
     /// A `WaitFilters` with everything off, ready to be narrowed per test.

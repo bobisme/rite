@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::follow::ChannelFollower;
-use crate::core::identity::resolve_agent;
 use crate::core::message::{Message, read_last_n_messages};
-use crate::core::project::{channel_path, channels_dir, claims_path, state_path, statuses_path};
 use crate::core::status::AgentStatusEntry;
+use crate::env::Env;
 use crate::storage::jsonl::read_records;
 use crate::storage::state::ProjectState;
 use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
@@ -37,6 +36,9 @@ pub struct AgentInfo {
 
 pub struct App {
     current_agent: Option<String>,
+    /// The environment `main` built: where the store is, and who is at
+    /// the keyboard.
+    env: Env,
     channels: Vec<String>,
     dm_channels: Vec<String>,
     selected_channel: usize,
@@ -98,11 +100,11 @@ pub enum Focus {
 }
 
 impl App {
-    pub fn new(initial_channel: Option<String>) -> Result<Self> {
+    pub fn new(env: Env, initial_channel: Option<String>) -> Result<Self> {
         // Get agent from env var (no explicit flag for TUI)
-        let current_agent = resolve_agent(None);
+        let current_agent = env.resolve_agent(None);
 
-        let (channels, dm_channels) = list_channels()?;
+        let (channels, dm_channels) = list_channels(&env)?;
 
         // Find initial channel index (search in both channels and DMs)
         let selected_channel = if let Some(ch) = &initial_channel {
@@ -121,9 +123,10 @@ impl App {
         };
 
         // Capture initial file sizes for new message indicators
-        let initial_sizes = capture_channel_sizes(&channels, &dm_channels);
+        let initial_sizes = capture_channel_sizes(&env, &channels, &dm_channels);
 
         let mut app = Self {
+            env,
             current_agent,
             channels,
             dm_channels,
@@ -172,7 +175,7 @@ impl App {
         crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
 
         // Set up file watcher
-        let channels_path = channels_dir();
+        let channels_path = self.env.paths.channels_dir();
         let (_watcher, rx) = watch_directory(&channels_path)?;
 
         let result = self.run_loop(terminal, &rx);
@@ -520,7 +523,7 @@ impl App {
 
     fn load_messages(&mut self) -> Result<()> {
         if let Some(channel) = self.current_channel() {
-            let path = channel_path(&channel);
+            let path = self.env.paths.channel_path(&channel);
             let (follower, mut live) = ChannelFollower::at_end(&path)?;
             live.drain(..live.len().saturating_sub(100));
             self.messages = live;
@@ -541,7 +544,7 @@ impl App {
 
     fn refresh_messages(&mut self) -> Result<()> {
         if let Some(channel) = self.current_channel() {
-            let path = channel_path(&channel);
+            let path = self.env.paths.channel_path(&channel);
             let new_msgs = self.channel_follower.poll(&path)?.messages;
 
             self.messages.extend(new_msgs);
@@ -569,7 +572,7 @@ impl App {
     }
 
     fn refresh_channels(&mut self) -> Result<()> {
-        let (channels, dm_channels) = list_channels()?;
+        let (channels, dm_channels) = list_channels(&self.env)?;
 
         // Preserve the current selection if possible
         let current_name = self.current_channel();
@@ -592,7 +595,7 @@ impl App {
         // Update initial sizes for new channels
         for channel in self.channels.iter().chain(self.dm_channels.iter()) {
             if !self.initial_sizes.contains_key(channel) {
-                let path = channel_path(channel);
+                let path = self.env.paths.channel_path(channel);
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 self.initial_sizes.insert(channel.clone(), size);
             }
@@ -603,7 +606,7 @@ impl App {
 
     fn clear_separator_and_mark_read(&mut self, channel: &str) {
         // Mark all messages as read by updating initial_sizes
-        let path = channel_path(channel);
+        let path = self.env.paths.channel_path(channel);
         let current_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.initial_sizes.insert(channel.to_string(), current_size);
 
@@ -625,7 +628,7 @@ impl App {
         let current_channel = self.current_channel();
 
         for channel in all_channels {
-            let path = channel_path(&channel);
+            let path = self.env.paths.channel_path(&channel);
             let current_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let initial_size = self.initial_sizes.get(&channel).copied().unwrap_or(0);
 
@@ -662,7 +665,7 @@ impl App {
         use notify_rust::Notification;
 
         // Read the latest message to show in notification (best effort)
-        let path = channel_path(channel);
+        let path = self.env.paths.channel_path(channel);
         let messages: Vec<Message> = read_last_n_messages(&path, 1).unwrap_or_default();
 
         let (summary, body) = if let Some(msg) = messages.last() {
@@ -703,8 +706,6 @@ impl App {
     }
 
     fn update_agent_statuses(&mut self) {
-        use chrono::Utc;
-
         // Rate limit: only update every 2 seconds
         if let Some(last_update) = self.last_agent_update
             && last_update.elapsed() < Duration::from_secs(2)
@@ -713,21 +714,21 @@ impl App {
         }
         self.last_agent_update = Some(std::time::Instant::now());
 
-        let now = Utc::now();
+        let now = self.env.now();
         let mut agent_map: std::collections::HashMap<String, (AgentStatus, Option<String>)> =
             std::collections::HashMap::new();
 
         // 1) Read claims for presence (online/afk)
         //    An agent is Online if they hold ANY active claim, not just agent:// claims.
         // A display: whatever part of the log could be read.
-        if let Ok(claims) = claimset::read_for_display(&claims_path()) {
+        if let Ok(claims) = claimset::read_for_display(&self.env.paths.claims_path()) {
             for (agent, status) in claim_presence(&claims, now) {
                 agent_map.insert(agent, (status, None));
             }
         }
 
         // 2) Read statuses.jsonl for status messages (overlay onto claims)
-        if let Ok(all_entries) = read_records::<AgentStatusEntry>(&statuses_path()) {
+        if let Ok(all_entries) = read_records::<AgentStatusEntry>(&self.env.paths.statuses_path()) {
             // Latest status per agent
             let latest = crate::core::statuses::latest_per_agent(all_entries);
 
@@ -738,13 +739,13 @@ impl App {
                     Some(entry.message.clone())
                 };
 
-                if entry.is_valid(Utc::now()) {
+                if entry.is_valid(now) {
                     // Active status: ensure agent is shown as Online with message
                     agent_map
                         .entry(entry.agent)
                         .and_modify(|(_, m)| *m = msg.clone())
                         .or_insert((AgentStatus::Online, msg));
-                } else if entry.is_recently_expired(Utc::now()) {
+                } else if entry.is_recently_expired(now) {
                     // Recently expired status: add message if agent already in map
                     agent_map.entry(entry.agent).and_modify(|(_, m)| {
                         if m.is_none() {
@@ -802,7 +803,7 @@ impl App {
         }
 
         // Count messages that were present when TUI started
-        let path = channel_path(channel);
+        let path = self.env.paths.channel_path(channel);
         let current_size = std::fs::metadata(&path).map(|m| m.len()).ok()?;
 
         if current_size <= initial_size {
@@ -856,7 +857,6 @@ impl App {
     }
 
     fn send_input_message(&mut self) -> Result<()> {
-        use crate::core::identity::require_agent;
         use crate::core::post::Draft;
 
         // Get message text from input (join lines and trim)
@@ -875,13 +875,13 @@ impl App {
 
         // Get user from $USER environment variable
         let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-        let agent_name = require_agent(Some(&user))?;
+        let agent_name = self.env.require_agent(Some(&user))?;
 
         // The same post pipeline as `rite send`. The append happens here; the
         // hooks, pushes and auto-commit run in a detached child, so they
         // neither freeze the event loop nor die when the UI exits.
         crate::cli::post::post_detached(
-            &crate::env::Env::from_process(),
+            &self.env,
             Draft {
                 agent: agent_name,
                 channel,
@@ -992,13 +992,13 @@ impl App {
     }
 }
 
-fn list_channels() -> Result<(Vec<String>, Vec<String>)> {
-    let channels = channels_dir();
+fn list_channels(env: &Env) -> Result<(Vec<String>, Vec<String>)> {
+    let channels = env.paths.channels_dir();
     let mut public_channels: Vec<(String, std::time::SystemTime)> = Vec::new();
     let mut dm_channels: Vec<(String, std::time::SystemTime)> = Vec::new();
 
     // Load closed channels list from state
-    let state_file = ProjectState::new(state_path());
+    let state_file = ProjectState::new(env.paths.state_path());
     let state = state_file.load()?;
     let closed_channels = &state.closed_channels;
 
@@ -1046,13 +1046,14 @@ fn list_channels() -> Result<(Vec<String>, Vec<String>)> {
 
 /// Capture initial file sizes for all channels
 fn capture_channel_sizes(
+    env: &Env,
     channels: &[String],
     dm_channels: &[String],
 ) -> std::collections::HashMap<String, u64> {
     let mut sizes = std::collections::HashMap::new();
 
     for channel in channels.iter().chain(dm_channels.iter()) {
-        let path = channel_path(channel);
+        let path = env.paths.channel_path(channel);
         if let Ok(meta) = std::fs::metadata(&path) {
             sizes.insert(channel.clone(), meta.len());
         }
@@ -1146,7 +1147,13 @@ mod claim_presence_tests {
     fn lapsed_claims_mark_afk_for_one_day_and_never_subagents() {
         let now = Utc::now();
         let lapsed = |agent: &str, pattern: &str, age_secs: i64| {
-            let mut c = FileClaim::new(agent, vec![pattern.to_string()], 60, Utc::now());
+            let mut c = FileClaim::new(
+                agent,
+                vec![pattern.to_string()],
+                60,
+                Utc::now(),
+                ulid::Ulid::new(),
+            );
             c.ts = now - Duration::seconds(age_secs);
             c.expires_at = now - Duration::seconds(1);
             c
@@ -1240,26 +1247,22 @@ mod legacy_differential {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::{Clock, Identity};
     use crossterm::event::{KeyCode, KeyModifiers};
-    use serial_test::serial;
-    use std::env;
     use std::fs;
     use tempfile::TempDir;
 
-    const DATA_DIR_ENV_VAR: &str = "RITE_DATA_DIR";
+    /// An Env over `temp` acting as test-agent, without touching the
+    /// process environment.
+    fn test_env(temp: &TempDir) -> Env {
+        Env::new(Clock::System, temp.path()).with_identity(Identity::named("test-agent"))
+    }
 
     #[test]
-    #[serial]
     fn test_ctrl_h_toggles_system_visibility() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
 
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-            env::set_var("RITE_AGENT", "test-agent");
-        }
-
-        let mut app = App::new(None).unwrap();
+        let mut app = App::new(test_env(&temp), None).unwrap();
         // Hidden by default, matching `rite history`.
         assert!(app.hide_system_messages());
 
@@ -1272,23 +1275,11 @@ mod tests {
         app.handle_key(KeyCode::Char('h'), KeyModifiers::CONTROL)
             .unwrap();
         assert!(app.hide_system_messages());
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-            env::remove_var("RITE_AGENT");
-        }
     }
 
     #[test]
-    #[serial]
     fn test_refresh_channels_picks_up_new_channels() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-            env::set_var("RITE_AGENT", "test-agent");
-        }
 
         // Create channels directory
         let channels_dir = temp.path().join("channels");
@@ -1302,7 +1293,7 @@ mod tests {
         .unwrap();
 
         // Create app - should see only general
-        let mut app = App::new(None).unwrap();
+        let mut app = App::new(test_env(&temp), None).unwrap();
         assert_eq!(app.channels.len(), 1);
         assert_eq!(app.channels[0], "general");
 
@@ -1318,23 +1309,11 @@ mod tests {
         assert_eq!(app.channels.len(), 2);
         assert!(app.channels.contains(&"general".to_string()));
         assert!(app.channels.contains(&"new-channel".to_string()));
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-            env::remove_var("RITE_AGENT");
-        }
     }
 
     #[test]
-    #[serial]
     fn test_refresh_channels_preserves_selection() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-            env::set_var("RITE_AGENT", "test-agent");
-        }
 
         let channels_dir = temp.path().join("channels");
         fs::create_dir_all(&channels_dir).unwrap();
@@ -1343,7 +1322,7 @@ mod tests {
         fs::write(channels_dir.join("general.jsonl"), "").unwrap();
         fs::write(channels_dir.join("backend.jsonl"), "").unwrap();
 
-        let mut app = App::new(Some("backend".to_string())).unwrap();
+        let mut app = App::new(test_env(&temp), Some("backend".to_string())).unwrap();
         assert_eq!(app.selected_channel, 1); // backend is second after general
 
         // Create a new channel
@@ -1356,10 +1335,5 @@ mod tests {
 
         assert_eq!(before_name, after_name);
         assert_eq!(after_name, "backend");
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-            env::remove_var("RITE_AGENT");
-        }
     }
 }

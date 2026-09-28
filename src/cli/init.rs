@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::OutputFormat;
 use super::output::{CommandOutput, emit};
-use crate::core::project::{data_dir, ensure_data_dir};
+use crate::env::Env;
 
 /// Output of `init`.
 #[derive(Debug, Serialize)]
@@ -42,11 +42,11 @@ impl CommandOutput for InitOutput {
 ///
 /// This creates the global data directory structure if it doesn't exist.
 /// Safe to run multiple times - will just report the existing path.
-pub fn run(format: OutputFormat) -> Result<()> {
-    let path = data_dir();
+pub fn run(env: &Env, format: OutputFormat) -> Result<()> {
+    let path = env.paths.data_dir();
     let existed = path.exists();
 
-    ensure_data_dir()?;
+    env.paths.ensure_data_dir()?;
 
     emit(
         &InitOutput {
@@ -60,53 +60,31 @@ pub fn run(format: OutputFormat) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::project::{DATA_DIR_ENV_VAR, channels_dir, claims_path, state_path};
-    use serial_test::serial;
-    use std::env;
+    use crate::env::Clock;
     use tempfile::TempDir;
 
     #[test]
-    #[serial]
     fn test_init_creates_structure() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
+        let env = Env::new(Clock::System, temp.path().join("data"));
 
-        // Override data dir for test
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-        }
+        run(&env, crate::cli::OutputFormat::Text).unwrap();
 
-        run(crate::cli::OutputFormat::Text).unwrap();
-
-        assert!(data_dir().exists());
-        assert!(channels_dir().exists());
-        assert!(claims_path().parent().unwrap().exists());
-        assert!(state_path().parent().unwrap().exists());
-
-        // Cleanup
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-        }
+        assert!(env.paths.data_dir().exists());
+        assert!(env.paths.channels_dir().exists());
+        assert!(env.paths.claims_path().parent().unwrap().exists());
+        assert!(env.paths.state_path().parent().unwrap().exists());
     }
 
     #[test]
-    #[serial]
     fn test_init_idempotent() {
         let temp = TempDir::new().unwrap();
-        let temp_path = temp.path().to_str().unwrap();
-
-        unsafe {
-            env::set_var(DATA_DIR_ENV_VAR, temp_path);
-        }
+        let env = Env::new(Clock::System, temp.path().join("data"));
 
         // Run twice - should succeed both times
-        run(crate::cli::OutputFormat::Text).unwrap();
-        run(crate::cli::OutputFormat::Text).unwrap();
+        run(&env, crate::cli::OutputFormat::Text).unwrap();
+        run(&env, crate::cli::OutputFormat::Text).unwrap();
 
-        assert!(data_dir().exists());
-
-        unsafe {
-            env::remove_var(DATA_DIR_ENV_VAR);
-        }
+        assert!(env.paths.data_dir().exists());
     }
 }

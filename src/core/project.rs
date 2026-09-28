@@ -241,6 +241,11 @@ impl Paths {
         self.data_dir.join("index.sqlite")
     }
 
+    /// The content-addressed attachment cache.
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.data_dir.join("attachments")
+    }
+
     /// Hook definitions.
     pub fn hooks_path(&self) -> PathBuf {
         self.data_dir.join("hooks.jsonl")

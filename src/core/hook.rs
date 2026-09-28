@@ -143,10 +143,11 @@ impl QueuedTrigger {
         agent: impl Into<String>,
         dedup_key: impl Into<String>,
         now: DateTime<Utc>,
+        id: Ulid,
     ) -> Self {
         Self {
             ts: now,
-            id: Ulid::new(),
+            id,
             hook_id: hook_id.into(),
             channel: channel.into(),
             message_id: message_id.into(),
@@ -434,12 +435,12 @@ pub fn shell_display(cmd: &[String]) -> String {
 }
 
 impl Hook {
-    /// Generate a terse hook ID using ULID.
+    /// Generate a terse hook ID from the caller's fresh ULID `seed`.
     ///
     /// Takes last 3 chars of ULID (Crockford base32), lowercased, prefixed with "hk-".
     /// Checks for collisions against existing IDs; extends length if needed.
-    pub fn generate_id(existing_ids: &[String]) -> String {
-        let ulid_str = ulid::Ulid::new().to_string().to_lowercase();
+    pub fn generate_id(existing_ids: &[String], seed: Ulid) -> String {
+        let ulid_str = seed.to_string().to_lowercase();
         let chars: Vec<char> = ulid_str.chars().collect();
 
         // Try 3 chars, then 4, then 5, etc.
@@ -497,7 +498,7 @@ mod tests {
 
     #[test]
     fn test_generate_id_format() {
-        let id = Hook::generate_id(&[]);
+        let id = Hook::generate_id(&[], ulid::Ulid::new());
         assert!(id.starts_with("hk-"));
         // "hk-" + 3 chars = 6 total
         assert_eq!(id.len(), 6);
@@ -506,9 +507,9 @@ mod tests {
     #[test]
     fn test_generate_id_avoids_collision() {
         // Generate first ID
-        let id1 = Hook::generate_id(&[]);
+        let id1 = Hook::generate_id(&[], ulid::Ulid::new());
         // Generate second ID with first as existing — should be different
-        let id2 = Hook::generate_id(&[id1.clone()]);
+        let id2 = Hook::generate_id(&[id1.clone()], ulid::Ulid::new());
         assert_ne!(id1, id2);
     }
 
@@ -891,7 +892,15 @@ mod tests {
 
     #[test]
     fn test_queued_trigger_roundtrip_and_delivery() {
-        let entry = QueuedTrigger::new("hk-abc", "rite", "01ABC", "sender", "deadbeef", Utc::now());
+        let entry = QueuedTrigger::new(
+            "hk-abc",
+            "rite",
+            "01ABC",
+            "sender",
+            "deadbeef",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         assert!(!entry.delivered);
 
         let json = serde_json::to_string(&entry).unwrap();

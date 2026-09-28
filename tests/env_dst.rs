@@ -29,7 +29,7 @@ use rite::cli::{claim, hooks, post, sessions};
 use rite::core::claims::{self as claimset};
 use rite::core::post::Draft;
 use rite::core::session::{self, SessionRecord, occupancy_pattern};
-use rite::env::{Clock, Env};
+use rite::env::{Clock, Env, Identity, Ids};
 use rite::storage::jsonl::read_records;
 
 const WORKER: &str = "worker";
@@ -172,9 +172,19 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_ids(Ids::System)
+    }
+
+    /// A world whose ids come from `seed`: with the manual clock, every byte
+    /// it writes is a function of the plan and the seed.
+    fn seeded(seed: u64) -> Self {
+        Self::with_ids(Ids::seeded(seed))
+    }
+
+    fn with_ids(ids: Ids) -> Self {
         let temp = tempfile::TempDir::new().unwrap();
         let clock = Clock::manual(t0());
-        let env = Env::new(clock.clone(), temp.path().join("data"));
+        let env = Env::new(clock.clone(), temp.path().join("data")).with_ids(ids);
         env.paths.ensure_data_dir().unwrap();
         Self {
             _temp: temp,
@@ -308,10 +318,15 @@ fn check(world: &World, model: &Model, fail: &dyn Fn(String) -> String) {
     }
 }
 
-fn run(seed: u64, len: usize) {
+/// Drive the plan for `seed` through a world seeded with `seed`, checking
+/// the oracle after every step, and hand the world back for inspection.
+///
+/// The hook runs in `/`, not the world's temp dir, because its `cwd` is
+/// stored in the hooks log and two worlds must write the same bytes.
+fn run(seed: u64, len: usize) -> World {
     let plan = generate(seed, len);
-    let world = World::new();
-    world.add_worker_hook(world._temp.path());
+    let world = World::seeded(seed);
+    world.add_worker_hook(Path::new("/"));
     let mut model = Model::default();
 
     for (i, step) in plan.iter().enumerate() {
@@ -345,6 +360,25 @@ fn run(seed: u64, len: usize) {
         }
         check(&world, &model, &fail);
     }
+    world
+}
+
+/// Every file under `dir`, by path relative to it, with its bytes.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(dir).unwrap().display().to_string();
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -396,6 +430,40 @@ const STEPS: usize = 30;
 fn send_hook_session_cycle_matches_the_model() {
     for seed in SEEDS {
         run(seed, STEPS);
+    }
+}
+
+/// A seed is a complete description of a run: replaying it writes the same
+/// logs, byte for byte. The clock is manual and every id comes from the
+/// `Env`'s seeded source, so a failing seed replays exactly, down to message
+/// and claim ids.
+#[test]
+fn a_seeded_plan_replays_byte_for_byte() {
+    for seed in SEEDS {
+        let first = run(seed, STEPS);
+        let second = run(seed, STEPS);
+        let (a, b) = (
+            snapshot(first.env.paths.data_dir()),
+            snapshot(second.env.paths.data_dir()),
+        );
+        assert!(
+            a.keys().any(|k| k.ends_with("claims.jsonl")) && a.len() > 2,
+            "seed {seed}: the run wrote too little to compare: {:?}",
+            a.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "seed {seed}: the replay wrote different files"
+        );
+        for (name, bytes) in &a {
+            assert!(
+                bytes == &b[name],
+                "seed {seed}: {name} differs on replay:\n--- first\n{}\n--- second\n{}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(&b[name])
+            );
+        }
     }
 }
 
@@ -451,6 +519,39 @@ fn a_claim_blocks_until_its_ttl_then_another_agent_stakes() {
     assert!(stake("bob").is_err(), "alice's claim is still held");
     world.clock.advance(Duration::seconds(1));
     stake("bob").unwrap();
+}
+
+/// With no `--agent`, the acting agent is the `Env`'s captured identity,
+/// not whatever `RITE_AGENT` the test process happens to have: a test names
+/// its actor without `set_var`, so it needs no `#[serial]`.
+#[test]
+fn the_env_identity_names_the_actor_without_set_var() {
+    let mut world = World::new();
+    world.env = world
+        .env
+        .clone()
+        .with_identity(Identity::named("env-identity-carol"));
+    claim::claim(
+        &world.env,
+        claim::ClaimOptions {
+            patterns: vec!["bone://p/bn-9".to_string()],
+            ttl: 60,
+            message: None,
+            extend: None,
+            agent: None,
+            format: OutputFormat::Text,
+        },
+    )
+    .unwrap();
+    let set = claimset::read_for_decision(&world.env.paths.claims_path()).unwrap();
+    let holder = set
+        .holders("bone://p/bn-9", world.env.now())
+        .next()
+        .cloned();
+    assert_eq!(
+        holder.map(|c| c.agent).as_deref(),
+        Some("env-identity-carol")
+    );
 }
 
 // ---------------------------------------------------------------------------

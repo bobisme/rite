@@ -72,19 +72,21 @@ pub struct Message {
 }
 
 impl Message {
-    /// Create a new message stamped `now`, with a fresh ULID.
+    /// Create a new message stamped `now` with id `id` (the caller draws
+    /// it: core never mints ids).
     pub fn new(
         agent: impl Into<String>,
         channel: impl Into<String>,
         body: impl Into<String>,
         now: DateTime<Utc>,
+        id: Ulid,
     ) -> Self {
         let body = body.into();
         let mentions = extract_mentions(&body);
 
         Self {
             ts: now,
-            id: Ulid::new(),
+            id,
             agent: agent.into(),
             channel: channel.into(),
             body,
@@ -665,7 +667,13 @@ mod tests {
 
     #[test]
     fn test_message_roundtrip() {
-        let msg = Message::new("TestAgent", "general", "Hello, world!", Utc::now());
+        let msg = Message::new(
+            "TestAgent",
+            "general",
+            "Hello, world!",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
 
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: Message = serde_json::from_str(&json).unwrap();
@@ -682,8 +690,8 @@ mod tests {
 
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("channel.jsonl");
-        let m1 = Message::new("agent", "channel", "one", Utc::now());
-        let m2 = Message::new("agent", "channel", "two", Utc::now());
+        let m1 = Message::new("agent", "channel", "one", Utc::now(), ulid::Ulid::new());
+        let m2 = Message::new("agent", "channel", "two", Utc::now(), ulid::Ulid::new());
         crate::storage::jsonl::append_record(&path, &m1).unwrap();
         crate::storage::jsonl::append_record(&path, &m2).unwrap();
 
@@ -705,9 +713,15 @@ mod tests {
 
     #[test]
     fn test_reply_to_round_trips() {
-        let parent = Message::new("asker", "general", "who owns review 42?", Utc::now());
-        let reply =
-            Message::new("answerer", "general", "I do", Utc::now()).with_reply_to(parent.id);
+        let parent = Message::new(
+            "asker",
+            "general",
+            "who owns review 42?",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
+        let reply = Message::new("answerer", "general", "I do", Utc::now(), ulid::Ulid::new())
+            .with_reply_to(parent.id);
 
         let json = serde_json::to_string(&reply).unwrap();
         assert!(json.contains("reply_to"));
@@ -722,7 +736,13 @@ mod tests {
     /// `reply_to` key, so its bytes match what a pre-threading rite wrote.
     #[test]
     fn test_absent_reply_to_is_not_serialized() {
-        let msg = Message::new("agent", "general", "top level", Utc::now());
+        let msg = Message::new(
+            "agent",
+            "general",
+            "top level",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let json = serde_json::to_string(&msg).unwrap();
 
         assert!(!json.contains("reply_to"), "{}", json);
@@ -782,7 +802,7 @@ mod tests {
     /// indexes anchors must see `None`, or it loops.
     #[test]
     fn test_self_reference_is_not_a_parent() {
-        let mut msg = Message::new("agent", "general", "me", Utc::now());
+        let mut msg = Message::new("agent", "general", "me", Utc::now(), ulid::Ulid::new());
         msg.reply_to = Some(msg.id);
 
         assert_eq!(msg.parent_id(), None);
@@ -801,9 +821,21 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("channel.jsonl");
 
-        let parent = Message::new("asker", "channel", "question", Utc::now());
-        let reply =
-            Message::new("answerer", "channel", "answer", Utc::now()).with_reply_to(parent.id);
+        let parent = Message::new(
+            "asker",
+            "channel",
+            "question",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
+        let reply = Message::new(
+            "answerer",
+            "channel",
+            "answer",
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_reply_to(parent.id);
         crate::storage::jsonl::append_record(&path, &parent).unwrap();
         crate::storage::jsonl::append_record(&path, &reply).unwrap();
 
@@ -851,9 +883,21 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("channel.jsonl");
 
-        let parent = Message::new("asker", "channel", "question", Utc::now());
-        let reply =
-            Message::new("answerer", "channel", "answer", Utc::now()).with_reply_to(parent.id);
+        let parent = Message::new(
+            "asker",
+            "channel",
+            "question",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
+        let reply = Message::new(
+            "answerer",
+            "channel",
+            "answer",
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_reply_to(parent.id);
         crate::storage::jsonl::append_record(&path, &parent).unwrap();
         crate::storage::jsonl::append_record(&path, &reply).unwrap();
 
@@ -885,12 +929,17 @@ mod tests {
 
     #[test]
     fn test_message_with_meta() {
-        let msg = Message::new("Agent", "general", "Claiming files", Utc::now()).with_meta(
-            MessageMeta::Claim {
-                patterns: vec!["src/**/*.rs".to_string()],
-                ttl_secs: 3600,
-            },
-        );
+        let msg = Message::new(
+            "Agent",
+            "general",
+            "Claiming files",
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_meta(MessageMeta::Claim {
+            patterns: vec!["src/**/*.rs".to_string()],
+            ttl_secs: 3600,
+        });
 
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("claim"));
@@ -899,8 +948,14 @@ mod tests {
 
     #[test]
     fn test_message_with_labels() {
-        let msg = Message::new("Agent", "general", "Bug fix ready", Utc::now())
-            .with_labels(vec!["bug".to_string(), "ready-for-review".to_string()]);
+        let msg = Message::new(
+            "Agent",
+            "general",
+            "Bug fix ready",
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_labels(vec!["bug".to_string(), "ready-for-review".to_string()]);
 
         assert!(msg.has_label("bug"));
         assert!(msg.has_label("ready-for-review"));
@@ -917,12 +972,18 @@ mod tests {
 
     #[test]
     fn test_message_with_attachments() {
-        let msg =
-            Message::new("Agent", "general", "See attached", Utc::now()).with_attachments(vec![
-                Attachment::file("config", "src/config.rs"),
-                Attachment::inline("snippet", "fn main() {}", Some("rust".to_string())),
-                Attachment::url("docs", "https://example.com/docs"),
-            ]);
+        let msg = Message::new(
+            "Agent",
+            "general",
+            "See attached",
+            Utc::now(),
+            ulid::Ulid::new(),
+        )
+        .with_attachments(vec![
+            Attachment::file("config", "src/config.rs"),
+            Attachment::inline("snippet", "fn main() {}", Some("rust".to_string())),
+            Attachment::url("docs", "https://example.com/docs"),
+        ]);
 
         assert_eq!(msg.attachments.len(), 3);
 
@@ -938,7 +999,7 @@ mod tests {
 
     #[test]
     fn test_has_any_label() {
-        let msg = Message::new("Agent", "general", "Test", Utc::now())
+        let msg = Message::new("Agent", "general", "Test", Utc::now(), ulid::Ulid::new())
             .with_labels(vec!["bug".to_string(), "urgent".to_string()]);
 
         assert!(msg.has_any_label(&["bug".to_string(), "feature".to_string()]));
@@ -949,7 +1010,13 @@ mod tests {
 
     #[test]
     fn test_labels_not_serialized_when_empty() {
-        let msg = Message::new("Agent", "general", "No labels", Utc::now());
+        let msg = Message::new(
+            "Agent",
+            "general",
+            "No labels",
+            Utc::now(),
+            ulid::Ulid::new(),
+        );
         let json = serde_json::to_string(&msg).unwrap();
         // Empty vecs should not appear in JSON output
         assert!(!json.contains("\"labels\""));
@@ -1231,8 +1298,8 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("channel.jsonl");
 
-        let before = Message::new("agent", "channel", "before", Utc::now());
-        let after = Message::new("agent", "channel", "after", Utc::now());
+        let before = Message::new("agent", "channel", "before", Utc::now(), ulid::Ulid::new());
+        let after = Message::new("agent", "channel", "after", Utc::now(), ulid::Ulid::new());
         crate::storage::jsonl::append_record(&path, &before).unwrap();
 
         // A message a newer rite could write: unknown meta type + unknown field.
@@ -1270,7 +1337,7 @@ mod tests {
 
         crate::storage::jsonl::append_record(
             &path,
-            &Message::new("agent", "channel", "good", Utc::now()),
+            &Message::new("agent", "channel", "good", Utc::now(), ulid::Ulid::new()),
         )
         .unwrap();
 

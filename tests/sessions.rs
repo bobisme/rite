@@ -391,6 +391,217 @@ fn renew_extends_the_claim_from_the_bridge() {
     );
 }
 
+/// bn-v0qq: `-q` on `attach`/`detach` used to print a Rust `Debug` dump of
+/// the JSON value (`Object {"advice": Array [...], ...}`) instead of
+/// nothing, because these commands never checked `-q` at all and their
+/// `--format text` fallback (the now-deleted `cli::format::format_output`)
+/// was a raw `serde_json::Value` debug-print (see
+/// `sessions_text_output_has_no_debug_dump` below for the fix to *that*).
+/// `reserve` and `renew` had the identical `-q` bug. This pins the fix for
+/// all four: under `-q`, in the default (non-tty, so `text`) format, stdout
+/// is empty and the command still succeeds.
+#[test]
+fn reserve_attach_renew_detach_are_silent_under_quiet() {
+    let mut project = TestProject::with_name("sessions-quiet-reserve");
+    let agent = project.agent("codex-q");
+
+    let reserved = agent.run(&["sessions", "reserve", "--harness", "codex", "-q"]);
+    reserved.assert_success();
+    assert_eq!(
+        reserved.stdout_str(),
+        "",
+        "reserve -q must print nothing, got: {:?}",
+        reserved.stdout_str()
+    );
+    assert_eq!(reserved.stderr_str(), "");
+
+    // Get the attachment id the documented way for a script under -q: ask
+    // for --format json, unaffected by quiet.
+    let listed = json(&agent.run(&["sessions", "list", "--all", "--format", "json"]));
+    let attachment_id = listed["sessions"][0]["attachment_id"]
+        .as_str()
+        .expect("a reservation is listed")
+        .to_string();
+
+    let attached = agent.run(&[
+        "sessions",
+        "attach",
+        "--attachment",
+        &attachment_id,
+        "--session",
+        "sid-quiet",
+        "-q",
+    ]);
+    attached.assert_success();
+    assert_eq!(attached.stdout_str(), "");
+    assert_eq!(attached.stderr_str(), "");
+
+    let renewed = agent.run(&["sessions", "renew", "--attachment", &attachment_id, "-q"]);
+    renewed.assert_success();
+    assert_eq!(renewed.stdout_str(), "");
+    assert_eq!(renewed.stderr_str(), "");
+
+    // Detach needs no identity, like the other detach tests above.
+    let detached = project.run_rite_with_env(
+        &["sessions", "detach", "--attachment", &attachment_id, "-q"],
+        None,
+    );
+    detached.assert_success();
+    assert_eq!(detached.stdout_str(), "");
+    assert_eq!(detached.stderr_str(), "");
+}
+
+/// The direct-attach path (no prior `reserve`), and detach by `--session`
+/// rather than `--attachment`: the two invocations bn-v0qq's repro used
+/// verbatim.
+#[test]
+fn direct_attach_and_detach_by_session_are_silent_under_quiet() {
+    let mut project = TestProject::with_name("sessions-quiet-direct");
+    let agent = project.agent("codex-qd");
+
+    let attached = agent.run(&[
+        "sessions",
+        "attach",
+        "--harness",
+        "codex",
+        "--session",
+        "sid-direct",
+        "-q",
+    ]);
+    attached.assert_success();
+    assert_eq!(attached.stdout_str(), "");
+
+    let detached = project.run_rite_with_env(
+        &["sessions", "detach", "--session", "sid-direct", "-q"],
+        None,
+    );
+    detached.assert_success();
+    assert_eq!(detached.stdout_str(), "");
+}
+
+/// `-q` never touches `--format json`: that stays the documented way for a
+/// script to get a result (e.g. the attachment id) without parsing text,
+/// quiet or not (see the doc comment on `cli::output::is_quiet`).
+#[test]
+fn quiet_does_not_suppress_format_json() {
+    let mut project = TestProject::with_name("sessions-quiet-json");
+    let agent = project.agent("codex-qj");
+
+    let out = agent.run(&[
+        "sessions",
+        "reserve",
+        "--harness",
+        "codex",
+        "-q",
+        "--format",
+        "json",
+    ]);
+    out.assert_success();
+    let v = json(&out);
+    assert!(
+        v["attachment_id"].is_string(),
+        "the id must still come through --format json even with -q: {}",
+        out.stdout_str()
+    );
+}
+
+/// Without `-q`, these commands still report something in the default
+/// format — guards against a fix that goes too far and silences everything
+/// regardless of the flag.
+#[test]
+fn without_quiet_sessions_reserve_still_prints() {
+    let mut project = TestProject::with_name("sessions-noisy-reserve");
+    let agent = project.agent("codex-n");
+
+    let out = agent.run(&["sessions", "reserve", "--harness", "codex"]);
+    out.assert_success();
+    assert!(
+        !out.stdout_str().is_empty(),
+        "without -q, reserve should still report something"
+    );
+}
+
+/// bn-v0qq review round 2: the deeper bug behind the `-q` symptom was that
+/// `reserve`/`attach`/`detach`/`renew`/`list` never had a real `--format
+/// text` rendering — they fell back to `cli::format::format_output`'s
+/// `format!("{:?}", serde_json::to_value(value))`, a Rust `Debug` dump of a
+/// `serde_json::Value` (`Object {"key": String("..."), ...}`). That fallback
+/// is now deleted (nothing calls it any more — see `src/cli/format.rs`'s
+/// removal); every session command that prints structured output has a real
+/// `CommandOutput::pretty`/`text` now. Pin it: in the default (non-tty, so
+/// `text`) format, with no `-q`, none of these five ever produces the
+/// tell-tale shape of a Rust `Debug`-printed `serde_json::Value`.
+#[test]
+fn sessions_text_output_has_no_debug_dump() {
+    fn assert_clean(out: &common::RiteOutput, label: &str) {
+        out.assert_success();
+        let s = out.stdout_str();
+        assert!(
+            !s.contains("Object {") && !s.contains("String("),
+            "{label}: stdout looks like a serde_json::Value Debug dump, not text: {s:?}"
+        );
+    }
+
+    let mut project = TestProject::with_name("sessions-no-debug-dump");
+
+    // A separate agent for `reserve` alone: a live reservation and a direct
+    // `attach` for the same agent conflict (the identity is already held),
+    // so this would collide with the attach/renew/list/detach chain below.
+    let reserved =
+        project
+            .agent("codex-nd-reserve")
+            .run(&["sessions", "reserve", "--harness", "codex"]);
+    assert_clean(&reserved, "reserve");
+
+    let agent = project.agent("codex-nd");
+    let attached = agent.run(&[
+        "sessions",
+        "attach",
+        "--harness",
+        "codex",
+        "--session",
+        "sid-nd",
+    ]);
+    assert_clean(&attached, "attach (direct)");
+
+    let listed = json(&agent.run(&["sessions", "list", "--format", "json"]));
+    let attachment_id = listed["sessions"][0]["attachment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let renewed = agent.run(&["sessions", "renew", "--attachment", &attachment_id]);
+    assert_clean(&renewed, "renew");
+
+    let listed_text = agent.run(&["sessions", "list"]);
+    assert_clean(&listed_text, "list");
+
+    let detached = project.run_rite_with_env(
+        &["sessions", "detach", "--attachment", &attachment_id],
+        None,
+    );
+    assert_clean(&detached, "detach");
+}
+
+/// `sessions list` is a query: its output is the answer, not a report about
+/// one, so `-q` leaves it alone (see `CommandOutput::quiet_exempt`) — unlike
+/// the action commands pinned above.
+#[test]
+fn sessions_list_still_prints_under_quiet() {
+    let mut project = TestProject::with_name("sessions-list-quiet-exempt");
+    let agent = project.agent("codex-lq");
+    agent
+        .run(&["sessions", "attach", "--harness", "codex", "--session", "s"])
+        .assert_success();
+
+    let out = agent.run(&["sessions", "list", "-q"]);
+    out.assert_success();
+    assert!(
+        !out.stdout_str().is_empty(),
+        "sessions list -q is a query, it must still print its answer"
+    );
+}
+
 fn wait_for_file(path: &Path, want: bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {

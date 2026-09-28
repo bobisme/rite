@@ -5,7 +5,7 @@ use colored::Colorize;
 use serde::Serialize;
 
 use super::OutputFormat;
-use super::output::{CommandOutput, emit};
+use super::output::{CommandOutput, emit, is_quiet};
 use crate::env::Env;
 use crate::index::IndexSyncer;
 
@@ -68,13 +68,13 @@ pub fn rebuild(env: &Env, if_needed: bool, format: OutputFormat) -> Result<()> {
             );
         }
 
-        if format != OutputFormat::Json {
+        if format != OutputFormat::Json && !is_quiet() {
             println!(
                 "{} JSONL files are newer than index, rebuilding...",
                 "Status:".cyan()
             );
         }
-    } else if format != OutputFormat::Json {
+    } else if format != OutputFormat::Json && !is_quiet() {
         println!("{} Rebuilding search index...", "Rebuild:".cyan());
     }
 
@@ -128,6 +128,12 @@ impl CommandOutput for IndexStatusOutput {
         ));
         out.push_str(&format!("  - Index path: {}\n", self.index_path));
         out
+    }
+
+    /// The status is the whole answer to `index status`, not a report about
+    /// one: `-q` leaves it alone.
+    fn quiet_exempt(&self) -> bool {
+        true
     }
 }
 

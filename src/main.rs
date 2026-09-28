@@ -28,6 +28,11 @@ fn main() {
         Err(err) => usage_error(err),
     };
 
+    // `-q` is a process-wide flag (see `cli::output::QUIET`): set it once,
+    // before any command runs, and every command's success report — through
+    // `emit` or printed directly, e.g. `cli::sessions` — honours it.
+    cli::output::set_quiet(cli.quiet);
+
     // Resolve effective output format with cascade:
     // 1. --json flag (deprecated, backwards compatibility)
     // 2. --format flag explicitly set

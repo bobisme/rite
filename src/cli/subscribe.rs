@@ -61,6 +61,12 @@ impl CommandOutput for SubscriptionList {
         }
         out
     }
+
+    /// The list is the whole answer to `subscriptions list`, not a report
+    /// about one: `-q` leaves it alone.
+    fn quiet_exempt(&self) -> bool {
+        true
+    }
 }
 
 /// Subscribe to a channel.

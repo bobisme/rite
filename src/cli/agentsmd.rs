@@ -336,6 +336,12 @@ impl CommandOutput for AgentsMdShowOutput {
     fn pretty(&self) -> String {
         format!("{}\n", self.content)
     }
+
+    /// The content is the whole answer to `agentsmd show`, not a report
+    /// about one: `-q` leaves it alone.
+    fn quiet_exempt(&self) -> bool {
+        true
+    }
 }
 
 /// Run the 'show' subcommand - print the instructions content

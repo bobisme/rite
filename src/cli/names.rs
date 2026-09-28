@@ -19,6 +19,12 @@ impl CommandOutput for GenerateNameOutput {
     fn pretty(&self) -> String {
         format!("{}\n", self.name)
     }
+
+    /// The name is the whole answer, not a report about one: `-q` leaves it
+    /// alone.
+    fn quiet_exempt(&self) -> bool {
+        true
+    }
 }
 
 /// Run the generate-name command.

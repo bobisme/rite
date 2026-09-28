@@ -20,6 +20,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::OutputFormat;
 use crate::core::claim_pattern::PatternError;
@@ -34,13 +35,61 @@ pub trait CommandOutput: Serialize {
     fn text(&self) -> String {
         self.pretty()
     }
+
+    /// Whether `-q` leaves this result's `pretty`/`text` alone. Default
+    /// `false`: most commands report *what they just did* (a confirmation,
+    /// a count, advice) — non-essential once the exit code already says it
+    /// worked, so `-q` drops it. A query command's `pretty`/`text` *is* the
+    /// answer, not a report about one, so it overrides this to `true`
+    /// (`index status`, `agentsmd show`, `generate-name`, `subscriptions
+    /// list`, `sessions list`, `tldr`, ...): AGENTS.md documents `-q` as
+    /// suppressing "non-essential" output, and an answer to a question the
+    /// command exists to answer is not that.
+    fn quiet_exempt(&self) -> bool {
+        false
+    }
 }
 
-/// Print `output` in `format`.
+/// Whether `-q`/`--quiet` was given on this invocation. `main` sets this
+/// once, before dispatching to a command ([`set_quiet`]); [`emit`] (and
+/// commands that print outside it, e.g. `cli::sessions`) read it with
+/// [`is_quiet`]. AGENTS.md documents `-q` as suppressing non-essential
+/// output; a command's own success report — the pretty confirmation line, or
+/// the same thing in `--format text` — is exactly that, so quiet drops it.
+/// `--format json` is never suppressed: it is the documented, stable way for
+/// a script to get a result (an id, say) without parsing text, quiet or not,
+/// and inventing a second "quiet but not empty" contract would just give
+/// scripts two ways to ask for the same thing.
+///
+/// One process-wide flag rather than a parameter threaded through every
+/// command is a deliberate exception to "no global mutable state" (see
+/// `env.rs`): it is set exactly once, from argv, before any command or test
+/// logic runs, and every integration test spawns a fresh process, so it
+/// cannot leak between tests the way a shared `Env` could.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Record whether `-q` was passed. `main` calls this once, before running
+/// the command.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+/// Whether `-q` is in effect for this process.
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// Print `output` in `format`. Under `-q`, a `Pretty` or `Text` result is
+/// dropped unless `output.`[`quiet_exempt`](CommandOutput::quiet_exempt)`()`
+/// says otherwise — its content was the command's non-essential success
+/// report, not data — but `Json` is always printed; see [`is_quiet`].
 pub fn emit<T: CommandOutput>(output: &T, format: OutputFormat) -> anyhow::Result<()> {
+    let silence = is_quiet() && !output.quiet_exempt();
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(output)?),
+        OutputFormat::Pretty if silence => {}
         OutputFormat::Pretty => print!("{}", output.pretty()),
+        OutputFormat::Text if silence => {}
         OutputFormat::Text => print!("{}", output.text()),
     }
     Ok(())

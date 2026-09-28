@@ -223,6 +223,40 @@ All notable changes to this project are documented here. This project adheres to
   appended, asserting clap accepts it (no exit-2 "unrecognized" error) —
   so a future rename in either doc without updating it fails CI instead of
   waiting for another downstream repo to hit it.
+- **`-q`/`--quiet` was a dead flag — parsed but never read — so it changed
+  nothing about a command's output** (bn-v0qq). The reported symptom was
+  `rite sessions attach|detach -q` printing a Rust `Debug` dump of the
+  result on stdout instead of nothing; `reserve`, `renew` and `list` had the
+  same bug (`cli::sessions` never checked `-q`, and its `--format text`
+  fallback for a piped/non-tty invocation was a raw `serde_json::Value`
+  Debug-print — `cli::format::format_output`, now deleted). `-q` now
+  suppresses a command's own `pretty`/`text` report — everywhere that goes
+  through `cli::output::emit` (most commands with structured output; see
+  bn-bgb0/bn-3nmg), plus `cli::sessions`'s own matches and an `index
+  rebuild` progress line that printed outside `emit`. A query command
+  (`index status`, `agentsmd show`, `generate-name`, `subscriptions list`,
+  `sessions list`, `tldr`) is exempt (`CommandOutput::quiet_exempt`) and
+  keeps printing under `-q`: its `pretty`/`text` output is the answer, not a
+  non-essential report about one, per AGENTS.md's own wording for `-q`.
+  `--format json` is never affected by `-q` either way: it stays the
+  documented way to get a result (an id, a list) without parsing text,
+  quiet or not. `-q` still has no effect on commands that do not yet report
+  through `cli::output::emit` (`send`, `history`, `inbox`, `whoami`,
+  `status`, `statuses`, `wait`, `search`, `doctor`, `agents`, `channels
+  list`, `sync`, `watch`, `hooks`, `telegram`) — unchanged, pre-existing,
+  and outside this fix's scope.
+
+  `rite sessions reserve|attach|detach|renew|list` also gained real
+  `--format text`/`pretty` renderings (`cli::sessions`'s five output types
+  now implement `CommandOutput`, replacing the ad hoc match arms and the
+  Debug-dump fallback they fell into for `--format text`): every agent
+  piping these commands' stdout (the common case — `rite` defaults non-tty
+  stdout to `text`) now gets a concise, human line instead of
+  `Object {"key": String("..."), ...}`. `attach --attachment <id>` (binding
+  a reservation) previously printed only a one-line confirmation in
+  `pretty`, unlike a direct `attach`, which also showed the claim it holds;
+  both now show the same thing.
+
 - **Stake-conflict hints named removed commands** (bn-3nmg). `rite claims
   stake`'s conflict hints, and the same hints in `rite send` and the
   `agentsmd init` template, suggested `rite claim`/`rite release`/`rite

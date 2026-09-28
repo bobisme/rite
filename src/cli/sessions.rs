@@ -54,8 +54,8 @@ use serde::Serialize;
 use ulid::Ulid;
 
 use super::OutputFormat;
-use super::format::format_output;
 use super::mentions::MentionFilter;
+use super::output::{CommandOutput, emit};
 use crate::core::claim::{ClaimEvent, FileClaim};
 use crate::core::claims::{self as claimset, ClaimSet};
 use crate::core::message::Message;
@@ -686,6 +686,30 @@ struct AttachOutput {
     advice: Vec<String>,
 }
 
+impl CommandOutput for AttachOutput {
+    fn pretty(&self) -> String {
+        let mut out = format!(
+            "{} {} attached to {} session {} as {}\n",
+            "✓".green(),
+            self.agent.cyan(),
+            self.harness,
+            self.session,
+            self.attachment_id.to_string().dimmed()
+        );
+        if let Some(c) = &self.claim {
+            out.push_str(&format!(
+                "  holds {} until {}\n",
+                c.pattern,
+                c.expires_at.format("%Y-%m-%d %H:%M:%S UTC")
+            ));
+        }
+        if let Some(old) = self.replaced {
+            out.push_str(&format!("  replaced attachment {}\n", old));
+        }
+        out
+    }
+}
+
 pub struct AttachOptions {
     pub harness: Option<String>,
     /// Name of the push adapter, resolved on the sending host; default is the harness's built-in.
@@ -721,6 +745,19 @@ struct ReserveOutput {
     pending_until: DateTime<Utc>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advice: Vec<String>,
+}
+
+impl CommandOutput for ReserveOutput {
+    fn pretty(&self) -> String {
+        format!(
+            "{} {} reserved as {} until {}; holds {}\n",
+            "✓".green(),
+            self.agent.cyan(),
+            self.attachment_id.to_string().dimmed(),
+            self.pending_until.format("%H:%M:%S UTC"),
+            self.claim.pattern
+        )
+    }
 }
 
 /// Reserve this agent's identity before its harness exists, so no responder
@@ -851,18 +888,7 @@ pub fn reserve(env: &Env, options: ReserveOptions) -> Result<()> {
             ),
         ],
     };
-    match options.format {
-        OutputFormat::Pretty => println!(
-            "{} {} reserved as {} until {}; holds {}",
-            "✓".green(),
-            agent.cyan(),
-            attachment.to_string().dimmed(),
-            output.pending_until.format("%H:%M:%S UTC"),
-            pattern
-        ),
-        format => print!("{}", format_output(&output, format)),
-    }
-    Ok(())
+    emit(&output, options.format)
 }
 
 /// Bind a session id to a reservation. The reservation's claim is already
@@ -1011,17 +1037,7 @@ pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
                 options.session
             )],
         };
-        match options.format {
-            OutputFormat::Pretty => println!(
-                "{} {} bound to {} session {} as {}",
-                "✓".green(),
-                agent.cyan(),
-                bound.harness,
-                options.session,
-                id.to_string().dimmed()
-            ),
-            format => print!("{}", format_output(&output, format)),
-        }
+        emit(&output, options.format)?;
         return Ok(());
     }
 
@@ -1249,30 +1265,7 @@ pub fn attach(env: &Env, options: AttachOptions) -> Result<()> {
         advice,
     };
 
-    match options.format {
-        OutputFormat::Pretty => {
-            println!(
-                "{} {} attached to {} session {} as {}",
-                "✓".green(),
-                agent.cyan(),
-                harness,
-                options.session,
-                attachment.to_string().dimmed()
-            );
-            if let Some(c) = &output.claim {
-                println!(
-                    "  holds {} until {}",
-                    c.pattern,
-                    c.expires_at.format("%Y-%m-%d %H:%M:%S UTC")
-                );
-            }
-            if let Some(old) = output.replaced {
-                println!("  replaced attachment {}", old);
-            }
-        }
-        format => print!("{}", format_output(&output, format)),
-    }
-    Ok(())
+    emit(&output, options.format)
 }
 
 #[derive(Debug, Serialize)]
@@ -1289,6 +1282,26 @@ struct DetachOutput {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advice: Vec<String>,
+}
+
+impl CommandOutput for DetachOutput {
+    fn pretty(&self) -> String {
+        match (&self.detached, &self.agent) {
+            (Some(id), Some(agent)) => {
+                let mut out = format!(
+                    "{} detached {} ({})\n",
+                    "✓".green(),
+                    agent.cyan(),
+                    id.to_string().dimmed()
+                );
+                if self.released_claim.is_some() {
+                    out.push_str(&format!("  released {}\n", occupancy_pattern(agent)));
+                }
+                out
+            }
+            _ => format!("{} no live attachment; nothing to do\n", "·".dimmed()),
+        }
+    }
 }
 
 /// Detach by harness session id or attachment id. Needs no agent identity:
@@ -1373,24 +1386,7 @@ pub fn detach(
         }
     };
 
-    match format {
-        OutputFormat::Pretty => match (&output.detached, &output.agent) {
-            (Some(id), Some(agent)) => {
-                println!(
-                    "{} detached {} ({})",
-                    "✓".green(),
-                    agent.cyan(),
-                    id.to_string().dimmed()
-                );
-                if output.released_claim.is_some() {
-                    println!("  released {}", occupancy_pattern(agent));
-                }
-            }
-            _ => println!("{} no live attachment; nothing to do", "·".dimmed()),
-        },
-        format => print!("{}", format_output(&output, format)),
-    }
-    Ok(())
+    emit(&output, format)
 }
 
 #[derive(Debug, Serialize)]
@@ -1400,6 +1396,20 @@ struct RenewOutput {
     claim: Option<ClaimSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advice: Vec<String>,
+}
+
+impl CommandOutput for RenewOutput {
+    fn pretty(&self) -> String {
+        match &self.claim {
+            Some(c) => format!(
+                "{} {} occupied until {}\n",
+                "✓".green(),
+                self.agent.cyan(),
+                c.expires_at.format("%Y-%m-%d %H:%M:%S UTC")
+            ),
+            None => format!("{} {} renewed\n", "✓".green(), self.agent.cyan()),
+        }
+    }
 }
 
 /// Extend the occupancy claim an attachment owns. Called by the bridge that
@@ -1466,16 +1476,7 @@ pub fn renew(env: &Env, attachment: &str, ttl_secs: u64, format: OutputFormat) -
         }),
         advice: vec![],
     };
-    match format {
-        OutputFormat::Pretty => println!(
-            "{} {} occupied until {}",
-            "✓".green(),
-            current.agent.cyan(),
-            claim.expires_at.format("%Y-%m-%d %H:%M:%S UTC")
-        ),
-        format => print!("{}", format_output(&output, format)),
-    }
-    Ok(())
+    emit(&output, format)
 }
 
 #[derive(Debug, Serialize)]
@@ -1506,6 +1507,51 @@ struct ListOutput {
     unreadable_records: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advice: Vec<String>,
+}
+
+impl CommandOutput for ListOutput {
+    fn pretty(&self) -> String {
+        if self.sessions.is_empty() {
+            return "No live sessions.\n".to_string();
+        }
+        let mut out = String::new();
+        for s in &self.sessions {
+            let mark = if s.attached {
+                "●".green()
+            } else {
+                "○".dimmed()
+            };
+            out.push_str(&format!(
+                "  {} {:<20} {:<7} {:<7} {:<9} {:<7} {}  {}\n",
+                mark,
+                s.agent.cyan(),
+                s.harness,
+                s.kind,
+                s.state,
+                s.occupancy,
+                s.session,
+                s.attachment_id.to_string().dimmed()
+            ));
+        }
+        out
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for s in &self.sessions {
+            out.push_str(&format!(
+                "{}  {}  {}  {}  {}  {}  {}\n",
+                s.agent, s.harness, s.kind, s.state, s.occupancy, s.session, s.attachment_id
+            ));
+        }
+        out
+    }
+
+    /// The list is the whole answer to `sessions list`, not a report about
+    /// one: `-q` leaves it alone.
+    fn quiet_exempt(&self) -> bool {
+        true
+    }
 }
 
 /// Session infos for every live attachment, for other commands to embed.
@@ -1605,42 +1651,7 @@ pub fn list(
         advice,
     };
 
-    match format {
-        OutputFormat::Pretty => {
-            if output.sessions.is_empty() {
-                println!("No live sessions.");
-                return Ok(());
-            }
-            for s in &output.sessions {
-                let mark = if s.attached {
-                    "●".green()
-                } else {
-                    "○".dimmed()
-                };
-                println!(
-                    "  {} {:<20} {:<7} {:<7} {:<9} {:<7} {}  {}",
-                    mark,
-                    s.agent.cyan(),
-                    s.harness,
-                    s.kind,
-                    s.state,
-                    s.occupancy,
-                    s.session,
-                    s.attachment_id.to_string().dimmed()
-                );
-            }
-        }
-        OutputFormat::Text => {
-            for s in &output.sessions {
-                println!(
-                    "{}  {}  {}  {}  {}  {}  {}",
-                    s.agent, s.harness, s.kind, s.state, s.occupancy, s.session, s.attachment_id
-                );
-            }
-        }
-        format => print!("{}", format_output(&output, format)),
-    }
-    Ok(())
+    emit(&output, format)
 }
 
 // ---------------------------------------------------------------------------

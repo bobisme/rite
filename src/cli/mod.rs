@@ -7,7 +7,6 @@ pub mod channel;
 pub mod channels;
 pub mod claim;
 pub mod doctor;
-pub mod format;
 pub mod history;
 pub mod hooks;
 pub mod inbox;

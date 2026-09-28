@@ -120,6 +120,12 @@ impl super::output::CommandOutput for TldrOutput {
     fn pretty(&self) -> String {
         self.text.clone()
     }
+
+    /// The reference text is the whole answer to `tldr`, not a report about
+    /// one: `-q` leaves it alone.
+    fn quiet_exempt(&self) -> bool {
+        true
+    }
 }
 
 pub fn run(format: super::OutputFormat) -> anyhow::Result<()> {

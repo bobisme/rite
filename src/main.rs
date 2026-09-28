@@ -269,7 +269,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             },
         ),
 
-        Commands::Watch { channel, all } => cli::watch::run(env, channel, all, format),
+        Commands::Watch { channel, all } => {
+            cli::watch::run(env, channel, all, format, cli.agent.as_deref())
+        }
 
         Commands::Channels { command } => {
             use cli::ChannelsCommands;

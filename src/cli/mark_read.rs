@@ -53,11 +53,11 @@ pub fn run(
 ) -> Result<()> {
     let agent = env.require_agent(explicit_agent)?;
 
-    // Strip # prefix if present (common user pattern)
-    let channel = options
-        .channel
-        .strip_prefix('#')
-        .unwrap_or(&options.channel);
+    // `#name` and `@agent` resolve the way `send` and `history` resolve
+    // them; `@agent` names the DM channel with that agent.
+    let resolved = crate::core::channel::resolve_channel(&options.channel, Some(&agent))
+        .ok_or_else(|| anyhow::anyhow!("Cannot resolve channel '{}'", options.channel))?;
+    let channel = resolved.as_str();
 
     let channel_file = env.paths.channel_path(channel);
 

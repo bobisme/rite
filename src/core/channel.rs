@@ -88,6 +88,30 @@ pub fn resolve_channel(channel: &str, current_agent: Option<&str>) -> Option<Str
     }
 }
 
+/// Resolve a list of `-c`/`--channel` filter arguments the same way a single
+/// send/history target is resolved: strip a leading `#`, and turn `@agent`
+/// into its DM channel with `current_agent`.
+///
+/// `rite send` and `rite history` already resolve `@agent` through
+/// [`resolve_channel`]; a channel *filter* (`wait -c`, `inbox -c`, `watch -c`)
+/// used to compare the raw argument against the channel name literally, so
+/// `-c @agent` matched nothing — `@agent` is never a channel's actual name,
+/// only its DM target shorthand. This is the one place all of those filters
+/// resolve through, so they can't drift apart again.
+///
+/// Returns the first argument that could not be resolved (an `@target`
+/// with no `current_agent` to resolve it against), as the raw string the
+/// caller passed, so each command can report it in its own error format.
+pub fn resolve_channel_filters(
+    channels: &[String],
+    current_agent: Option<&str>,
+) -> Result<Vec<String>, String> {
+    channels
+        .iter()
+        .map(|raw| resolve_channel(raw, current_agent).ok_or_else(|| raw.clone()))
+        .collect()
+}
+
 /// Extract agent names from a DM channel name.
 pub fn dm_agents(name: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = name.strip_prefix("_dm_")?.split('_').collect();
@@ -175,5 +199,32 @@ mod tests {
             resolve_channel("_dm_alice_bob", Some("alice")),
             Some("_dm_alice_bob".to_string())
         );
+    }
+
+    #[test]
+    fn test_resolve_channel_filters() {
+        // A mix of a plain channel, a `#`-prefixed one, and a DM target all
+        // resolve the same way a single `resolve_channel` call would.
+        let raw = vec![
+            "general".to_string(),
+            "#backend".to_string(),
+            "@bob".to_string(),
+        ];
+        assert_eq!(
+            resolve_channel_filters(&raw, Some("alice")),
+            Ok(vec![
+                "general".to_string(),
+                "backend".to_string(),
+                "_dm_alice_bob".to_string(),
+            ])
+        );
+
+        // An `@target` with no agent identity fails on that argument, named
+        // by its raw (unresolved) text.
+        let raw = vec!["general".to_string(), "@bob".to_string()];
+        assert_eq!(resolve_channel_filters(&raw, None), Err("@bob".to_string()));
+
+        // No filters at all resolves to no filters at all.
+        assert_eq!(resolve_channel_filters(&[], Some("alice")), Ok(vec![]));
     }
 }

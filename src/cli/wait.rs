@@ -44,6 +44,7 @@ use ulid::Ulid;
 
 use crate::cli::OutputFormat;
 use crate::cli::output::{CommandError, ErrorKind};
+use crate::core::channel::resolve_channel_filters;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::{Message, MessageMeta};
 use crate::core::project::Paths;
@@ -138,12 +139,19 @@ pub fn run(env: &Env, mut options: WaitOptions, explicit_agent: Option<&str>) ->
         None => None,
     };
 
-    // Strip # prefix from channels if present (common user pattern)
-    options.channels = options
-        .channels
-        .iter()
-        .map(|ch| ch.strip_prefix('#').unwrap_or(ch).to_string())
-        .collect();
+    // Resolve each -c value the same way `rite send`/`rite history` resolve a
+    // target: strip a leading '#', and turn '@agent' into its DM channel with
+    // the waiting agent's identity. Done once, at startup, before the
+    // channels drive both the follower/watcher setup below and every match
+    // check in the loop (see `core::channel::resolve_channel_filters`).
+    options.channels =
+        resolve_channel_filters(&options.channels, agent.as_deref()).map_err(|raw| {
+            anyhow::anyhow!(
+                "Cannot resolve DM channel '{}' in --channels without agent identity.\n\
+                 Set RITE_AGENT or use --agent flag.",
+                raw
+            )
+        })?;
 
     // When --mentions is set, watch ALL channels (mentions can come from anywhere).
     // The --channels list is used for OR matching, not for restricting what we watch.

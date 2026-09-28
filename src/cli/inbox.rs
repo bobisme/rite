@@ -8,7 +8,7 @@ use tracing::instrument;
 
 use crate::cli::OutputFormat;
 use crate::cli::history::{self, HistoryOptions, HistoryOutput};
-use crate::core::channel::{dm_agents, is_dm_channel};
+use crate::core::channel::{dm_agents, is_dm_channel, resolve_channel_filters};
 use crate::core::message::{Message, offset_after_message_id, read_messages_from_offset};
 use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
@@ -94,12 +94,17 @@ pub fn run(env: &Env, options: InboxOptions, explicit_agent: Option<&str>) -> Re
 
     // Determine which channels to check
     let channels_to_check = if !options.channels.is_empty() {
-        // User specified explicit channels - strip # prefix if present
-        options
-            .channels
-            .iter()
-            .map(|c| c.strip_prefix('#').unwrap_or(c).to_string())
-            .collect()
+        // User specified explicit channels: resolve each the same way
+        // `rite send`/`rite history` resolve a target ('#' stripped,
+        // '@agent' turned into its DM channel with this agent), so
+        // `inbox -c @bob` finds the DM instead of a channel literally named
+        // "@bob".
+        resolve_channel_filters(&options.channels, Some(agent.as_str())).map_err(|raw| {
+            anyhow::anyhow!(
+                "Cannot resolve DM channel '{}' in --channels without agent identity.",
+                raw
+            )
+        })?
     } else if options.all {
         // Get all channels
         get_all_channels(env)?
@@ -471,12 +476,16 @@ fn run_mentions_mode(env: &Env, options: &InboxOptions, agent: &str) -> Result<(
         return Ok(());
     }
 
-    // Read all channel files, filtering by --channels if specified
-    let requested_channels: Vec<String> = options
-        .channels
-        .iter()
-        .map(|c| c.strip_prefix('#').unwrap_or(c).to_string())
-        .collect();
+    // Read all channel files, filtering by --channels if specified. Resolved
+    // the same way as the non-mentions path above, so `-c @bob` filters to
+    // the DM channel with @bob rather than a channel literally named "@bob".
+    let requested_channels: Vec<String> = resolve_channel_filters(&options.channels, Some(agent))
+        .map_err(|raw| {
+        anyhow::anyhow!(
+            "Cannot resolve DM channel '{}' in --channels without agent identity.",
+            raw
+        )
+    })?;
 
     let entries: Vec<_> = std::fs::read_dir(&channels_path)?
         .filter_map(|e| e.ok())

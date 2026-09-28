@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::cli::OutputFormat;
+use crate::core::channel::resolve_channel;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::Message;
 use crate::env::Env;
@@ -23,6 +24,7 @@ pub fn run(
     channel: Option<String>,
     watch_all: bool,
     format: OutputFormat,
+    explicit_agent: Option<&str>,
 ) -> Result<()> {
     let channels = env.paths.channels_dir();
 
@@ -33,8 +35,22 @@ pub fn run(
         return Ok(());
     }
 
-    // Strip # prefix if present (common user pattern)
-    let channel = channel.map(|ch| ch.strip_prefix('#').unwrap_or(&ch).to_string());
+    // Resolve the same way `rite send`/`rite history` resolve a target:
+    // strip a leading '#', and turn '@agent' into its DM channel with this
+    // agent's identity, so `watch -c @bob` watches the DM instead of a
+    // channel literally named "@bob" (which never matches anything).
+    let channel = channel
+        .map(|ch| {
+            let agent = env.resolve_agent(explicit_agent);
+            resolve_channel(&ch, agent.as_deref()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot resolve DM channel '{}' without agent identity.\n\
+                     Set RITE_AGENT or use --agent flag.",
+                    ch
+                )
+            })
+        })
+        .transpose()?;
 
     // Determine which channels to watch
     let watching: Vec<String> = if let Some(ch) = channel {

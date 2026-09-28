@@ -185,6 +185,22 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Fixed
 
+- **`-c @agent` never matched anything, on `wait`, `inbox`, and `watch`**
+  (bn-1ycz). `rite send` and `rite history` resolve `@agent` to the DM
+  channel with the current agent (and strip a leading `#`); the channel
+  *filters* on `rite wait -c`, `rite inbox -c`, and `rite watch -c` instead
+  compared their argument to the channel name literally, so `-c @other-agent`
+  could never match — `@other-agent` is never a channel's real name, only
+  that shorthand — and `rite wait -c @other-agent -t 60` burned the whole
+  timeout even while the other agent was actively DMing (the bug `rite tldr`
+  and `rite agentsmd show` were taught to write around, just below). All
+  three now resolve every `-c` value through the same
+  `core::channel::resolve_channel_filters`, once at startup, using the
+  calling agent's identity; `rite watch -c @agent` and `rite watch --all`
+  without `-c` therefore now also need agent identity resolvable when `@` is
+  used (`RITE_AGENT` or `--agent`), matching `send`/`history`/`wait`/`inbox`.
+  `rite mentions follow` has no `-c` filter to begin with (it streams every
+  channel plus this agent's DMs), so it was not affected.
 - **`rite tldr` and `rite agentsmd show` taught a broken wait pattern and a
   dropped flag** (bn-2h2d). The AGENTS.md template `agentsmd init` writes
   into *other* projects told agents to `rite wait -c @other-agent -t 60`,

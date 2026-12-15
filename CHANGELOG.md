@@ -5,6 +5,11 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-15
+
+Security release: dependency updates for every open `cargo audit` advisory,
+including a patched bundled SQLite. No behavior changes.
+
 ### Security
 
 - Dependency updates clear all 19 `cargo audit` advisories (bn-3g8g):
@@ -12,6 +17,11 @@ All notable changes to this project are documented here. This project adheres to
   0.41, RUSTSEC-2026-0459), and semver-compatible updates of quinn-proto,
   quinn-udp, rustls, rustls-webpki, webpki-roots, serde_json and url.
   Search indexes written by older builds still open.
+
+### Fixed
+
+- CI's test job sets a git identity and default branch, so
+  `sync::git::tests::test_init_repo` passes on runners (bn-168j).
 
 ## [0.37.0] - 2026-12-15
 

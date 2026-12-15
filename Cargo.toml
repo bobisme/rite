@@ -1,6 +1,6 @@
 [package]
 name = "rite-chat"
-version = "0.37.0"
+version = "0.37.1"
 edition = "2024"
 description = "Chat-oriented coordination for AI coding agents: channels, claims and hooks over an append-only log"
 license = "MIT"

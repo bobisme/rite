@@ -29,6 +29,16 @@ jobs:
       - name: Clippy
         run: cargo clippy -- -D warnings
 
+      # `rite sync init` commits as soon as it creates the repository, and
+      # runners have no git identity. The sync tests also push `main`, so
+      # don't leave the default branch name to the runner's git. Global
+      # config, so a test that sets its own repository config still wins.
+      - name: Configure git
+        run: |
+          git config --global user.name "rite CI"
+          git config --global user.email "ci@rite.invalid"
+          git config --global init.defaultBranch main
+
       - name: Run tests
         run: cargo test --all-features
 

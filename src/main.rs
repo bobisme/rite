@@ -366,6 +366,20 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
 
         Commands::Ui { channel } => cli::ui::run(env, channel),
 
+        Commands::Gui {
+            channel,
+            wait,
+            gui_args,
+        } => cli::gui::run(
+            env,
+            cli::gui::GuiOptions {
+                channel,
+                wait,
+                gui_args,
+            },
+            format,
+        ),
+
         Commands::MarkRead {
             channel,
             offset,

@@ -7,6 +7,7 @@ pub mod channel;
 pub mod channels;
 pub mod claim;
 pub mod doctor;
+pub mod gui;
 pub mod history;
 pub mod hooks;
 pub mod inbox;
@@ -300,6 +301,26 @@ pub enum Commands {
         /// Start in this channel
         #[arg(short, long)]
         channel: Option<String>,
+    },
+
+    /// Open the rite-ui desktop app (install it with `cargo install rite-ui`)
+    #[command(
+        after_help = "EXAMPLES:\n    # Open the desktop app on this data directory\n    rite gui\n\n    \
+                      # Start in a channel, or in your DM with an agent\n    rite gui -c backend\n    rite gui -c @atlas-lead\n\n    \
+                      # Pass options through to rite-ui\n    rite gui -- --dark"
+    )]
+    Gui {
+        /// Start in this channel (`@agent` opens your DM with that agent)
+        #[arg(short, long)]
+        channel: Option<String>,
+
+        /// Run rite-ui in the foreground and wait for it to exit
+        #[arg(long)]
+        wait: bool,
+
+        /// Extra options for rite-ui, after `--` (for example `-- --dark`)
+        #[arg(last = true)]
+        gui_args: Vec<String>,
     },
 
     /// Mark a channel as read (for incremental reading)

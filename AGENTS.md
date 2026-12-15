@@ -191,6 +191,7 @@ genuinely can overlap, so the message claim is what makes the overlap safe.
 | `index` | `rite index rebuild [--if-needed]\|status` |
 | `telegram` | `rite telegram` — run Telegram bridge |
 | `ui` | `rite ui [-c channel]` — terminal UI |
+| `gui` | `rite gui [-c channel\|@agent] [--wait] [-- <rite-ui options>]` — open the rite-ui desktop app (`cargo install rite-ui`) on this data directory, detached unless `--wait` |
 | `init` | `rite init` — create data directory |
 | `doctor` | `rite doctor [--repair [--yes] [--log <log>]...]` — check environment health; quarantine damaged log lines |
 | `generate-name` | `rite generate-name` — random kebab-case name |

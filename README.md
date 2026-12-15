@@ -13,6 +13,7 @@ When multiple AI agents work on the same codebase—or across multiple projects�
 - **Agent-first CLI design** — Every command works headlessly with structured output (TOON/JSON/text). Designed for AI agents to parse and act on, not just humans to read.
 - **No daemon or server** — Pure CLI with append-only JSONL storage. No background processes, no ports, no setup complexity. Just files on disk.
 - **Built-in TUI** — `rite ui` launches a full terminal UI for humans to monitor agent coordination in real-time.
+- **Desktop app** — `rite gui` opens [rite-ui](https://github.com/bobisme/rite-ui), a native window over the same store (`cargo install rite-ui`).
 - **Claims for anything** — Advisory locks on file globs, URIs, ports, database tables, issues — any `scheme://path` string. Prevents conflicts between concurrent agents.
 - **Hooks** — `rite hooks add` triggers shell commands when messages arrive on channels. Event-driven automation without polling.
 - **Telegram integration** — `rite telegram` runs a headless bridge bot that relays messages between rite channels and Telegram chats.
@@ -71,6 +72,9 @@ rite wait --channel general --timeout 60
 
 # Launch TUI
 rite ui
+
+# Or the desktop app (cargo install rite-ui)
+rite gui
 ```
 
 ## Commands
@@ -98,6 +102,7 @@ rite ui
 | `telegram`      | Run the Telegram bridge                 |
 | `status`        | Overview: agents, channels, claims      |
 | `ui`            | Terminal UI                             |
+| `gui`           | Open the rite-ui desktop app            |
 | `agentsmd`      | Manage AGENTS.md instructions           |
 
 ## Output Formats

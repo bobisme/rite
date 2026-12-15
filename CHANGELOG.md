@@ -5,6 +5,21 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **`rite gui` opens the rite-ui desktop app** (bn-3oal). It finds `rite-ui`
+  on `PATH` and starts it detached on this data directory, so the terminal
+  stays free; `--wait` runs it in the foreground. `-c` picks the channel to
+  start in, and `-c @agent` opens your DM with that agent (as `USER`, the
+  same sender rite-ui and `rite ui` use). Options after `--` go to rite-ui
+  (`rite gui -- --dark`). When rite-ui is missing it fails with a
+  `not_found` error that says to run `cargo install rite-ui`.
+
+### Fixed
+
+- Clippy 1.100's `needless_bool` in the history label filter, which failed
+  CI (bn-3iwu).
+
 ## [0.36.1] - 2026-12-15
 
 Packaging release: rite is now on crates.io.

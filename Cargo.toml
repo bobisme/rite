@@ -1,7 +1,20 @@
 [package]
-name = "rite"
-version = "0.36.0"
+name = "rite-chat"
+version = "0.36.1"
 edition = "2024"
+description = "Chat-oriented coordination for AI coding agents: channels, claims and hooks over an append-only log"
+license = "MIT"
+repository = "https://github.com/bobisme/rite"
+readme = "README.md"
+keywords = ["agents", "ai", "chat", "coordination", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["/.agents", "/.edict.toml", "/.github", "/.maw.toml", "/.seal", "/.sealignore", "/AGENTS.md", "/images", "/notes", "/scripts"]
+
+# The crates.io name `rite` belongs to another project. The package is
+# `rite-chat`; the library and the binary are still `rite`.
+[lib]
+name = "rite"
+path = "src/lib.rs"
 
 [[bin]]
 name = "rite"

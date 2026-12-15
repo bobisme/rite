@@ -127,7 +127,7 @@ fn init_otlp() -> TelemetryGuard {
         .with_resource(resource.clone())
         .build();
 
-    let tracer = trace_provider.tracer(env!("CARGO_PKG_NAME"));
+    let tracer = trace_provider.tracer("rite");
     let trace_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
     // --- Logs ---
@@ -212,7 +212,7 @@ fn otel_resource() -> opentelemetry_sdk::Resource {
     use opentelemetry::KeyValue;
 
     opentelemetry_sdk::Resource::builder()
-        .with_attribute(KeyValue::new("service.name", env!("CARGO_PKG_NAME")))
+        .with_attribute(KeyValue::new("service.name", "rite"))
         .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
         .build()
 }

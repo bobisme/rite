@@ -24,6 +24,13 @@ rite is designed for **single-user and trusted-agent use**. It has not undergone
 ## Install
 
 ```bash
+cargo install rite-chat
+```
+
+The crate is `rite-chat` because `rite` was taken on crates.io; the command it
+installs is `rite`. To build the latest `main` instead:
+
+```bash
 cargo install --git https://github.com/bobisme/rite
 ```
 

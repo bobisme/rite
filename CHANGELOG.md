@@ -5,6 +5,17 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.36.1] - 2026-12-15
+
+Packaging release: rite is now on crates.io.
+
+- The package is published as `rite-chat`, because the name `rite` belongs to
+  another crate. Install it with `cargo install rite-chat`. The command is
+  still `rite` and the library is still `rite`, so `use rite::…` keeps
+  working for crates that depend on it as
+  `rite = { package = "rite-chat", version = "0.36" }`.
+- OpenTelemetry still reports the service as `rite`.
+
 ## [0.36.0] - 2026-09-28
 
 Correctness and architecture release: claims, sessions, hooks and channel

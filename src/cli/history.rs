@@ -645,11 +645,7 @@ fn filter_messages(messages: Vec<Message>, options: &HistoryOptions) -> (Vec<Mes
             }
 
             // Filter by labels (message must have ANY of the specified labels)
-            if !options.labels.is_empty() && !msg.has_any_label(&options.labels) {
-                return false;
-            }
-
-            true
+            options.labels.is_empty() || msg.has_any_label(&options.labels)
         })
         .collect();
 

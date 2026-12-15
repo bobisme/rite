@@ -5,6 +5,10 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-15
+
+`rite gui` opens the new rite-ui desktop app (`cargo install rite-ui`).
+
 ### Added
 
 - **`rite gui` opens the rite-ui desktop app** (bn-3oal). It finds `rite-ui`

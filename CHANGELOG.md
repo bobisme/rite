@@ -5,6 +5,14 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- Dependency updates clear all 19 `cargo audit` advisories (bn-3g8g):
+  rusqlite 0.38 → 0.44, which bundles a patched SQLite (libsqlite3-sys
+  0.41, RUSTSEC-2026-0459), and semver-compatible updates of quinn-proto,
+  quinn-udp, rustls, rustls-webpki, webpki-roots, serde_json and url.
+  Search indexes written by older builds still open.
+
 ## [0.37.0] - 2026-12-15
 
 `rite gui` opens the new rite-ui desktop app (`cargo install rite-ui`).

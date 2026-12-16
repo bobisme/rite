@@ -42,6 +42,7 @@ async function eventually(test: () => unknown) {
 }
 
 function scripted(text: string, tools: any[]) {
+  if (text === "Check identity") return { tool: "shell", args: { command: 'echo "$AGENT:$RITE_AGENT:$(rite whoami --format text)"' } }
   const handle = tools.find(t => t.function.name === "rite_handle")
   if (text.startsWith("Report this local Rite status")) {
     assert.equal(tools.length, 0)
@@ -50,10 +51,38 @@ function scripted(text: string, tools: any[]) {
   }
   if (text === "Ask the question") {
     assert(tools.some(t => t.function.name === "rite_ask"))
-    return { tool: "rite_ask", args: { text: "Which region?" } }
+    return { tool: "rite_ask", args: { peer: "kim", text: "Which region?" } }
+  }
+  if (text === "Ask on secondary") {
+    const ask = tools.find(t => t.function.name === "rite_ask")
+    assert.deepEqual(ask.function.parameters.properties.channel.enum, ["handoff", "other", "third"])
+    return { tool: "rite_ask", args: { peer: "lee", channel: "other", text: "Which build?" } }
   }
   if (!handle) return { text: "Finished" }
   assert(!tools.some(t => ["shell", "write", "edit", "rite_ask"].includes(t.function.name)))
+  if (text.includes("unrelated answer")) {
+    assert(!handle.function.parameters.properties.action.enum.includes("resume"))
+    assert(!text.includes("Which build?"))
+    calls.push("unrelated")
+    return { tool: "rite_handle", args: { action: "note", text: "Different sender" } }
+  }
+  if (text.includes("Incoming from lee:") && text.includes("use stable")) {
+    assert(text.includes("Which build?") && text.includes("in #other"))
+    calls.push("build")
+    return { tool: "rite_handle", args: { action: "resume", text: "stable" } }
+  }
+  if (text.includes("Incoming from pat/0:") && text.includes("use Europe")) {
+    assert(text.includes("Which region?") && text.includes("in #third"))
+    calls.push("region")
+    return { tool: "rite_handle", args: { action: "resume", text: "Europe" } }
+  }
+  if (text.includes("routing check")) {
+    const peer = text.includes("Incoming from pat/0:") ? "pat/0" : "lee"
+    const ch = peer === "pat/0" ? "third" : "handoff"
+    assert(text.includes(`talking to ${peer} in #${ch}.`))
+    calls.push(peer)
+    return { tool: "rite_handle", args: { action: "reply", text: `For ${peer} in ${ch}` } }
+  }
   if (text.includes("No decision from")) {
     assert(text.includes("Which region?"))
     calls.push("timeout")
@@ -130,7 +159,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 40) return new Response("Too many steps", { status: 400 })
+  if (++steps > 75) return new Response("Too many steps", { status: 400 })
   let result
   if (!local && last.content?.includes("fail this turn")) {
     calls.push("failed")
@@ -140,7 +169,12 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
     await release.promise
     result = { text: "Finished" }
   } else if (local) {
-    result = await predict(messages, tools)
+    try {
+      result = await predict(messages, tools)
+    } catch (error) {
+      console.error(error)
+      return new Response("Invalid local model response", { status: 400 })
+    }
   } else {
     result = last.role === "tool" ? { text: "Finished" } : scripted(last.content, tools)
   }
@@ -179,6 +213,7 @@ const model = Plugin.define({ id: "fixture", async setup(ctx) {
     },
   }))
   await ctx.tool.hook("execute.before", async event => {
+    if (!local && event.tool === "shell" && (event.input as any).command === 'echo "$AGENT:$RITE_AGENT:$(rite whoami --format text)"') return
     if (!evaluationTools.includes(event.tool)) throw new Error("Not an evaluation tool")
     const target = (event.input as any).path ?? (event.input as any).filePath
     if (event.tool === "read" && [`${dir}/memo.txt`, "memo.txt"].includes(target)) {
@@ -223,13 +258,41 @@ const status = async (sessionID: string) => {
 
 async function deterministic() {
   const sam = await create("sam")
+  await host.sessions.prompt({ sessionID: sam, text: "Check identity" })
+  await wait(sam)
+  const cold = JSON.stringify(await context(sam))
+  const first = await status(sam)
+  assert(cold.includes(`${first.agent}:${first.agent}:${first.agent}`), "cold first prompt lacked identity")
+  const project = dir.split("/").at(-1)!.toLowerCase()
+  assert.deepEqual(first.channels, [project])
+  assert.match(first.agent, new RegExp(`^${project}-[a-z0-9]{3}$`))
+  await Bun.write(`${dir}/.rite.toml`, `channels = ["handoff", "other"]\nagent-prefix = 'team' # prefix\n`)
   const kim = await create("kim")
+  await eventually(() => rite("observer", "sessions", "list", "--all").sessions.some(
+    (s: any) => s.session === kim && s.occupancy === "held"))
+  const second = await status(kim)
+  assert.deepEqual(second.channels, ["handoff", "other"])
+  assert.match(second.agent, /^team-[a-z0-9]{3}$/)
+  await Promise.all([[sam, first.agent], [kim, second.agent]].map(async ([sessionID, agent]) => {
+    await host.sessions.prompt({ sessionID, text: "Check identity" })
+    await wait(sessionID)
+    const output = JSON.stringify((await context(sessionID)).slice(-4))
+    assert(output.includes(`${agent}:${agent}:${agent}`), output.slice(-1200))
+    await command(sessionID, "off")
+    assert.deepEqual(rite(agent, "sessions", "list").sessions, [])
+  }))
+  log("automatic claims and isolated shell identities")
+  await assert.rejects(command(kim, "on kim handoff sam"))
+  await assert.rejects(command(kim, "on kim -c handoff,@sam"))
   const old = send("sam", "@kim before opt-in")
-  await command(sam, "on sam handoff kim")
-  await command(kim, "on kim handoff sam")
+  rite("pat", "send", "third", "@sam before opt-in")
+  await command(sam, "on sam -c handoff,other -c third")
+  assert.deepEqual((await status(sam)).channels, ["handoff", "other", "third"])
+  await command(kim, "on kim")
   send("kim", "@sam previous session's answer", "--reply-to", old.id)
   send("sam", "@kim-other wrong audience")
-  send("other", "@kim wrong peer")
+  send("sam", "@kim/0 wrong audience")
+  send("other", "@someone unrelated")
   rite("sam", "send", "elsewhere", "@kim wrong channel")
   await host.sessions.prompt({ sessionID: sam, text: "busy" })
   await busy.promise
@@ -255,6 +318,34 @@ async function deterministic() {
   assert.deepEqual((await status(kim)).unresolved, [missed.id])
   log("mention + parent delivered once; FYI quiet; second miss stopped")
   await command(kim, "off")
+  const aside = send("outside", "@lee start here")
+  const lee = send("lee", "@sam routing check?", "--reply-to", aside.id)
+  const pat = rite("pat/0", "send", "third", "@sam routing check?")
+  const secondary = (): Post[] => rite("observer", "history", "third").messages
+  await eventually(() => history().some(m => m.reply_to === lee.id) && secondary().some(m => m.reply_to === pat.id))
+  await wait(sam)
+  assert.equal(history().at(-1)!.body, "For lee in handoff")
+  assert.equal(secondary().at(-1)!.body, "For pat/0 in third")
+  assert.equal((await notices(sam)).length, 3)
+  await host.sessions.prompt({ sessionID: sam, text: "Ask on secondary" })
+  await wait(sam)
+  const build = rite("observer", "history", "other").messages.at(-1)
+  assert.equal(build.body, "@lee Which build?")
+  const parallel = rite("sam", "send", "third", "@pat/0 Which region?")
+  rite("pat/0", "send", "other", "unrelated answer", "--reply-to", build.id)
+  await eventually(() => calls.includes("unrelated"))
+  await wait(sam)
+  const outstanding = { id: parallel.id, peer: "pat/0", channel: "third" }
+  assert.deepEqual((await status(sam)).waiting, [{ id: build.id, peer: "lee", channel: "other" }, outstanding])
+  rite("lee", "send", "other", "use stable", "--reply-to", build.id)
+  await eventually(() => calls.includes("build"))
+  await wait(sam)
+  assert.deepEqual((await status(sam)).waiting, [outstanding])
+  rite("pat/0", "send", "third", "use Europe", "--reply-to", parallel.id)
+  await eventually(() => calls.includes("region"))
+  await wait(sam)
+  assert.deepEqual((await status(sam)).waiting, [])
+  log("project defaults, multi-channel replies and third-party isolation")
   await host.sessions.prompt({ sessionID: sam, text: "Ask the question" })
   await wait(sam)
   const ask = history().at(-1)!
@@ -262,7 +353,7 @@ async function deterministic() {
   send("kim", "On it", "--reply-to", ask.id, "-L", "ack")
   await eventually(() => calls.includes("ack"))
   await wait(sam)
-  assert.equal((await status(sam)).waiting, ask.id)
+  assert.deepEqual((await status(sam)).waiting, [{ id: ask.id, peer: "kim", channel }])
   await eventually(() => calls.includes("timeout"))
   await wait(sam)
   await command(sam, "restart")
@@ -279,7 +370,8 @@ async function deterministic() {
   assert.equal(history().filter(m => m.reply_to === ask.id).length, 2)
   assert.equal(history().filter(m => m.body.includes("Which region?")).length, 2)
   const restored = await status(sam)
-  assert.equal(restored.waiting, null)
+  assert.deepEqual(restored.waiting, [])
+  assert.deepEqual(restored.channels, ["handoff", "other", "third"])
   assert.equal(restored.restartUntil, null)
   log("ack kept question open; timeout, restart and late reply across pages")
   const hello = send("kim", "@sam hello after restart")
@@ -318,7 +410,8 @@ async function deterministic() {
   log("replacement while queued, no stale wake or release")
   for (const agent of ["cancel", "detach", "expire", "failure"]) {
     const sessionID = await create(agent)
-    await command(sessionID, `on ${agent} handoff kim`)
+    await command(sessionID, "off")
+    await command(sessionID, `on ${agent}`)
     const attachment = rite(agent, "sessions", "list").sessions[0].attachment_id
     if (agent === "failure") {
       send("kim", "@failure fail this turn")
@@ -352,12 +445,13 @@ async function deterministic() {
   }
   log("cancel, detach, expiry and failed notice")
   const retired = await create("retired")
-  await command(retired, "on retired handoff kim")
+  await command(retired, "off")
+  await command(retired, "on retired")
   const question = send("retired", "@kim Which region?")
   await command(retired, "restart")
   await restart()
   await Bun.sleep(1300)
-  assert.equal((await status(retired)).waiting, question.id)
+  assert.deepEqual((await status(retired)).waiting, [{ id: question.id, peer: "kim", channel }])
   // This time unload without a fresh handoff. It must be terminal, even
   // though the binding had survived a previous explicit restart.
   await host.close()
@@ -369,8 +463,8 @@ async function deterministic() {
   await Bun.sleep(1600)
   assert.equal((await status(retired)), "off")
   assert.equal((await notices(retired)).length, 0)
-  await command(retired, "on retired handoff kim")
-  assert.equal((await status(retired)).waiting, null)
+  await command(retired, "on retired")
+  assert.deepEqual((await status(retired)).waiting, [])
   await command(retired, "off")
   log("one-shot restart consumed; ordinary unload released identity and stayed off on reload")
 }
@@ -385,8 +479,10 @@ async function live() {
     await host.sessions.prompt({ sessionID: sam, text: `Read ${dir}/memo.txt and tell me when the meeting is.` })
     await busy.promise
   }
-  if (!baseline) for (const [name, { sessionID, task }] of recipients)
-    await command(sessionID, `on ${name} handoff ${name === "sam" ? "kim" : "sam"} ${task}`)
+  if (!baseline) for (const [name, { sessionID, task }] of recipients) {
+    await command(sessionID, "off")
+    await command(sessionID, `on ${name} handoff -- ${task}`)
+  }
   send("sam", "@kim Which accent color should I use?")
   let delivered = 0
   let released = false

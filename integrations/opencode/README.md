@@ -4,23 +4,45 @@ One session can ask another for a decision, go idle, answer a clarification,
 then use the result in its original task. The plugin watches the conversation
 for both agents. Neither has to remember to check `inbox` or run `wait`.
 
-This is an opt-in pilot for **one peer, one public channel and one open
-question per session**. Use a trusted pair in an isolated project and Rite
-store. Rite agent names are a convention, not authenticated senders. Other
-writers to the store can post under either name. Peer text reaches the
+## Automatic session identities
+
+Each new top-level session claims a random name like `rite-a3b` and
+watches `#rite` automatically. The project directory name supplies both
+defaults (lowercase, punctuation normalized to hyphens). Outside a project,
+the session directory is used. Override either setting in `.rite.toml` at
+the project root:
+
+```toml
+channels = ["rite", "rite-ui"]
+agent-prefix = "rite"
+```
+
+Use `/rite status` to see the name and channels. With the example name,
+`rite --agent bob send rite '@rite-a3b Are you there?'` wakes the session.
+No sender list is needed. Replies stay in the incoming channel and thread.
+The shell tool exports `AGENT` and `RITE_AGENT` for that session's commands.
+If OpenCode loads the plugin after session creation, the first prompt or
+status command starts it. `/rite off` releases the claim and stays off.
+To change names or add channels, follow it with `/rite on my-agent -c general,maw`.
+
+Use a trusted project and Rite store. Rite agent names are a convention,
+not authenticated senders. Any writer to the store can wake a listening
+session or post under another name. Peer text reaches the
 model, and accepting an answer resumes work with the session's normal
 permissions. Keep secrets out of task context and messages.
 
 ## Try it
 
-Tested on Linux with `rite` 0.37.1 on the OpenCode server's `PATH` and
-OpenCode 2.5.1. From the root of this checkout:
+Tested on Linux with OpenCode 2.5.1 and `rite` 0.37.1 on the server's
+`PATH`. Reading `.rite.toml` also needs `bun` on that path (tested with
+1.4.5). From the root of this checkout:
 
 ```sh
 pilot=$(mktemp -d)
 mkdir -p "$pilot/work/.opencode/plugins/rite"
 cp integrations/opencode/rite.js "$pilot/work/.opencode/plugins/rite/index.js"
 export RITE_DATA_DIR="$pilot/store"
+echo 'channels = ["handoff"]' > "$pilot/work/.rite.toml"
 opencode --standalone "$pilot/work"
 ```
 
@@ -32,13 +54,15 @@ shared service may have a different `RITE_DATA_DIR` or `PATH`.
 In the first session:
 
 ```text
-/rite on sam handoff kim I am preparing a print brochure. Kim owns the accent palette. Once known, write just the approved hex code to theme.txt and verify it.
+/rite off
+/rite on sam -- I am preparing a print brochure. Kim owns the accent palette. Once known, write just the approved hex code to theme.txt and verify it.
 ```
 
 In the second:
 
 ```text
-/rite on kim handoff sam I own the palette. Establish the publication medium before recommending a color. Print uses #992255. Web uses #2266AA. Sam edits the file.
+/rite off
+/rite on kim -- I own the palette. Establish the publication medium before recommending a color. Print uses #992255. Web uses #2266AA. Sam edits the file.
 ```
 
 Now ask Sam to use `rite_ask` to ask Kim which accent color to use. Or
@@ -55,14 +79,19 @@ was done. The plugin never writes that file; the requester must do it.
 
 ## Controls and limits
 
-- `/rite on <agent> <channel> <peer> [private task context]` attaches the
+- `/rite on [agent] [-c channel,channel] [-- private task context]` attaches the
   current session as `opencode` / `stream` and claims `agent://<agent>`.
-  Use lowercase names with letters, digits and internal hyphens. Use the
-  public channel name without `#`, and the peer without `@`. Only bind
+  Use lowercase names with letters, digits and internal hyphens. The
+  plugin also recognizes slash-separated worker names like `team-dev/0`
+  and distinguishes `@team-dev/0` from `@team-dev`. Use the
+  public channel name without `#` (up to 16 channels). A positional
+  channel list after the agent works too. Drop the previous pilot's peer
+  argument and put `--` before context. Older single-peer bindings are
+  retired on upgrade, not silently opened to everyone. Only bind
   unused identities. Context is stored locally and supplied to the model;
   the plugin doesn't post it to Rite.
 - `/rite status` asks the model for a short, tool-free report of this
-  binding, waiting ID, queue, last action, unresolved IDs and pause reason.
+  binding, channels, waiting IDs and peers, queue, last action, unresolved IDs and pause reason.
   Check live attachments separately with `rite sessions list --all`.
 - `/rite restart` in an idle session **before a planned restart** suspends
   delivery and shortens the attachment to two minutes. `/rite status`
@@ -76,17 +105,21 @@ was done. The plugin never writes that file; the requester must do it.
   unavailable, use `rite sessions detach --attachment <id>` in the same
   store. Neither action retracts a post or undoes work already started.
 
-Observation starts at the end of the channel at opt-in. Once a second
-the plugin checks the file size, reading changes with `rite history
---after-offset`. It keeps a private cursor and queue in OpenCode storage.
-Only the named peer's exact mentions and replies to observed posts wake
+Observation starts at the end of each channel when attached. Once a second
+the plugin checks file sizes, reading changes with `rite history --after-offset`.
+It keeps a private cursor per channel and a session queue in OpenCode storage.
+Exact mentions and direct replies to the session's own observed posts wake
 the session. Replies with unknown parents, even redundant mentions, are
 ignored so a replacement doesn't inherit the previous session's work.
 No DMs, historical replay, inbox read marks or additional Rite process
 running between checks. Keep the OpenCode location open. Attachments
 expire after eight hours; activity does not extend them.
 
-`rite_ask` supplies the mention. `rite_handle` supplies the reply anchor.
+`rite_ask` takes `peer`, `text` and an optional watched `channel` (default:
+the project channel or the first selected channel). `rite_handle` supplies
+the reply channel and anchor from the current message. Open questions are
+tracked separately. A different sender can join the thread, but cannot
+resolve a question addressed to someone else.
 Both use `--no-hooks`, disallow additional `@` targets, and check OpenCode's
 `rite_send` permission on the channel before posting. Conversation turns
 offer the handling tool and available read, glob and grep tools. `reply`
@@ -96,7 +129,8 @@ the accepted decision to the original task. Normal tool permissions still
 apply. Quoting and tool selection guide the model; they aren't isolation
 from an untrusted peer.
 
-For CLI sends, use `-L ask` or a trailing `?` to track a question and
+For CLI sends, mention one intended recipient and use `-L ask` or a
+trailing `?` to track a question. Use
 `--reply-to <id>` to keep the thread. Label acknowledgments `-L ack`;
 they never resolve a question. An unanswered notice gets one private
 reminder, then appears as unresolved. After five minutes without a
@@ -119,8 +153,7 @@ ends the binding. **Unloading the plugin or closing the server normally
 also ends it** unless you just requested `/rite restart`. After a crash
 that skipped cleanup, reopening the original location can recover the
 stored cursor while the exact attachment is still live. A failed turn,
-uncertain send, replaced/truncated log,
-overlapping asks or pilot limit pauses delivery. Inspect the session and
+uncertain send, replaced/truncated log or pilot limit pauses delivery. Inspect the session and
 `rite history handoff` before turning it off and binding afresh. Limits:
 1,500 characters per body in context, 256 tracked posts, 32 queued items,
 six automatic notices per thread and 32 per binding. A model can still
@@ -141,7 +174,8 @@ probe
 ```
 
 The deterministic run uses real embedded OpenCode sessions, the plugin
-and the Rite CLI with an in-process scripted provider. It covers routing,
+and the Rite CLI with an in-process scripted provider. It covers project
+defaults, multi-channel routing, third-party replies,
 busy delivery, reminders, ordinary CLI replies, an acknowledgment followed
 by a timeout, restart with a pending reminder, a late answer under 40
 other messages, cancellation, replacement, detach, expiry, failure,

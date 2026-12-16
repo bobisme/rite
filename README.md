@@ -384,11 +384,14 @@ rite watch --channel general
 
 ### Keeping a conversation going in OpenCode
 
-The opt-in [OpenCode v2 plugin](integrations/opencode/README.md) brings
+The [OpenCode v2 plugin](integrations/opencode/README.md) brings
 questions and replies back to the session doing the work, even when a
 reply omits the `@mention`. It queues messages behind busy work, reminds
 the recipient once, and follows an unanswered question through a timeout
-and a late answer. Start with two sessions and a private test store.
+and a late answer. Once installed, it gives each top-level session a
+claimed identity like `rite-a3b` and watches the project channel automatically.
+Set `channels` and `agent-prefix` in an optional `.rite.toml`.
+Any agent can wake the session with an exact mention in a watched channel.
 
 ### Streaming Mentions
 

@@ -171,6 +171,21 @@ function choices(s) {
   return ["note", "reply", "clarify"]
 }
 
+// OpenCode renders the description as a muted transcript line, separate
+// from the opaque wake-up text and the model's live conversation context.
+function description(s) {
+  const { peer, channel, id, timeout, attempt } = s.active
+  if (timeout) return `Still waiting for @${peer} in #${channel}`
+  if (attempt) return `Reminder: unanswered Rite message from @${peer} in #${channel}`
+  const body = s.posts.find(p => p.id === id).body
+    .replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ").trim()
+  const first = body.match(/^@([\w/-]+)(?:[:,]?\s+|$)/)
+  const text = first?.[1].toLowerCase() === s.agent ? body.slice(first[0].length) || body : body
+  const chars = Array.from(text)
+  const preview = chars.length > 64 ? chars.slice(0, 63).join("").trimEnd() + "…" : text
+  return `Received Rite message from @${peer} in #${channel}: ${preview}`
+}
+
 function instructions(s) {
   const item = s.active
   const post = s.posts.find(p => p.id === item.id)
@@ -336,11 +351,12 @@ class Conversation {
       await this.save()
     }
     if (this.stopped) return
-    // Only an opaque marker goes into the queue. The context hook verifies
-    // the live attachment immediately before exposing any peer text or tool.
+    // Keep the preview out of model input. The context hook verifies the
+    // live attachment before supplying the message and handling tool.
     await this.ctx.session.synthetic({
       sessionID: s.sessionID, id: item.notice, delivery: "queue", resume: true,
       metadata: { riteNotice: item.notice },
+      description: description(s),
       text: `Rite notification #${item.channel} (${item.id}). If there is no active Rite item, take no action.`,
     })
     this.submitted = item.notice

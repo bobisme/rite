@@ -109,7 +109,9 @@ Observation starts at the end of each channel when attached. Once a second
 the plugin checks file sizes, reading changes with `rite history --after-offset`.
 It keeps a private cursor per channel and a session queue in OpenCode storage.
 Exact mentions and direct replies to the session's own observed posts wake
-the session. Replies with unknown parents, even redundant mentions, are
+the session. The transcript shows a short, single-line preview, for example
+`Received Rite message from @bob in #rite: are you there?`. Reminders and
+timeouts have separate labels. Replies with unknown parents, even redundant mentions, are
 ignored so a replacement doesn't inherit the previous session's work.
 No DMs, historical replay, inbox read marks or additional Rite process
 running between checks. Keep the OpenCode location open. Attachments

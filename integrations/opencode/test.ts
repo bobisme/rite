@@ -303,18 +303,26 @@ async function deterministic() {
   release.resolve()
   await eventually(() => calls.includes("used"))
   await wait(sam)
-  assert.equal((await notices(kim)).length, 2)
+  const received = await notices(kim)
+  assert.equal(received.length, 2)
+  assert.deepEqual(received.map(m => m.type === "synthetic" && m.description), [
+    "Received Rite message from @sam in #handoff: Which region?",
+    "Reminder: unanswered Rite message from @sam in #handoff",
+  ])
   assert.equal((await notices(sam)).length, 1)
   log("busy requester, one reminder, bare reply, applied")
   const reply = history().find(m => m.reply_to === root.id)!
   send("sam", "FYI @kim", "--reply-to", reply.id)
   await eventually(() => calls.includes("note"))
   await wait(kim)
-  const missed = send("sam", "@kim ignore twice")
+  const missed = send("sam", "@kim ignore twice\n  " + "x".repeat(80))
   await eventually(() => calls.filter(x => x === "skip").length === 2)
   await wait(kim)
   assert.equal(history().filter(m => m.reply_to === missed.id).length, 0)
   assert.equal((await notices(kim)).length, 5)
+  const long = (await notices(kim))[3]
+  assert(long.type === "synthetic")
+  assert.equal(long.description, `Received Rite message from @sam in #handoff: ignore twice ${"x".repeat(50)}…`)
   assert.deepEqual((await status(kim)).unresolved, [missed.id])
   log("mention + parent delivered once; FYI quiet; second miss stopped")
   await command(kim, "off")

@@ -13,6 +13,10 @@ occupancy is advisory, like every rite claim. The receipt ledger, durable
 replay, and coordinated hook admission remain deferred design options, kept in
 [Deferred design options](#deferred-design-options), not prerequisites.
 
+For an OpenCode experiment that follows a request through clarification,
+local action, timeout and a late answer, see
+[Does the requester come back?](evidence/opencode/README.md).
+
 Companion to [claude-code-channel-plugin.md](claude-code-channel-plugin.md),
 which describes the Claude channel server. This note supersedes that note's
 per-channel followers: `rite mentions follow` exists and is the integration

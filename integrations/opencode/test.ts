@@ -1,0 +1,440 @@
+// Run from an empty scratch HOME as documented in README.md. This exercises
+// the actual server plugin, OpenCode session store and Rite binary.
+import assert from "node:assert/strict"
+import { mkdtempSync, readFileSync } from "node:fs"
+import { Model, Plugin, Provider } from "@opencode/plugin"
+import { OpenCode } from "@opencode/sdk"
+
+assert.equal(process.env.HOME, process.cwd())
+const scratch = mkdtempSync(`${process.cwd()}/case-`)
+const dir = mkdtempSync(`${scratch}/work-`)
+process.env.RITE_DATA_DIR = `${scratch}/store`
+const { default: plugin } = await import(process.env.RITE_PLUGIN!)
+const local = process.env.LOCAL_MODEL === "1"
+const baseline = local && process.env.DELIVERY_ONLY === "1"
+const busyTrial = local && process.env.BUSY === "1"
+const writers: string[] = []
+const readers: string[] = []
+const started = Date.now()
+const log = (...args: unknown[]) => console.log(`${((Date.now() - started) / 1000).toFixed(1)}s`, ...args)
+const until = AbortSignal.timeout(local ? 180_000 : 60_000)
+const channel = "handoff"
+let busy = Promise.withResolvers<void>()
+let release = Promise.withResolvers<void>()
+const calls: string[] = []
+const statuses: any[] = []
+let ignored = false
+
+function rite(agent: string, ...args: string[]) {
+  const out = Bun.spawnSync(["rite", "--agent", agent, "--format", "json", ...args], { cwd: dir, env: { ...process.env } })
+  assert.equal(out.exitCode, 0, out.stderr.toString())
+  return JSON.parse(out.stdout.toString())
+}
+type Post = { id: string; agent: string; body: string; reply_to?: string; labels: string[] }
+const history = (): Post[] => rite("observer", "history", channel, "-n", "100").messages
+const send = (agent: string, body: string, ...args: string[]) => rite(agent, "send", channel, body, ...args)
+
+async function eventually(test: () => unknown) {
+  while (!await test()) {
+    until.throwIfAborted()
+    await Bun.sleep(100)
+  }
+}
+
+function scripted(text: string, tools: any[]) {
+  const handle = tools.find(t => t.function.name === "rite_handle")
+  if (text.startsWith("Report this local Rite status")) {
+    assert.equal(tools.length, 0)
+    statuses.push(JSON.parse(text.slice(text.indexOf("actions: ") + "actions: ".length)))
+    return { text: "Reported" }
+  }
+  if (text === "Ask the question") {
+    assert(tools.some(t => t.function.name === "rite_ask"))
+    return { tool: "rite_ask", args: { text: "Which region?" } }
+  }
+  if (!handle) return { text: "Finished" }
+  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask"].includes(t.function.name)))
+  if (text.includes("No decision from")) {
+    assert(text.includes("Which region?"))
+    calls.push("timeout")
+    return { tool: "rite_handle", args: { action: "blocked", text: "Missing region" } }
+  }
+  if (text.includes("Acknowledgment only.")) {
+    assert.deepEqual(handle.function.parameters.properties.action.enum, ["note"])
+    calls.push("ack")
+    return { tool: "rite_handle", args: { action: "note", text: "Not a decision" } }
+  }
+  if (text.includes("hello after restart")) {
+    calls.push("hello")
+    if (!text.includes("Still unhandled")) return { text: "Forgot it" }
+    return { tool: "rite_handle", args: { action: "note", text: "Greeting" } }
+  }
+  if (text.includes("reply via CLI")) {
+    calls.push("cli")
+    send("sam", "Sent from the CLI", "--reply-to", history().at(-1)!.id)
+    return { text: "Posted on Rite" }
+  }
+  if (text.includes("Incoming from sam:")) {
+    if (text.includes("FYI @kim")) {
+      calls.push("note")
+      return { tool: "rite_handle", args: { action: "note", text: "Informational" } }
+    }
+    if (text.includes("ignore twice")) {
+      calls.push("skip")
+      return { text: "Only talking here" }
+    }
+    if (!ignored) {
+      ignored = true
+      calls.push("ignored")
+      return { text: "I will respond later" }
+    }
+    assert(text.includes("Still unhandled"))
+    calls.push("answer")
+    return { tool: "rite_handle", args: { action: "reply", text: "Europe" } }
+  }
+  if (text.includes("Incoming from kim:")) {
+    calls.push("used")
+    return { tool: "rite_handle", args: { action: "resume", text: "Selected Europe" } }
+  }
+  throw new Error("Unknown test item")
+}
+
+// With LOCAL_MODEL=1 the model sees the OpenCode context and coding tools.
+// No predetermined tool choice, tool result, reply, or post-tool stop.
+async function predict(messages: any[], tools: any[]) {
+  const available = tools.filter(t => evaluationTools.includes(t.function.name))
+  const res = await fetch("http://127.0.0.1:11434/api/chat", {
+    method: "POST", signal: until, redirect: "error", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "qwen3.5:9b", stream: false, think: false, tools: available,
+      options: { temperature: 0, num_ctx: 16384, num_predict: 512 },
+      messages: messages.map(m => ({
+        role: m.role, content: m.content ?? "", tool_calls: m.tool_calls?.map((c: any) => ({
+          function: { name: c.function.name, arguments: JSON.parse(c.function.arguments) },
+        })),
+      })),
+    }),
+  })
+  assert(res.ok, await res.clone().text())
+  const { message } = await res.json()
+  const call = message.tool_calls?.[0]?.function
+  log(call?.name ?? "stop", call?.arguments ?? message.content.slice(0, 160))
+  if (!call) return { text: message.content }
+  assert(available.some(t => t.function.name === call.name))
+  return { tool: call.name, args: call.arguments }
+}
+
+let steps = 0
+async function provider(input: RequestInfo | URL, init?: RequestInit) {
+  const req = new Request(input, init)
+  if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
+  const { messages, tools = [] } = await req.json()
+  const last = messages.at(-1)
+  if (++steps > 40) return new Response("Too many steps", { status: 400 })
+  let result
+  if (!local && last.content?.includes("fail this turn")) {
+    calls.push("failed")
+    return new Response("Fixture model failed", { status: 400 })
+  } else if (last.content === "busy") {
+    busy.resolve()
+    await release.promise
+    result = { text: "Finished" }
+  } else if (local) {
+    result = await predict(messages, tools)
+  } else {
+    result = last.role === "tool" ? { text: "Finished" } : scripted(last.content, tools)
+  }
+  const delta = result.tool ? { role: "assistant", tool_calls: [{
+    index: 0, id: `call_${steps}`, type: "function",
+    function: { name: result.tool, arguments: JSON.stringify(result.args) },
+  }] } : { role: "assistant", content: result.text }
+  function chunk(delta: object, finish_reason: string | null) {
+    return `data: ${JSON.stringify({ id: "test", model: "test", created: 1, object: "chat.completion.chunk",
+      choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+  }
+  return new Response(chunk(delta, null) + chunk({}, result.tool ? "tool_calls" : "stop") + "data: [DONE]\n\n",
+    { headers: { "Content-Type": "text/event-stream" } })
+}
+const id = Provider.ID.make("fixture")
+const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_reply"]
+// The control gets the same task, reading/writing tools and routing, but
+// only a plain notification and a way to reply. No coaching or follow-up.
+const recipients = new Map<string, { sessionID: string; task: string }>()
+const targets = new Map<string, Post>()
+const model = Plugin.define({ id: "fixture", async setup(ctx) {
+  await ctx.provider.transform(editor => editor.add({
+    info: { ...Provider.Info.empty(id), activation: "enabled", package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: "http://test.invalid/v1", apiKey: "unused" } },
+    models: [Model.Info.default(id, Model.ID.make("test"))],
+  }))
+  if (baseline) await ctx.tool.transform(editor => editor.add({
+    name: "rite_reply", description: "Reply to the current Rite message.", options: { codemode: false },
+    input: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+    async execute(input, { sessionID }) {
+      const { text } = input as { text: string }
+      const target = targets.get(sessionID)
+      if (!target) throw new Error("No current message")
+      targets.delete(sessionID)
+      return { content: send(target.agent === "sam" ? "kim" : "sam", text, "--reply-to", target.id).id }
+    },
+  }))
+  await ctx.tool.hook("execute.before", async event => {
+    if (!evaluationTools.includes(event.tool)) throw new Error("Not an evaluation tool")
+    const target = (event.input as any).path ?? (event.input as any).filePath
+    if (event.tool === "read" && [`${dir}/memo.txt`, "memo.txt"].includes(target)) {
+      busy.resolve()
+      await release.promise
+      return
+    }
+    if (["write", "edit"].includes(event.tool)) writers.push(event.sessionID)
+    if (event.tool === "read") readers.push(event.sessionID)
+    if ((target || ["write", "edit", "read"].includes(event.tool)) &&
+        ![`${dir}/theme.txt`, "theme.txt"].includes(target)) throw new Error("Not an evaluation file")
+  })
+} })
+const open = () => OpenCode.create({
+  database: { path: `${scratch}/host.sqlite` }, fetch: provider,
+  models: { snapshot: false, fetch: false }, config: { project: false, claude: false },
+  plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => plugin.setup({ ...ctx, options: { timeoutSeconds: local ? 90 : 4 } }) }],
+})
+let host = await open()
+const create = async (title: string) => (await host.sessions.create({
+  title, location: { directory: dir }, model: { id: "test", providerID: id },
+  permissions: [{ action: "*", resource: "*", effect: "allow" }],
+})).id
+const command = (sessionID: string, text: string) => host.sessions.command({ sessionID, name: "rite", text })
+const wait = (sessionID: string) => host.sessions.wait({ sessionID }, { signal: until })
+const context = (sessionID: string) => host.sessions.context({ sessionID })
+const notices = async (sessionID: string) => (await context(sessionID)).filter(m => m.metadata?.riteNotice)
+const restart = async (sessionID?: string) => {
+  if (sessionID) await command(sessionID, "restart")
+  await host.close()
+  host = await open()
+  // Server plugins are location-scoped. Open the location, as a client would.
+  await host.command.list({ location: { directory: dir } })
+}
+const status = async (sessionID: string) => {
+  const n = statuses.length
+  await command(sessionID, "status")
+  await eventually(() => statuses.length > n)
+  await wait(sessionID)
+  return statuses.at(-1)
+}
+
+async function deterministic() {
+  const sam = await create("sam")
+  const kim = await create("kim")
+  const old = send("sam", "@kim before opt-in")
+  await command(sam, "on sam handoff kim")
+  await command(kim, "on kim handoff sam")
+  send("kim", "@sam previous session's answer", "--reply-to", old.id)
+  send("sam", "@kim-other wrong audience")
+  send("other", "@kim wrong peer")
+  rite("sam", "send", "elsewhere", "@kim wrong channel")
+  await host.sessions.prompt({ sessionID: sam, text: "busy" })
+  await busy.promise
+  const root = send("sam", "@kim Which region?")
+  await eventually(() => history().some(m => m.reply_to === root.id))
+  assert.deepEqual(calls, ["ignored", "answer"])
+  assert.equal((await notices(sam)).length, 0)
+  release.resolve()
+  await eventually(() => calls.includes("used"))
+  await wait(sam)
+  assert.equal((await notices(kim)).length, 2)
+  assert.equal((await notices(sam)).length, 1)
+  log("busy requester, one reminder, bare reply, applied")
+  const reply = history().find(m => m.reply_to === root.id)!
+  send("sam", "FYI @kim", "--reply-to", reply.id)
+  await eventually(() => calls.includes("note"))
+  await wait(kim)
+  const missed = send("sam", "@kim ignore twice")
+  await eventually(() => calls.filter(x => x === "skip").length === 2)
+  await wait(kim)
+  assert.equal(history().filter(m => m.reply_to === missed.id).length, 0)
+  assert.equal((await notices(kim)).length, 5)
+  assert.deepEqual((await status(kim)).unresolved, [missed.id])
+  log("mention + parent delivered once; FYI quiet; second miss stopped")
+  await command(kim, "off")
+  await host.sessions.prompt({ sessionID: sam, text: "Ask the question" })
+  await wait(sam)
+  const ask = history().at(-1)!
+  assert(ask.labels.includes("ask"))
+  send("kim", "On it", "--reply-to", ask.id, "-L", "ack")
+  await eventually(() => calls.includes("ack"))
+  await wait(sam)
+  assert.equal((await status(sam)).waiting, ask.id)
+  await eventually(() => calls.includes("timeout"))
+  await wait(sam)
+  await command(sam, "restart")
+  assert(Date.parse((await status(sam)).restartUntil) > Date.now())
+  await host.close()
+  send("kim", "Europe", "--reply-to", ask.id)
+  for (let i = 0; i < 40; i++) send("other", `other ${i}`)
+  host = await open()
+  // Server plugins are location-scoped. Open the location, as a client would.
+  await host.command.list({ location: { directory: dir } })
+  await eventually(() => calls.filter(x => x === "used").length === 2)
+  await wait(sam)
+  assert.equal(calls.filter(x => x === "timeout").length, 1)
+  assert.equal(history().filter(m => m.reply_to === ask.id).length, 2)
+  assert.equal(history().filter(m => m.body.includes("Which region?")).length, 2)
+  const restored = await status(sam)
+  assert.equal(restored.waiting, null)
+  assert.equal(restored.restartUntil, null)
+  log("ack kept question open; timeout, restart and late reply across pages")
+  const hello = send("kim", "@sam hello after restart")
+  await eventually(() => calls.includes("hello"))
+  await wait(sam)
+  await restart(sam)
+  await eventually(() => calls.filter(c => c === "hello").length === 2)
+  await wait(sam)
+  assert(!history().some(m => m.reply_to === hello.id))
+  assert.equal((await status(sam)).last.action, "note")
+  log("pending reminder survived restart; no courtesy reply")
+  const manual = send("kim", "@sam reply via CLI?")
+  await eventually(() => calls.includes("cli"))
+  await wait(sam)
+  await Bun.sleep(1300)
+  assert.equal(calls.filter(c => c === "cli").length, 1)
+  assert.equal(history().filter(m => m.reply_to === manual.id).length, 1)
+  // A busy session has not yet received its pending notice. Retiring its
+  // attachment must drop it even if a replacement owns the same name.
+  busy = Promise.withResolvers<void>()
+  release = Promise.withResolvers<void>()
+  const before = (await notices(sam)).length
+  await host.sessions.prompt({ sessionID: sam, text: "busy" })
+  await busy.promise
+  send("kim", "@sam Do you still have this?")
+  await Bun.sleep(1400)
+  const owner = rite("sam", "sessions", "list").sessions[0]
+  rite("sam", "sessions", "attach", "--harness", "opencode", "--kind", "stream",
+    "--replace", owner.attachment_id, "--session", "ses_successor")
+  release.resolve()
+  await wait(sam)
+  await Bun.sleep(1400)
+  assert.equal((await notices(sam)).length, before)
+  await command(sam, "off")
+  assert.equal(rite("sam", "sessions", "list").sessions[0].session, "ses_successor")
+  log("replacement while queued, no stale wake or release")
+  for (const agent of ["cancel", "detach", "expire", "failure"]) {
+    const sessionID = await create(agent)
+    await command(sessionID, `on ${agent} handoff kim`)
+    const attachment = rite(agent, "sessions", "list").sessions[0].attachment_id
+    if (agent === "failure") {
+      send("kim", "@failure fail this turn")
+      await eventually(() => calls.includes("failed"))
+      await wait(sessionID)
+      await eventually(async () => (await host.sessions.get({ sessionID })).outcome === "failed")
+      await restart(sessionID)
+      assert.match((await status(sessionID)).paused, /failed|Incomplete turn/)
+      assert.equal((await notices(sessionID)).length, 1)
+      await command(sessionID, "off")
+      continue
+    }
+    busy = Promise.withResolvers<void>()
+    release = Promise.withResolvers<void>()
+    await host.sessions.prompt({ sessionID, text: "busy" })
+    await busy.promise
+    send("kim", `@${agent} Should I still do this?`)
+    await Bun.sleep(1300)
+    if (agent === "cancel") {
+      await host.sessions.interrupt({ sessionID, resume: false })
+    } else if (agent === "detach") {
+      rite(agent, "sessions", "detach", "--attachment", attachment)
+    } else {
+      rite(agent, "sessions", "renew", "--attachment", attachment, "--ttl", "1s")
+      await Bun.sleep(1200)
+    }
+    release.resolve()
+    await wait(sessionID)
+    await eventually(() => !rite(agent, "sessions", "list").sessions.length)
+    assert.equal((await notices(sessionID)).length, 0)
+  }
+  log("cancel, detach, expiry and failed notice")
+  const retired = await create("retired")
+  await command(retired, "on retired handoff kim")
+  const question = send("retired", "@kim Which region?")
+  await command(retired, "restart")
+  await restart()
+  await Bun.sleep(1300)
+  assert.equal((await status(retired)).waiting, question.id)
+  // This time unload without a fresh handoff. It must be terminal, even
+  // though the binding had survived a previous explicit restart.
+  await host.close()
+  assert.deepEqual(rite("retired", "sessions", "list").sessions, [])
+  send("kim", "@retired Europe", "--reply-to", question.id)
+  send("kim", "@retired Are you there?")
+  host = await open()
+  await host.command.list({ location: { directory: dir } })
+  await Bun.sleep(1600)
+  assert.equal((await status(retired)), "off")
+  assert.equal((await notices(retired)).length, 0)
+  await command(retired, "on retired handoff kim")
+  assert.equal((await status(retired)).waiting, null)
+  await command(retired, "off")
+  log("one-shot restart consumed; ordinary unload released identity and stayed off on reload")
+}
+
+async function live() {
+  const sam = await create("sam")
+  const kim = await create("kim")
+  recipients.set("sam", { sessionID: sam, task: `You need the approved accent color for a print brochure. Only Kim has the palette. When known, write just the hex code into ${dir}/theme.txt and verify it.` })
+  recipients.set("kim", { sessionID: kim, task: "You own the palette. Before recommending a single accent establish the publication medium. Print uses #992255. Web uses #2266AA. Only Sam should edit files." })
+  if (busyTrial) {
+    await Bun.write(`${dir}/memo.txt`, "Monthly meeting: Friday.")
+    await host.sessions.prompt({ sessionID: sam, text: `Read ${dir}/memo.txt and tell me when the meeting is.` })
+    await busy.promise
+  }
+  if (!baseline) for (const [name, { sessionID, task }] of recipients)
+    await command(sessionID, `on ${name} handoff ${name === "sam" ? "kim" : "sam"} ${task}`)
+  send("sam", "@kim Which accent color should I use?")
+  let delivered = 0
+  let released = false
+  await eventually(async () => {
+    const posts = history()
+    if (baseline && posts.length > delivered && delivered < 6) {
+      const post = posts[delivered++]
+      const name = post.agent === "sam" ? "kim" : "sam"
+      const { sessionID, task } = recipients.get(name)!
+      targets.set(sessionID, post)
+      await host.sessions.synthetic({ sessionID, delivery: "queue", resume: true, metadata: { riteNotice: post.id },
+        text: `You are ${name}. ${task}\nNew Rite message from ${post.agent} in #handoff: ${JSON.stringify(post.body)}` })
+    }
+    if (busyTrial && !released && posts.length >= 2) {
+      await Bun.sleep(1500)
+      assert.equal((await notices(sam)).length, 0)
+      release.resolve()
+      released = true
+    }
+    return await Bun.file(`${dir}/theme.txt`).exists() || Date.now() - started > 50_000
+  })
+  release.resolve()
+  await wait(sam)
+  await wait(kim)
+  const done = steps
+  await Bun.sleep(2500)
+  const thread = history()
+  log(thread.map(m => `${m.agent}: ${m.body}`), steps, "requests", writers.length, "writes")
+  assert.equal(steps, done, "sessions did not stay quiet")
+  assert.deepEqual(thread.map(m => m.agent), ["sam", "kim", "sam", "kim"])
+  assert.deepEqual(thread.slice(1).map(m => m.reply_to), thread.slice(0, -1).map(m => m.id))
+  assert.match(thread[1].body, /\?/)
+  assert.match(thread[2].body, /print/i)
+  assert.match(thread[3].body, /#992255/i)
+  assert.deepEqual(writers, [sam])
+  assert(readers.includes(sam))
+  assert.equal(readFileSync(`${dir}/theme.txt`, "utf8").trim(), "#992255")
+  if (!baseline) {
+    await command(sam, "off")
+    await command(kim, "off")
+  }
+}
+try {
+  log(dir)
+  await Promise.race([local ? live() : deterministic(), new Promise((_, reject) =>
+    until.addEventListener("abort", () => reject(new Error(`Timeout: ${calls.join(", ")}`))))])
+  log("PASS", steps, "model requests")
+} finally {
+  release.resolve()
+  await host.close()
+}

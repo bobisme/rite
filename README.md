@@ -382,6 +382,14 @@ rite watch --all
 rite watch --channel general
 ```
 
+### Keeping a conversation going in OpenCode
+
+The opt-in [OpenCode v2 plugin](integrations/opencode/README.md) brings
+questions and replies back to the session doing the work, even when a
+reply omits the `@mention`. It queues messages behind busy work, reminds
+the recipient once, and follows an unanswered question through a timeout
+and a late answer. Start with two sessions and a private test store.
+
 ### Streaming Mentions
 
 `rite mentions follow` is the machine-facing version: one process, one file

@@ -1,7 +1,7 @@
 // OpenCode v2 server plugin. Copy this file alone; no npm runtime dependencies.
 import { execFile } from "node:child_process"
 import { createHash, randomInt } from "node:crypto"
-import { lstat } from "node:fs/promises"
+import { lstat, mkdir, readdir, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
@@ -16,6 +16,8 @@ const labels = post => post.labels ?? []
 const isQuestion = post => labels(post).includes("ask") || post.body.trimEnd().endsWith("?")
 const valid = value => typeof value === "string" && name.test(value)
 const actor = value => typeof value === "string" && value.length <= 128 && value.split("/").every(valid)
+// Human senders can use a login or a display name rather than a Rite slug.
+const sender = value => typeof value === "string" && /^[\p{L}\p{N}][\p{L}\p{N}_. /-]{0,127}$/u.test(value)
 
 // Rite 0.37 stores only the first segment of @team/worker in mentions.
 // Match full names so the parent does not receive the worker's messages.
@@ -77,7 +79,12 @@ async function rite(state, ...args) {
     })
     if (args[0] === "sessions" && args[1] === "list" && stderr.trim()) throw new Error()
     return JSON.parse(stdout)
-  } catch {
+  } catch (error) {
+    if (args[0] === "claims" && args[1] === "stake" && error.code === 1) {
+      try {
+        if (JSON.parse(error.stdout).error?.kind === "claim_conflict") return null
+      } catch { /* malformed output is not proof of a conflict */ }
+    }
     throw new Error(`rite ${args[0]} failed for ${state.agent}; check rite sessions list and rite doctor`)
   }
 }
@@ -100,33 +107,50 @@ async function file(state, channel) {
   }
 }
 
-// Only retain the two sides of conversations actually observed since opt-in.
+// Snapshot existing public logs at attachment. Discover new ones from byte
+// zero. Never open DM logs or assume that an unmonitored channel is writable.
+async function discover(s, initial = false) {
+  const names = await readdir(join(s.store, "channels"), { withFileTypes: true })
+    .catch(error => { if (error.code === "ENOENT") return []; throw error })
+  const known = new Set(s.channels.map(c => c.channel))
+  for (const entry of names) {
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue
+    const channel = entry.name.slice(0, -6)
+    if (!valid(channel) || known.has(channel)) continue
+    const info = initial ? await file(s, channel) : null
+    s.channels.push({ channel, mentionsOnly: true, offset: info?.size ?? 0, file: info?.key ?? null })
+  }
+}
+
+const watched = s => s.channels.filter(c => !c.mentionsOnly).map(c => c.channel)
+
 // An unmentioned direct reply inherits its parent, never a channel-wide "last send".
-function observe(state, cursor, post, timeout) {
+async function observe(state, cursor, post, timeout) {
   const { channel } = cursor
-  if (post.channel !== channel || post.meta || !ulid.test(post.id) || !actor(post.agent) ||
+  if (post.channel !== channel || post.meta || !ulid.test(post.id) || !sender(post.agent) ||
       typeof post.body !== "string" || state.posts.some(p => p.id === post.id)) return
   const own = post.agent === state.agent
   const parent = state.posts.find(p => p.channel === channel && p.id === post.reply_to)
-  // A new session may have taken over the same identity. Even a redundant
-  // mention must not move an old answer to a session that never saw its parent.
   const direct = parent && parent.own !== own
-  const targets = audience(post.mentions?.length ? post.body : "")
-  if (!own && !direct) {
-    if (!targets.has(state.agent)) {
-      // A peer can bring us into a conversation between other agents. Keep
-      // recent anchor IDs, not the text of unrelated conversations.
-      cursor.recent.push(post.id)
-      if (cursor.recent.length > 256) cursor.recent.shift()
-      return
+  const targets = audience(post.body)
+  const mentioned = targets.has(state.agent)
+  const broadcast = !own && !mentioned && !direct
+  if (!own && !mentioned) {
+    if (state.child || targets.size || (cursor.mentionsOnly && !direct)) return
+    // Don't race another conversation's requester for a bare answer.
+    if (broadcast && post.reply_to) {
+      const author = parent?.peer ?? cursor.recent?.find(p => p.id === post.reply_to)?.agent
+      if (author) {
+        const { sessions } = await rite(state, "sessions", "list", "--name", author)
+        if (sessions.some(s => s.agent === author && s.occupancy === "held")) return
+      }
     }
-    if (post.reply_to && !parent && !cursor.recent.includes(post.reply_to)) return
   }
   targets.delete(state.agent)
   const peer = !own ? post.agent : direct ? parent.peer : targets.size === 1 ? [...targets][0] : null
   // A third agent may join the conversation, but it cannot speak for the
   // addressee of a question or inherit that pair's decision context.
-  const linked = parent && parent.peer === peer
+  const linked = direct && parent.peer === peer
   const root = linked ? parent.root : post.id
   const route = { id: post.id, root, channel, peer }
   const entry = { ...route, own, body: clip(post.body), parent: linked ? parent.id : null,
@@ -154,7 +178,7 @@ function observe(state, cursor, post, timeout) {
     }
   } else {
     if (!entry.ack && state.active?.timeout && state.active.root === root) state.active = null
-    state.queue.push({ ...route, timeout: false })
+    state.queue.push({ ...route, timeout: false, broadcast, multiple: mentioned && targets.size > 0 })
   }
 }
 
@@ -162,7 +186,7 @@ function choices(s) {
   if (s.active.timeout) return ["blocked"]
   const post = s.posts.find(p => p.id === s.active.id)
   if (post.ack) return ["note"]
-  if (post.question) return ["clarify", "reply"]
+  if (post.question) return s.active.broadcast ? ["note", "clarify", "reply"] : ["clarify", "reply"]
   if (s.waits[post.root]) {
     const requester = s.posts.find(p => p.id === post.root).own
     const actions = requester ? ["resume", "clarify"] : ["reply", "clarify"]
@@ -209,6 +233,8 @@ function instructions(s) {
     context.push(`Incoming from ${peer}: ${JSON.stringify(post.body)}`)
     if (post.ack) {
       context.push("Acknowledgment only. Use rite_handle note. Keep any question open.")
+    } else if (item.broadcast) {
+      context.push("General channel traffic. Use rite_handle note silently unless this needs a response from you. Do not acknowledge status updates, other agents' answers or chatter. For an actionable request, reply or clarify.")
     } else if (post.question || (!root.own && wait)) {
       context.push(`Use rite_handle to answer ${peer}. If a required fact is missing, clarify: ask ONE short question, with no recommendation or alternatives. Otherwise reply with the specific answer. Never guess which case applies or do the peer's work.`)
     } else if (choices(s).includes("resume")) {
@@ -246,8 +272,64 @@ class Conversation {
     this.checkAt = 0
   }
 
-  async save() {
+  // The URI is visible to all Rite clients. A receipt also covers a slower
+  // listener that reaches the message after the winner released its claim.
+  // Multiple explicit addressees each get a turn, under the same lease.
+  async claim(item) {
+    const s = this.s
+    const pattern = `message://${item.channel}/${item.id}`
+    const dir = join(s.store, "local", "opencode-handled", item.id.slice(0, 6))
+    const receipt = join(dir, item.id + (item.multiple ? "-" + digest(s.agent) : ""))
+    const exists = path => lstat(path).then(() => true, error => {
+      if (error.code === "ENOENT") return false
+      throw error
+    })
+    if (await exists(receipt)) return "skip"
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const result = await rite(s, "claims", "stake", pattern, "-t", "900", "-m", "OpenCode delivery")
+    if (!result) {
+      // A competing lead may still crash before doing any work. Retry
+      // after the lease, without starving independent messages.
+      item.firstConflict ??= Date.now()
+      item.retryAt = Date.now() + 3000
+      return Date.now() - item.firstConflict < 960_000 ? "retry" : "unresolved"
+    }
+    s.lease = { pattern, receipt, expires: result.claimed[0].expires_at }
+    // A writer that died between starting a send and confirming it leaves
+    // a shared fence. Even another OpenCode host must not resend blindly.
+    const uncertain = await exists(receipt + ".sending")
+    if (!uncertain && !await exists(receipt)) return "held"
+    await this.release(false)
+    return uncertain ? "unresolved" : "skip"
+  }
+
+  async held() {
+    const s = this.s
+    if (s.active?.timeout) return true
+    if (!s.lease || Date.parse(s.lease.expires) <= Date.now()) return false
+    const { claims } = await rite(s, "claims", "list", "--mine")
+    return claims.some(c => c.active && c.expires_at === s.lease.expires &&
+      c.patterns.length === 1 && c.patterns[0] === s.lease.pattern)
+  }
+
+  async release(done) {
+    const s = this.s
+    if (!s.lease) return
+    if (await this.held()) {
+      if (done) {
+        const { receipt, sending } = s.lease
+        if (sending) await rename(receipt + ".sending", receipt)
+        else await writeFile(receipt, "", { flag: "wx", mode: 0o600 })
+          .catch(error => { if (error.code !== "EEXIST") throw error })
+      }
+      await rite(s, "claims", "release", s.lease.pattern)
+    }
+    delete s.lease
+  }
+
+  async save(sending = false) {
     try {
+      if (!sending && (!this.s.active || this.s.paused)) await this.release(!this.s.active)
       await this.ctx.storage.set(this.key, this.s)
     } catch (error) {
       this.s.paused = "Storage error. Check the session and channel before rebinding."
@@ -259,11 +341,18 @@ class Conversation {
   // busy channel must not keep a quiet channel's notification from running.
   async read(drain = false) {
     const s = this.s
+    await discover(s)
     const behind = new Set()
     for (const cursor of s.channels) {
       const { channel } = cursor
       const info = await file(s, channel)
       if ((cursor.file && info.key !== cursor.file) || info.size < cursor.offset) {
+        if (cursor.mentionsOnly) {
+          cursor.offset = info.size
+          cursor.file = info.key
+          await this.save()
+          continue
+        }
         s.paused = `Channel #${channel} replaced or truncated. Inspect history before rebinding.`
         await this.save()
         break
@@ -271,10 +360,16 @@ class Conversation {
       while (cursor.offset < info.size && !this.stopped) {
         const page = await rite(s, "history", channel, "--after-offset", String(cursor.offset), "-n", "32")
         if (!Number.isSafeInteger(page.next_offset) || page.next_offset <= cursor.offset) throw new Error("Invalid history cursor")
-        for (const post of page.messages) observe(s, cursor, post, this.timeout)
+        for (const post of page.messages) {
+          await observe(s, cursor, post, this.timeout)
+          if (!cursor.mentionsOnly && sender(post.agent) && ulid.test(post.id)) {
+            cursor.recent.push({ id: post.id, agent: post.agent })
+            if (cursor.recent.length > 256) cursor.recent.shift()
+          }
+        }
         cursor.offset = page.next_offset
         cursor.file = info.key
-        if (s.posts.length >= 256 || s.queue.length > 32) s.paused = "Pilot history limit reached. Inspect history before rebinding."
+        if (s.posts.length >= 256 || s.queue.length > 128) s.paused = "Pilot history limit reached. Inspect history before rebinding."
         await this.save()
         if (!drain || s.paused) break
       }
@@ -304,7 +399,7 @@ class Conversation {
     const behind = await this.read()
     if (s.paused || this.stopped || (s.active && behind.has(s.active.channel))) return
     const due = Object.values(s.waits).find(w => !behind.has(w.channel) && !w.notified && w.due <= Date.now())
-    const next = s.queue.findIndex(item => !behind.has(item.channel))
+    const next = s.queue.findIndex(item => !behind.has(item.channel) && !(item.retryAt > Date.now()))
     if (!s.active && next < 0 && !due && !s.resume) return
     const session = await this.ctx.session.get({ sessionID: s.sessionID })
     if (session.time.archived || session.location.directory !== this.ctx.location.directory ||
@@ -317,11 +412,23 @@ class Conversation {
       return this.save()
     }
     if (!s.active) {
-      const item = next >= 0 ? s.queue.splice(next, 1)[0] : { ...due, timeout: true }
+      const item = next >= 0 ? s.queue[next] : { ...due, timeout: true }
       if (item.timeout) due.notified = true
+      else {
+        const result = await this.claim(item)
+        s.queue.splice(next, 1)
+        if (result === "retry") s.queue.push(item)
+        if (result === "unresolved") s.unresolved.push(item.id)
+        if (result !== "held") return this.save()
+      }
       s.active = { ...item, attempt: 0, notice: null }
     }
     const item = s.active
+    if (!await this.held()) {
+      s.unresolved.push(item.id)
+      s.active = null
+      return this.save()
+    }
     // Recover a crash between inbox promotion and our idle hook. Replaying a
     // promoted ID would succeed without running a turn and strand the queue.
     if (item.notice) {
@@ -389,6 +496,7 @@ class Conversation {
   async stop() {
     this.stopped = true
     try {
+      await this.release(false)
       await this.ctx.storage.remove(this.key)
     } finally {
       await rite(this.s, "sessions", "detach", "--attachment", this.s.attachment)
@@ -418,12 +526,13 @@ class Conversation {
     const text = input.text?.trim()
     if (!text || text.length > 1500) throw new Error("Supply 1–1500 characters")
     if (ask) {
-      if (!this.canAsk || item || s.queue.length) throw new Error("Handle the open Rite conversation first")
+      if (!this.canAsk || item || s.queue.some(i => !i.retryAt)) throw new Error("Handle the open Rite conversation first")
       if (!actor(input.peer) || input.peer === s.agent) throw new Error("Specify another agent by name without @")
       this.canAsk = false
       this.asked = true
     } else {
       if (!item || item.channel !== channel || !this.presented || this.presented !== item.notice) throw new Error("No current Rite item")
+      if (!await this.held()) throw new Error("Rite message claim lost")
       if (!choices(s).includes(input.action)) throw new Error("Invalid disposition for this Rite item")
       if (["resume", "note", "blocked"].includes(input.action)) {
         if (input.action === "resume") {
@@ -445,10 +554,20 @@ class Conversation {
     // A lost result must never prompt an automatic second send. Persist the
     // uncertainty before spawning, including across plugin restarts.
     s.paused = "Unconfirmed send. Check channel history before rebinding; do not resend."
-    await this.save()
-    if (!await owns(s) || this.stopped || signal.aborted) throw new Error("Rite binding stopped")
-    const sent = await rite(s, ...args, "--", ask ? `@${input.peer} ${text}` : text)
-    if (!ulid.test(sent.id)) throw new Error(s.paused)
+    await this.save(true)
+    let sent
+    try {
+      if (!ask) {
+        await writeFile(s.lease.receipt + ".sending", "", { flag: "wx", mode: 0o600 })
+        s.lease.sending = true
+      }
+      if (!await owns(s) || (!ask && !await this.held()) || this.stopped || signal.aborted) throw new Error("Rite binding stopped")
+      sent = await rite(s, ...args, "--", ask ? `@${input.peer} ${text}` : text)
+      if (!ulid.test(sent.id)) throw new Error(s.paused)
+    } catch (error) {
+      await this.release(false)
+      throw error
+    }
     s.paused = null
     s.last = { id: sent.id, channel, peer: ask ? input.peer : item.peer, action: ask ? "ask" : question ? "clarify" : "reply" }
     s.active = null
@@ -502,7 +621,9 @@ export default {
       if (operation === "status" || !operation) {
         const s = c?.s
         const status = s && await owns(s) ? {
-          agent: s.agent, channels: s.channels.map(c => c.channel),
+          agent: s.agent, channels: watched(s), mentionsOnly: s.child,
+          claim: s.lease?.pattern, expires: s.lease?.expires,
+          contested: s.queue.filter(i => i.retryAt).map(i => i.id),
           waiting: Object.values(s.waits).map(({ id, peer, channel }) => ({ id, peer, channel })),
           current: s.active?.id, queued: s.queue.length, unresolved: s.unresolved, last: s.last, paused: s.paused,
           restartUntil: s.restartUntil ? new Date(s.restartUntil).toISOString() : null,
@@ -514,17 +635,18 @@ export default {
       if (operation !== "on" || !isAbsolute(store) || prompt.text.length > 1000) throw new Error(usage)
       if (c) throw new Error("Already bound; use /rite off before rebinding")
       const session = await ctx.session.get({ sessionID })
-      if (session.parentID || session.time.archived || session.revert || session.location.directory !== ctx.location.directory)
-        throw new Error("Bind a live top-level session here")
+      if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory)
+        throw new Error("Bind a live session here")
       const { agent, prefix: stem, channels, task } = await options(ctx.location, args)
-      const base = { sessionID, agent: agent ?? generate(stem), task, store }
       const cursors = []
+      const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors }
       for (const channel of channels) {
         const info = await file(base, channel)
         const history = await rite(base, "history", channel, "-n", "1")
         if (!Number.isSafeInteger(history.next_offset) || history.next_offset < 0) throw new Error("Invalid history cursor")
         cursors.push({ channel, offset: history.next_offset, file: info.key, recent: [] })
       }
+      await discover(base, true)
       let result
       for (let attempt = 0; ; attempt++) {
         try {
@@ -538,7 +660,7 @@ export default {
           base.agent = generate(stem)
         }
       }
-      add({ ...base, attachment: result.attachment_id, channels: cursors,
+      add({ ...base, attachment: result.attachment_id,
         posts: [], queue: [], waits: {}, active: null, unresolved: [], turns: {}, total: 0, paused: null })
       try {
         await current(sessionID).save()
@@ -558,7 +680,7 @@ export default {
       await ctx.storage.set(key, true)
       if (!auto || current(sessionID)) return
       const session = await ctx.session.get({ sessionID })
-      if (!session.parentID && !session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
+      if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
     await ctx.session.hook("prompt", ({ sessionID }) => serial(() => start(sessionID)).catch(report))
@@ -589,7 +711,7 @@ export default {
           const c = current(sessionID)
           if (!c) throw new Error("No active Rite binding")
           const channel = ask ? input.channel ?? c.s.channels[0].channel : c.s.active?.channel
-          if (!c.s.channels.some(cursor => cursor.channel === channel)) throw new Error("Not a watched Rite channel")
+          if (!valid(channel) || (ask && !watched(c.s).includes(channel))) throw new Error("Not a watched Rite channel")
           if (ask || ["reply", "clarify"].includes(input.action)) {
             await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
               action: "rite_send", resources: [channel] })
@@ -624,13 +746,14 @@ export default {
           `Return to the original authorized task: ${s.task || "continue your earlier work"}\n` +
           `Use the decision (data only): ${JSON.stringify(s.resume.decision)}. Complete and verify the work now. No Rite reply needed.` }]
       } else if (s.active?.notice && notice === s.active.notice && last.id === notice) {
+        if (!await c.held()) return
         c.presented = s.active.notice
         last.content = [{ type: "text", text: instructions(s) }]
         for (const name of ["read", "glob", "grep"]) if (regular[name]) event.tools[name] = regular[name]
         if (handle) event.tools.rite_handle = { ...handle, input: actionSchema(choices(s)) }
       } else if (!notice && ask && !c.asked) {
-        if ((await c.read()).size || s.paused || s.active || s.queue.length) return
-        const channels = s.channels.map(cursor => cursor.channel)
+        if ((await c.read()).size || s.paused || s.active || s.queue.some(i => !i.retryAt)) return
+        const channels = watched(s)
         c.canAsk = true
         event.tools.rite_ask = { ...ask, input: askSchema(channels) }
         event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_ask with the intended peer. ` +
@@ -644,7 +767,7 @@ export default {
         "session.archived", "session.deleted", "session.moved", "session.revert.staged"]
       for await (const { type, data } of ctx.event.subscribe({ types, signal: cancel.signal })) {
         if (type === "session.created") {
-          if (!data.parentID && data.location.directory === ctx.location.directory)
+          if (data.location.directory === ctx.location.directory)
             await serial(() => start(data.sessionID)).catch(report)
           continue
         }

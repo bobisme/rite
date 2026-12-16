@@ -17,7 +17,7 @@ const writers: string[] = []
 const readers: string[] = []
 const started = Date.now()
 const log = (...args: unknown[]) => console.log(`${((Date.now() - started) / 1000).toFixed(1)}s`, ...args)
-const until = AbortSignal.timeout(local ? 180_000 : 60_000)
+const until = AbortSignal.timeout(local ? 180_000 : 90_000)
 const channel = "handoff"
 let busy = Promise.withResolvers<void>()
 let release = Promise.withResolvers<void>()
@@ -60,6 +60,15 @@ function scripted(text: string, tools: any[]) {
   }
   if (!handle) return { text: "Finished" }
   assert(!tools.some(t => ["shell", "write", "edit", "rite_ask"].includes(t.function.name)))
+  if (text.includes("delivery probe")) {
+    const [, agent, ch] = text.match(/you are ([\w-]+), talking to bob in #([\w-]+)/)!
+    const msg = rite("bob", "history", ch).messages.findLast((p: Post) => p.agent === "bob" && text.includes(p.body))
+    const path = `message://${ch}/${msg.id}`
+    assert(rite(agent, "claims", "list", "--mine").claims.some((c: any) => c.patterns.includes(path)))
+    calls.push(`delivery:${agent}:${ch}`)
+    return { tool: "rite_handle", args: text.includes("answer this")
+      ? { action: "reply", text: "Answered" } : { action: "note", text: "FYI" } }
+  }
   if (text.includes("unrelated answer")) {
     assert(!handle.function.parameters.properties.action.enum.includes("resume"))
     assert(!text.includes("Which build?"))
@@ -159,7 +168,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 75) return new Response("Too many steps", { status: 400 })
+  if (++steps > 105) return new Response("Too many steps", { status: 400 })
   let result
   if (!local && last.content?.includes("fail this turn")) {
     calls.push("failed")
@@ -233,8 +242,8 @@ const open = () => OpenCode.create({
   plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => plugin.setup({ ...ctx, options: { timeoutSeconds: local ? 90 : 4 } }) }],
 })
 let host = await open()
-const create = async (title: string) => (await host.sessions.create({
-  title, location: { directory: dir }, model: { id: "test", providerID: id },
+const create = async (title: string, parentID?: string) => (await host.sessions.create({
+  title, parentID, location: { directory: dir }, model: { id: "test", providerID: id },
   permissions: [{ action: "*", resource: "*", effect: "allow" }],
 })).id
 const command = (sessionID: string, text: string) => host.sessions.command({ sessionID, name: "rite", text })
@@ -289,11 +298,11 @@ async function deterministic() {
   await command(sam, "on sam -c handoff,other -c third")
   assert.deepEqual((await status(sam)).channels, ["handoff", "other", "third"])
   await command(kim, "on kim")
-  send("kim", "@sam previous session's answer", "--reply-to", old.id)
+  send("kim", "@someone previous session's answer", "--reply-to", old.id)
   send("sam", "@kim-other wrong audience")
   send("sam", "@kim/0 wrong audience")
   send("other", "@someone unrelated")
-  rite("sam", "send", "elsewhere", "@kim wrong channel")
+  rite("sam", "send", "elsewhere", "not addressed")
   await host.sessions.prompt({ sessionID: sam, text: "busy" })
   await busy.promise
   const root = send("sam", "@kim Which region?")
@@ -368,7 +377,7 @@ async function deterministic() {
   assert(Date.parse((await status(sam)).restartUntil) > Date.now())
   await host.close()
   send("kim", "Europe", "--reply-to", ask.id)
-  for (let i = 0; i < 40; i++) send("other", `other ${i}`)
+  for (let i = 0; i < 40; i++) send("other", `@elsewhere other ${i}`)
   host = await open()
   // Server plugins are location-scoped. Open the location, as a client would.
   await host.command.list({ location: { directory: dir } })
@@ -475,6 +484,75 @@ async function deterministic() {
   assert.deepEqual((await status(retired)).waiting, [])
   await command(retired, "off")
   log("one-shot restart consumed; ordinary unload released identity and stayed off on reload")
+
+  const lead = await create("lead")
+  const other = await create("backup")
+  const worker = await create("worker", lead)
+  const a = (await status(lead)).agent
+  const b = (await status(other)).agent
+  const child = await status(worker)
+  assert.equal(child.mentionsOnly, true)
+  const deliveries = () => calls.filter(x => x.startsWith("delivery:"))
+  const free = (ch: string, id: string) => !rite("bob", "claims", "list").claims.some(
+    (c: any) => c.patterns.includes(`message://${ch}/${id}`))
+  busy = Promise.withResolvers<void>()
+  release = Promise.withResolvers<void>()
+  await host.sessions.prompt({ sessionID: lead, text: "busy" })
+  await busy.promise
+  const taken = send("bob", `@${a} delivery probe already taken`)
+  const claimed = `message://${channel}/${taken.id}`
+  rite("outside", "claims", "stake", claimed)
+  const general = send("bob", "delivery probe, FYI")
+  await eventually(() => deliveries().length && free(channel, general.id))
+  assert.deepEqual(deliveries(), [`delivery:${b}:handoff`])
+  release.resolve()
+  await wait(lead)
+  const external = rite("bob", "send", "new-channel", `@${child.agent} delivery probe, answer this`)
+  await eventually(() => rite("bob", "history", "new-channel").messages.some(
+    (p: Post) => p.agent === child.agent && p.reply_to === external.id) && free("new-channel", external.id))
+  const both = rite("bob", "send", "elsewhere", `@${a} @${b} delivery probe`)
+  await eventually(() => deliveries().length >= 4 && free("elsewhere", both.id))
+  assert.equal(deliveries()[0], `delivery:${b}:handoff`)
+  assert.equal(deliveries()[1], `delivery:${child.agent}:new-channel`)
+  assert.deepEqual(deliveries().slice(2).sort(), [a, b].map(name => `delivery:${name}:elsewhere`).sort())
+  assert.equal((await notices(worker)).length, 1)
+  assert.equal((await notices(lead)).length, 1, "busy lead must skip held and completed messages")
+  assert(!free(channel, taken.id), "did not release another responder's claim")
+  assert((await status(lead)).contested.includes(taken.id))
+  await command(lead, "off")
+  rite("outside", "claims", "release", claimed)
+  log("one lead per broadcast, global explicit mentions including child and multi-target, claims held then released")
+
+  // Reproduce the durable state left by a dead winner on either side of
+  // the send boundary. Hold the other lead busy until both stakes exist.
+  busy = Promise.withResolvers<void>()
+  release = Promise.withResolvers<void>()
+  await host.sessions.prompt({ sessionID: other, text: "busy" })
+  await busy.promise
+  const abandoned = send("bob", "delivery probe after abandoned stake")
+  const uncertain = send("bob", "delivery probe answer this")
+  const paths = [abandoned, uncertain].map(m => `message://${channel}/${m.id}`)
+  for (const path of paths) rite("outside", "claims", "stake", path)
+  release.resolve()
+  await wait(other)
+  await eventually(async () => {
+    await Bun.sleep(500)
+    return (await status(other)).contested.length === 2
+  })
+  const receipt = (id: string) => `${scratch}/store/local/opencode-handled/${id.slice(0, 6)}/${id}`
+  await Bun.write(receipt(uncertain.id) + ".sending", "")
+  send("outside", "@bob already answered", "--reply-to", uncertain.id)
+  // Release simulates the old claims lapsing. No confirmation was saved.
+  rite("outside", "claims", "release", ...paths)
+  await eventually(() => Bun.file(receipt(abandoned.id)).exists())
+  await eventually(async () => {
+    await Bun.sleep(500)
+    return (await status(other)).unresolved.includes(uncertain.id)
+  })
+  assert.equal(deliveries().length, 5)
+  assert.equal(history().filter(m => m.reply_to === uncertain.id).length, 1)
+  assert(free(channel, uncertain.id))
+  log("contested broadcasts survive a lost winner; uncertain send requires inspection")
 }
 
 async function live() {

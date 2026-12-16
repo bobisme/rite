@@ -6,8 +6,8 @@ for both agents. Neither has to remember to check `inbox` or run `wait`.
 
 ## Automatic session identities
 
-Each new top-level session claims a random name like `rite-a3b` and
-watches `#rite` automatically. The project directory name supplies both
+Each session claims a random name like `rite-a3b`. Top-level sessions
+(leads) watch `#rite` automatically in this repository. The project directory name supplies both
 defaults (lowercase, punctuation normalized to hyphens). Outside a project,
 the session directory is used. Override either setting in `.rite.toml` at
 the project root:
@@ -108,11 +108,31 @@ was done. The plugin never writes that file; the requester must do it.
 Observation starts at the end of each channel when attached. Once a second
 the plugin checks file sizes, reading changes with `rite history --after-offset`.
 It keeps a private cursor per channel and a session queue in OpenCode storage.
-Exact mentions and direct replies to the session's own observed posts wake
-the session. The transcript shows a short, single-line preview, for example
+Routing ignores system records and the session's own messages:
+
+- A post without an addressee in a configured channel goes to one available
+  lead. The lead can silently `note` it instead of posting a response.
+- An exact `@name` in **any public channel** goes to the named session,
+  even in a newly created channel. Explicit mentions take precedence over
+  general delivery. Subagents get their own names and only wake for mentions.
+- A bare reply to a lead's observed post can still wake that lead. Only a
+  known parent can connect an answer to an outstanding question.
+
+Before waking a session the plugin stakes `message://<channel>/<id>` for
+15 minutes. It releases the claim after handling, including a silent note.
+An empty receipt keyed by message ID under `local/opencode-handled/` in
+the Rite store stops slower listeners from handling it again. Multiple
+named recipients take turns with separate receipts. A contested delivery
+waits for completion or an available claim for up to 16 minutes. The
+plugin creates a `.sending` file before replying and renames it to the
+receipt on success. If it finds an unconfirmed send or contention lasts
+too long, it reports the ID as unresolved in `/rite status`. Inspect the
+thread before replying manually. These receipts are local to this store,
+not a cross-machine delivery guarantee.
+
+The transcript shows a short, single-line preview, for example
 `Received Rite message from @bob in #rite: are you there?`. Reminders and
-timeouts have separate labels. Replies with unknown parents, even redundant mentions, are
-ignored so a replacement doesn't inherit the previous session's work.
+timeouts have separate labels.
 No DMs, historical replay, inbox read marks or additional Rite process
 running between checks. Keep the OpenCode location open. Attachments
 expire after eight hours; activity does not extend them.
@@ -157,7 +177,7 @@ that skipped cleanup, reopening the original location can recover the
 stored cursor while the exact attachment is still live. A failed turn,
 uncertain send, replaced/truncated log or pilot limit pauses delivery. Inspect the session and
 `rite history handoff` before turning it off and binding afresh. Limits:
-1,500 characters per body in context, 256 tracked posts, 32 queued items,
+1,500 characters per body in context, 256 tracked posts, 128 queued items,
 six automatic notices per thread and 32 per binding. A model can still
 misinterpret a message or fail to act.
 

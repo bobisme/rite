@@ -388,10 +388,11 @@ The [OpenCode v2 plugin](integrations/opencode/README.md) brings
 questions and replies back to the session doing the work, even when a
 reply omits the `@mention`. It queues messages behind busy work, reminds
 the recipient once, and follows an unanswered question through a timeout
-and a late answer. Once installed, it gives each top-level session a
-claimed identity like `rite-a3b` and watches the project channel automatically.
+and a late answer. Once installed, it gives each session a claimed
+identity like `rite-a3b`. Leads share responsibility for unaddressed
+project channel traffic. Subagents only wake for explicit mentions.
 Set `channels` and `agent-prefix` in an optional `.rite.toml`.
-Any agent can wake the session with an exact mention in a watched channel.
+An exact mention reaches the named session in any public channel.
 
 ### Streaming Mentions
 

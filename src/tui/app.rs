@@ -1089,6 +1089,19 @@ fn count_new_messages(path: &Path, start: u64, end: u64) -> usize {
     buffer[..bytes_read].iter().filter(|&&b| b == b'\n').count()
 }
 
+/// Session occupancy uses an internal owner so generic claim commands can't
+/// release it. Only the agent named by the occupancy belongs in the roster.
+fn display_agent(claim: &crate::core::claim::FileClaim) -> &str {
+    if let Some(owner) = claim.owner.as_deref()
+        && claim.agent.strip_prefix("session:") == Some(owner)
+        && let [pattern] = claim.patterns.as_slice()
+        && let Some(agent) = pattern.strip_prefix("agent://")
+    {
+        return agent;
+    }
+    &claim.agent
+}
+
 /// Who looks online from the claims alone: an agent holding any claim is
 /// Online, and one whose claim changed in the last day is Afk. An
 /// `agent://` claim also names an identity (for display-name mapping).
@@ -1124,15 +1137,16 @@ fn claim_presence(
 
     // Second pass: check ALL claims by agent field — any held claim means Online
     for claim in &sorted {
-        let is_subagent = claim.agent.contains('/');
+        let agent = display_agent(claim);
+        let is_subagent = agent.contains('/');
         if claimset::is_active(claim, now) {
-            agent_map.insert(claim.agent.clone(), AgentStatus::Online);
+            agent_map.insert(agent.to_owned(), AgentStatus::Online);
         } else if !is_subagent {
             let time_since_update = (now - claim.ts).num_seconds();
             if time_since_update < 86400 {
                 // Recently active but no held claims — Afk (don't downgrade Online)
                 agent_map
-                    .entry(claim.agent.clone())
+                    .entry(agent.to_owned())
                     .or_insert(AgentStatus::Afk);
             }
         }
@@ -1145,6 +1159,26 @@ mod claim_presence_tests {
     use super::*;
     use crate::core::claim::FileClaim;
     use chrono::{Duration, Utc};
+
+    #[test]
+    fn session_occupancy_only_lists_the_real_agent() {
+        let now = Utc::now();
+        let owner = ulid::Ulid::new().to_string();
+        let mut claim = FileClaim::new(
+            format!("session:{owner}"),
+            vec!["agent://rite-cid".into()],
+            60,
+            now,
+            ulid::Ulid::new(),
+        )
+        .with_owner(owner);
+        for status in [AgentStatus::Online, AgentStatus::Afk] {
+            let map = claim_presence(&ClaimSet::fold(std::slice::from_ref(&claim)), now);
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get("rite-cid"), Some(&status));
+            claim.active = false;
+        }
+    }
 
     /// A lapsed claim marks its holder Afk for a day, never a sub-agent.
     #[test]
@@ -1250,7 +1284,13 @@ mod legacy_differential {
                 c.expires_at > now || c.expires_at <= now - chrono::Duration::seconds(1)
             }));
             let new = claim_presence(&ClaimSet::fold(&log), now);
-            prop_assert_eq!(new, legacy(log, now));
+            // Compare the old algorithm on the same visible identities,
+            // preserving the original log order and independent legacy fold.
+            let projected = log.into_iter().map(|mut c| {
+                c.agent = display_agent(&c).to_owned();
+                c
+            }).collect();
+            prop_assert_eq!(new, legacy(projected, now));
         }
     }
 }

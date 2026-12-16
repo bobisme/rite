@@ -17,7 +17,7 @@ const writers: string[] = []
 const readers: string[] = []
 const started = Date.now()
 const log = (...args: unknown[]) => console.log(`${((Date.now() - started) / 1000).toFixed(1)}s`, ...args)
-const until = AbortSignal.timeout(local ? 180_000 : 90_000)
+const until = AbortSignal.timeout(180_000)
 const channel = "handoff"
 let busy = Promise.withResolvers<void>()
 let release = Promise.withResolvers<void>()
@@ -236,10 +236,25 @@ const model = Plugin.define({ id: "fixture", async setup(ctx) {
         ![`${dir}/theme.txt`, "theme.txt"].includes(target)) throw new Error("Not an evaluation file")
   })
 } })
+const { presence } = await import(new URL("./rpc.js", `file://${process.env.RITE_PLUGIN}`).href)
+let heartbeat: (input: { sessionID: string }) => Promise<boolean>
+const legacy = new Set<string>()
 const open = () => OpenCode.create({
   database: { path: `${scratch}/host.sqlite` }, fetch: provider,
   models: { snapshot: false, fetch: false }, config: { project: false, claude: false },
-  plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => plugin.setup({ ...ctx, options: { timeoutSeconds: local ? 90 : 4 } }) }],
+  plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => {
+    heartbeat = ctx.rpc(presence).heartbeat
+    const storage = { ...ctx.storage, set: (key: string, value: any) => {
+      if (value.restartUntil && legacy.delete(value.sessionID)) {
+        // Simulate the binding written by the pre-heartbeat plugin.
+        const { root, tuiSeen, ...old } = value
+        return ctx.storage.set(key, old)
+      }
+      return ctx.storage.set(key, value)
+    } }
+    return plugin.setup({ ...ctx, storage, options: { timeoutSeconds: local ? 90 : 4 } })
+      .catch((error: unknown) => { console.error(error); throw error })
+  } }],
 })
 let host = await open()
 const create = async (title: string, parentID?: string) => (await host.sessions.create({
@@ -553,6 +568,50 @@ async function deterministic() {
   assert.equal(history().filter(m => m.reply_to === uncertain.id).length, 1)
   assert(free(channel, uncertain.id))
   log("contested broadcasts survive a lost winner; uncertain send requires inspection")
+
+  await lifetime(other, b)
+}
+
+async function lifetime(other: string, headless: string) {
+  const root = await create("terminal")
+  const parent = await create("parent", root)
+  const kid = await create("child", parent)
+  const agent = (await status(root)).agent
+  const sub = (await status(kid)).agent
+  for (const id of [root, kid, other]) {
+    legacy.add(id)
+    await command(id, "restart")
+  }
+  await restart()
+  assert.equal(legacy.size, 0)
+  await Bun.sleep(1500)
+  const held = (name: string) => rite("bob", "sessions", "list", "--name", name).sessions
+    .some((s: any) => s.occupancy === "held")
+  assert.equal(await heartbeat({ sessionID: kid }), false)
+  assert.equal(await heartbeat({ sessionID: root }), true)
+  assert((await status(kid)).tuiSeen, "legacy child missed the root heartbeat")
+  busy = Promise.withResolvers<void>()
+  release = Promise.withResolvers<void>()
+  await host.sessions.prompt({ sessionID: root, text: "busy" })
+  await busy.promise
+  await Bun.sleep(62_000)
+  assert(held(agent) && !held(sub) && held(headless), "busy lead and headless session survive; idle child detached")
+  release.resolve()
+  await wait(root)
+  await eventually(() => !held(agent))
+  send("bob", `@${agent} delivery probe while closed`)
+  rite(agent, "sessions", "attach", "--harness", "opencode", "--kind", "stream", "--session", "ses_other_client")
+  await heartbeat({ sessionID: root })
+  assert.equal(rite("bob", "sessions", "list", "--name", agent).sessions[0].session, "ses_other_client")
+  rite(agent, "sessions", "detach", "--session", "ses_other_client")
+  await heartbeat({ sessionID: root })
+  assert(held(agent) && held(sub))
+  await Bun.sleep(1500)
+  assert.equal((await notices(root)).length, 0)
+  await command(root, "off")
+  await heartbeat({ sessionID: root })
+  assert(!held(agent))
+  log("TUI lease expired, busy work drained, same identities restored, off stayed off")
 }
 
 async function live() {

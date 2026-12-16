@@ -1,4 +1,5 @@
-// OpenCode v2 server plugin. Copy this file alone; no npm runtime dependencies.
+// OpenCode v2 server plugin; no npm runtime dependencies.
+import { presence } from "./rpc.js"
 import { execFile } from "node:child_process"
 import { createHash, randomInt } from "node:crypto"
 import { lstat, mkdir, readdir, rename, writeFile } from "node:fs/promises"
@@ -582,6 +583,8 @@ export default {
     const store = process.env.RITE_DATA_DIR || join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "rite")
     const prefix = `bindings/${digest(JSON.stringify([ctx.location.directory, ctx.location.workspaceID, store]))}/`
     const bindings = new Map()
+    // A tab may report before session.created or a manual /rite on.
+    const recentTabs = new Map()
     const cancel = new AbortController()
     // One short critical section per operation; never wait for model work here.
     let tail = Promise.resolve()
@@ -593,11 +596,26 @@ export default {
     const report = error => console.warn("[rite]", error.message)
     const current = id => {
       const c = bindings.get(id)
-      return c && !c.stopped ? c : undefined
+      return c && !c.stopped && !c.s.sleeping ? c : undefined
     }
     const timeout = Number(ctx.options.timeoutSeconds ?? 300)
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400) throw new Error("Invalid Rite timeoutSeconds")
     const add = s => bindings.set(s.sessionID, new Conversation(ctx, s, prefix + s.sessionID, timeout * 1000))
+    async function liveSession(sessionID) {
+      const session = await ctx.session.get({ sessionID })
+      if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory ||
+          session.location.workspaceID !== ctx.location.workspaceID) throw new Error("Bind a live session here")
+      return session
+    }
+    async function rootOf(session) {
+      const ancestors = new Set()
+      while (session.parentID) {
+        if (ancestors.has(session.id)) throw new Error("Invalid Rite session ancestry")
+        ancestors.add(session.id)
+        session = await liveSession(session.parentID)
+      }
+      return session.id
+    }
     let after
     do {
       const page = await ctx.storage.scan({ prefix, after })
@@ -608,6 +626,20 @@ export default {
           await new Conversation(ctx, value, key, timeout * 1000).stop()
           continue
         }
+        // Pre-heartbeat bindings have no root. Resolve even nested children
+        // from OpenCode, independently of binding order or parent opt-out.
+        if (!value.root) {
+          try {
+            value.root = await rootOf(await liveSession(value.sessionID))
+          } catch (error) {
+            report(error)
+            await new Conversation(ctx, value, key, timeout * 1000).stop()
+            continue
+          }
+          await ctx.storage.set(key, value)
+        }
+        // Give a reconnecting terminal one full window after a server crash.
+        if (value.tuiSeen && !value.sleeping) value.tuiSeen = Date.now()
         add(value)
       }
       after = page.next
@@ -616,12 +648,13 @@ export default {
     async function command({ sessionID, prompt }) {
       const [operation, ...args] = prompt.text.trim().split(/\s+/)
       const c = current(sessionID)
-      if (operation === "off") return c?.stop()
+      if (operation === "off") return bindings.get(sessionID)?.stop()
       if (operation === "restart" && c) return c.restart()
       if (operation === "status" || !operation) {
         const s = c?.s
         const status = s && await owns(s) ? {
           agent: s.agent, channels: watched(s), mentionsOnly: s.child,
+          tuiSeen: s.tuiSeen ? new Date(s.tuiSeen).toISOString() : null,
           claim: s.lease?.pattern, expires: s.lease?.expires,
           contested: s.queue.filter(i => i.retryAt).map(i => i.id),
           waiting: Object.values(s.waits).map(({ id, peer, channel }) => ({ id, peer, channel })),
@@ -634,12 +667,19 @@ export default {
       }
       if (operation !== "on" || !isAbsolute(store) || prompt.text.length > 1000) throw new Error(usage)
       if (c) throw new Error("Already bound; use /rite off before rebinding")
-      const session = await ctx.session.get({ sessionID })
-      if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory)
-        throw new Error("Bind a live session here")
-      const { agent, prefix: stem, channels, task } = await options(ctx.location, args)
+      await attach(sessionID, args)
+    }
+
+    async function attach(sessionID, args, returning) {
+      const session = await liveSession(sessionID)
+      const { agent, prefix: stem, channels, task } = returning
+        ? { agent: returning.agent, channels: watched(returning), task: returning.task }
+        : await options(ctx.location, args)
       const cursors = []
       const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors }
+      base.root = await rootOf(session)
+      if (returning && returning.root !== base.root) throw new Error("Rite session root changed")
+      base.tuiSeen = returning?.tuiSeen ?? recentTabs.get(base.root) ?? current(base.root)?.s.tuiSeen
       for (const channel of channels) {
         const info = await file(base, channel)
         const history = await rite(base, "history", channel, "-n", "1")
@@ -647,6 +687,7 @@ export default {
         cursors.push({ channel, offset: history.next_offset, file: info.key, recent: [] })
       }
       await discover(base, true)
+      if (cancel.signal.aborted || (returning && bindings.get(sessionID)?.stopped)) return
       let result
       for (let attempt = 0; ; attempt++) {
         try {
@@ -660,6 +701,10 @@ export default {
           base.agent = generate(stem)
         }
       }
+      if (cancel.signal.aborted || (returning && bindings.get(sessionID)?.stopped)) {
+        await rite(base, "sessions", "detach", "--attachment", result.attachment_id)
+        return
+      }
       add({ ...base, attachment: result.attachment_id,
         posts: [], queue: [], waits: {}, active: null, unresolved: [], turns: {}, total: 0, paused: null })
       try {
@@ -669,6 +714,28 @@ export default {
         throw error
       }
     }
+    // Only previously attached sessions can opt into client lifetime. A
+    // heartbeat never starts a new binding or overrides an explicit stop.
+    await ctx.rpc.register(presence, {
+      heartbeat: ({ sessionID }) => serial(async () => {
+        if (cancel.signal.aborted) return false
+        const root = await liveSession(sessionID).catch(() => null)
+        if (!root || root.parentID) return false
+        const now = Date.now()
+        if (recentTabs.size >= 512) recentTabs.delete(recentTabs.keys().next().value)
+        recentTabs.set(sessionID, now)
+        for (const c of bindings.values()) {
+          const s = c.s
+          if (c.stopped || c.handoff || s.root !== sessionID) continue
+          const first = !s.tuiSeen
+          s.tuiSeen = now
+          if (s.sleeping) {
+            await attach(s.sessionID, [], s).catch(report)
+          } else if (first) await ctx.storage.set(c.key, s)
+        }
+        return true
+      }),
+    })
     // The location can cold-start after session.created. Cover the first
     // prompt/command too, but never resurrect a detached or expired binding.
     const seen = new Set()
@@ -771,12 +838,12 @@ export default {
             await serial(() => start(data.sessionID)).catch(report)
           continue
         }
-        const c = current(data.sessionID)
-        if (!c || (type === "session.execution.interrupted" && data.reason !== "user") ||
+        const c = bindings.get(data.sessionID)
+        if (!c || c.stopped || (type === "session.execution.interrupted" && data.reason !== "user") ||
             (type === "session.inbox.cancelled" && data.inboxID !== c.s.active?.notice)) continue
         if (type === "session.execution.failed") {
           await serial(async () => {
-            if (c.stopped || c.s.paused) return
+            if (c.stopped || c.s.sleeping || c.s.paused) return
             c.s.paused = "OpenCode turn failed. Inspect the session before rebinding."
             await c.save()
           }).catch(report)
@@ -789,11 +856,30 @@ export default {
     events().catch(error => { if (!cancel.signal.aborted) report(error) })
     let timer
     async function pump() {
+      for (const [id, seen] of recentTabs) if (Date.now() - seen >= 60_000) recentTabs.delete(id)
       for (const [id, c] of bindings) {
         if (cancel.signal.aborted) return
-        await serial(() => {
-          if (!c.stopped) return c.tick()
-          if (bindings.get(id) === c) bindings.delete(id)
+        await serial(async () => {
+          if (bindings.get(id) !== c) return
+          if (c.stopped) return bindings.delete(id)
+          const s = c.s
+          if (s.sleeping) return
+          if (!s.restartUntil && s.tuiSeen && Date.now() - s.tuiSeen >= 60_000) {
+            const session = await ctx.session.get({ sessionID: id })
+            if ((session.time.busy ?? 0) > (session.time.idle ?? 0)) return
+            if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory ||
+                !await owns(s) || s.paused || s.active || s.resume) return c.stop()
+            await c.release(false)
+            await rite(s, "sessions", "detach", "--attachment", s.attachment)
+            // Retain only the settings for a fresh attachment, not queues
+            // or permission to resume tasks from a previous conversation.
+            const { sessionID, root, agent, store, attachment, task, tuiSeen } = s
+            c.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true,
+              channels: watched(s).map(channel => ({ channel })) }
+            await ctx.storage.set(c.key, c.s)
+            return
+          }
+          return c.tick()
         }).catch(report)
       }
       if (!cancel.signal.aborted) timer = setTimeout(pump, 1000)
@@ -808,7 +894,7 @@ export default {
       // shutdown. Default to removal. A crash skips cleanup and recovers
       // from storage; a planned restart needs the explicit handoff above.
       for (const c of bindings.values()) {
-        if (c.handoff && c.s.restartUntil > Date.now()) continue
+        if (c.s.sleeping || (c.handoff && c.s.restartUntil > Date.now())) continue
         await c.stop().catch(report)
       }
     }

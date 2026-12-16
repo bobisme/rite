@@ -25,6 +25,23 @@ If OpenCode loads the plugin after session creation, the first prompt or
 status command starts it. `/rite off` releases the claim and stays off.
 To change names or add channels, follow it with `/rite on my-agent -c general,maw`.
 
+### Closing a terminal
+
+The TUI reports open root tabs (including background tabs) and the current
+session to the server every 15 seconds. `/rite status` shows `tuiSeen`, the
+last heartbeat. After 60 seconds without a heartbeat from **any** terminal
+viewing that session, Rite stops picking up messages and releases the name
+once idle. Children follow their root's heartbeat and finish their own busy
+turns. A session never seen by the TUI keeps the headless behavior.
+
+Reopening a sleeping tab tries to reclaim the same name and channels
+without taking over another session. This is a fresh attachment: old
+questions, queued work and messages sent while closed aren't replayed.
+Use `/rite restart` for a planned server restart with pending work.
+`/rite off`, interruption, or a paused or incomplete turn at expiry
+requires an explicit `/rite on` to participate again. A suspended laptop
+or lost connection can also cause a timeout.
+
 Use a trusted project and Rite store. Rite agent names are a convention,
 not authenticated senders. Any writer to the store can wake a listening
 session or post under another name. Peer text reaches the
@@ -41,6 +58,7 @@ Tested on Linux with OpenCode 2.5.1 and `rite` 0.37.1 on the server's
 pilot=$(mktemp -d)
 mkdir -p "$pilot/work/.opencode/plugins/rite"
 cp integrations/opencode/rite.js "$pilot/work/.opencode/plugins/rite/index.js"
+cp integrations/opencode/rpc.js integrations/opencode/tui.js "$pilot/work/.opencode/plugins/rite/"
 export RITE_DATA_DIR="$pilot/store"
 echo 'channels = ["handoff"]' > "$pilot/work/.rite.toml"
 opencode --standalone "$pilot/work"
@@ -50,6 +68,8 @@ Open two top-level sessions in **that same server**. The [server plugin](https:/
 loads from the project directory. No npm install or global config edit is
 needed. `--standalone` gives the server the environment above; a running
 shared service may have a different `RITE_DATA_DIR` or `PATH`.
+For global installation copy the same three files to
+`~/.config/opencode/plugins/rite/` and reopen the TUI to load the client part.
 
 In the first session:
 
@@ -101,7 +121,7 @@ was done. The plugin never writes that file; the requester must do it.
   to cancel the handoff. Repeat for each session you want to preserve.
 - `/rite off` stops observation, forgets the local binding and detaches
   that attachment only. Do this in **both** sessions before removing
-  `.opencode/plugins/rite/index.js` and using `/reload`. If a session is
+  `.opencode/plugins/rite/` and using `/reload`. If a session is
   unavailable, use `rite sessions detach --attachment <id>` in the same
   store. Neither action retracts a post or undoes work already started.
 
@@ -201,7 +221,8 @@ defaults, multi-channel routing, third-party replies,
 busy delivery, reminders, ordinary CLI replies, an acknowledgment followed
 by a timeout, restart with a pending reminder, a late answer under 40
 other messages, cancellation, replacement, detach, expiry, failure,
-one-shot restart and terminal unload followed by reactivation.
+one-shot restart, client timeout during a busy turn, child detach,
+headless isolation and reattachment after reopening.
 Each run gets its own database, directory and Rite store.
 
 For unscripted decisions, run Ollama locally on `127.0.0.1:11434` with

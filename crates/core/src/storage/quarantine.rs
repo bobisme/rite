@@ -70,7 +70,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use super::fence;
@@ -425,19 +424,16 @@ pub fn repair_log<T: DeserializeOwned>(
 
     // 2. The log without those lines: temp file, fsync, rename, fsync dir.
     let rewritten = without_lines(&content, &quarantined);
-    let mode = file
+    let meta = file
         .metadata()
-        .with_context(|| format!("Failed to stat: {}", path.display()))?
-        .permissions();
+        .with_context(|| format!("Failed to stat: {}", path.display()))?;
+    let mode = crate::platform::mode_bits(&meta);
     let tmp_path = unique_tmp_path(path);
     let written = (|| -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let mut tmp = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(mode.mode() & 0o7777)
-            .open(&tmp_path)
-            .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
+        let mut tmp =
+            crate::platform::create_mode(OpenOptions::new().create_new(true).write(true), mode)
+                .open(&tmp_path)
+                .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
         tmp.write_all(&rewritten)
             .with_context(|| format!("Failed to write temp file: {}", tmp_path.display()))?;
         tmp.sync_all()
@@ -578,13 +574,15 @@ mod tests {
     fn a_clean_log_is_not_rewritten() {
         let dir = TempDir::new().unwrap();
         let path = write_log(dir.path(), b"{\"id\":1,\"name\":\"a\"}\n");
-        let before = fs::metadata(&path).unwrap();
+        let identity_before = crate::platform::path_identity(&path).unwrap();
         let quarantine = dir.path().join("q.jsonl");
         let outcome =
             repair_log::<Rec>(dir.path(), &path, &quarantine, "log", KEYS, Utc::now()).unwrap();
         assert!(outcome.quarantined.is_empty() && outcome.refused.is_empty());
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+        assert_eq!(
+            crate::platform::path_identity(&path).unwrap(),
+            identity_before
+        );
         assert!(!quarantine.exists());
     }
 
@@ -601,6 +599,7 @@ mod tests {
         assert_eq!(record.raw_hex.as_deref(), Some("ff006a756e6b"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_rewrite_keeps_the_log_mode() {
         use std::os::unix::fs::PermissionsExt;

@@ -6,7 +6,6 @@ use anyhow::Result;
 use colored::Colorize;
 use serde::Serialize;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use super::OutputFormat;
@@ -392,10 +391,23 @@ fn check_permissions(env: &Env, report: &mut DoctorReport) {
     if !path.exists() {
         return; // Already reported in check_data_dir
     }
+    // Windows has no mode bits to inspect; access there is the directory's
+    // access control list, which this check does not read.
+    if cfg!(windows) {
+        report.add(Check {
+            name: "permissions".to_string(),
+            status: CheckStatus::Warn,
+            message: "Data directory permissions: Windows ACL not checked".to_string(),
+            suggestion: Some(
+                "Verify that only trusted users can modify the data directory".to_string(),
+            ),
+        });
+        return;
+    }
 
     match fs::metadata(path) {
         Ok(meta) => {
-            let mode = meta.permissions().mode();
+            let mode = crate::platform::mode_bits(&meta);
             // Check if group/other have write access (security concern)
             let group_write = mode & 0o020 != 0;
             let other_write = mode & 0o002 != 0;
@@ -433,8 +445,9 @@ fn check_permissions(env: &Env, report: &mut DoctorReport) {
 fn is_writable(path: &Path) -> bool {
     // Try to check write permission
     match fs::metadata(path) {
+        Ok(meta) if cfg!(windows) => !meta.permissions().readonly(),
         Ok(meta) => {
-            let mode = meta.permissions().mode();
+            let mode = crate::platform::mode_bits(&meta);
             // Check if current user has write permission
             // This is a simplified check - proper check would need to verify uid/gid
             (mode & 0o200) != 0 || (mode & 0o020) != 0 || (mode & 0o002) != 0
@@ -706,19 +719,7 @@ fn check_git_available(report: &mut DoctorReport) {
 /// A path with a separator is taken as written; a bare name is looked up on
 /// PATH, the same way the spawn will resolve it.
 fn command_resolves(program: &str) -> bool {
-    let candidate = std::path::Path::new(program);
-    if candidate.components().count() > 1 || candidate.is_absolute() {
-        return candidate.is_file();
-    }
-
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let full = dir.join(program);
-                full.is_file()
-            })
-        })
-        .unwrap_or(false)
+    crate::platform::resolve_program(program).is_some()
 }
 
 /// Flag hooks that cannot possibly run.
@@ -1044,6 +1045,16 @@ mod tests {
     /// `RITE_AGENT`, so these tests run in parallel.
     fn env_over(dir: &Path) -> Env {
         Env::new(Clock::System, dir)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unchecked_windows_acl_never_counts_as_pass() {
+        let temp = TempDir::new().unwrap();
+        let mut report = DoctorReport::new();
+        check_permissions(&env_over(temp.path()), &mut report);
+        assert_eq!(report.warn_count, 1);
+        assert_eq!(report.pass_count, 0);
     }
 
     #[test]

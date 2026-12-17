@@ -382,6 +382,12 @@ fn follow_replays_nothing_when_a_channel_file_vanishes_and_returns() {
 
 /// A writer observed mid-line, without another write to nudge the channel
 /// afterwards: the record arrives exactly once when its line completes.
+///
+/// Unix only: the writer keeps the file open across both halves, and
+/// Windows reports no change to a file until the writer closes it or the
+/// directory entry is otherwise refreshed. rite's own writers append a
+/// whole line and close.
+#[cfg(unix)]
 #[test]
 fn follow_delivers_a_record_written_in_two_halves_exactly_once() {
     use std::io::Write as _;
@@ -428,6 +434,7 @@ fn follow_delivers_a_record_written_in_two_halves_exactly_once() {
 
 /// A channel that cannot be read at startup is a channel the follower would
 /// replay in full on its first change. The follower refuses to start.
+#[cfg(unix)]
 #[test]
 fn follow_fails_closed_when_a_channel_cannot_be_seeded() {
     use std::os::unix::fs::PermissionsExt;
@@ -508,6 +515,7 @@ fn follow_ends_when_the_channels_directory_is_replaced() {
 /// A channel that changes but cannot be read afterwards ends the stream:
 /// nothing promises another event to retry on, and a consumer holding
 /// occupancy must not keep it over a change it could not read.
+#[cfg(unix)]
 #[test]
 fn follow_ends_when_a_changed_channel_cannot_be_read() {
     use std::os::unix::fs::PermissionsExt;

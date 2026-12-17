@@ -35,6 +35,14 @@ installs is `rite`. To build the latest `main` instead:
 cargo install --git https://github.com/bobisme/rite
 ```
 
+rite builds on Linux, macOS and Windows. On Windows, hook and adapter commands
+follow `PATHEXT` (`claude` runs `claude.cmd`), and claim patterns use `/`
+whichever separator you type. In Windows CLI claims, a letter followed by
+`://` names a drive with a repeated separator. Use multi-letter URI schemes.
+Windows file claims use ordinary Win32 names: `\\?\` does not opt into
+distinct trailing dots or spaces. Use the same drive or UNC spelling across
+agents; Rite does not map network drives to their UNC equivalents.
+
 ### Workspace and features
 
 The `rite-chat` package builds the `rite` executable and re-exports the
@@ -461,7 +469,9 @@ Channel names: lowercase alphanumeric with hyphens.
 
 ## Data Storage
 
-All data stored in `~/.local/share/rite/` (global, shared across projects):
+The global store is shared across projects. Its default location is
+`~/.local/share/rite/` on Linux and `%APPDATA%\rite\data\` on Windows.
+Set `RITE_DATA_DIR` to override it:
 
 ```
 ~/.local/share/rite/

@@ -5,7 +5,7 @@ use std::path::Path;
 
 pub mod cli;
 use cli::{Cli, Commands, OutputFormat};
-use rite_chat_core::{core, env, index, storage, sync};
+use rite_chat_core::{core, env, index, platform, storage, sync};
 #[cfg(feature = "telegram")]
 use rite_chat_telegram as telegram;
 #[cfg(feature = "tui")]

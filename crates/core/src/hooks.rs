@@ -507,7 +507,8 @@ fn spawn_hook(
         return false;
     }
 
-    let mut command = std::process::Command::new(&hook.command[0]);
+    let mut command = crate::platform::command(&hook.command[0]);
+    crate::platform::without_console(&mut command);
     command
         .args(&hook.command[1..])
         .current_dir(&hook.cwd)

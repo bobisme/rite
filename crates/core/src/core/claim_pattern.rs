@@ -49,7 +49,10 @@
 //! | `{a,b}` | either alternative; empty alternatives are dropped |
 //! | `\c` | the literal `c` |
 //!
-//! Matching is bytewise, as globset's is, and case-sensitive. Class members
+//! Matching is bytewise, as globset's is, and case-sensitive, except between
+//! two Windows paths (see [`windows_path`]), which name the same file on a
+//! case-insensitive volume whatever their case and are compared case-folded.
+//! Class members
 //! must be ASCII: globset gives a non-ASCII class member a byte-level meaning
 //! nobody intends, so this module rejects it instead.
 //!
@@ -132,12 +135,32 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// Whether `pattern` is a Windows file path: a drive (`C:/...`), and on
+/// Windows also a UNC share (`//server/share/...`). Two of them compare
+/// case-insensitively, as the files they name do; URIs and Unix paths keep
+/// comparing case-sensitively. A drive path counts on every platform, so a
+/// claim synced from a Windows machine overlaps the same way everywhere.
+pub fn windows_path(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'/'
+        && b.get(3) != Some(&b'/');
+    drive || (cfg!(windows) && pattern.starts_with("//"))
+}
+
 /// Whether `path` is in the claimed set of `pattern`.
 pub fn matches(pattern: &str, path: &str) -> bool {
+    let fold = windows_path(pattern) && windows_path(path);
     match compare(pattern, path) {
         Compare::Disjoint => false,
         Compare::Exact => pattern == path,
-        Compare::Glob => match claimed(pattern) {
+        Compare::Glob => match claimed(pattern, fold) {
+            Ok(nfa) if fold => {
+                let path: String = path.chars().map(crate::platform::filename_upper).collect();
+                intersect(&nfa, &Nfa::exact(&path))
+            }
             Ok(nfa) => intersect(&nfa, &Nfa::exact(path)),
             Err(_) => true,
         },
@@ -146,10 +169,11 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 
 /// Whether the claimed sets of `a` and `b` share a string. Symmetric.
 pub fn overlap(a: &str, b: &str) -> bool {
+    let fold = windows_path(a) && windows_path(b);
     match compare(a, b) {
         Compare::Disjoint => false,
         Compare::Exact => a == b,
-        Compare::Glob => match (claimed(a), claimed(b)) {
+        Compare::Glob => match (claimed(a, fold), claimed(b, fold)) {
             (Ok(a), Ok(b)) => intersect(&a, &b),
             _ => true,
         },
@@ -192,7 +216,12 @@ enum Token {
 }
 
 fn parse(glob: &str) -> Result<Vec<Token>, PatternError> {
+    parse_with_case(glob, false)
+}
+
+fn parse_with_case(glob: &str, fold: bool) -> Result<Vec<Token>, PatternError> {
     let mut p = Parser {
+        fold,
         chars: glob.chars().peekable(),
         prev: None,
         cur: None,
@@ -228,6 +257,7 @@ fn parse(glob: &str) -> Result<Vec<Token>, PatternError> {
 }
 
 struct Parser<'a> {
+    fold: bool,
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     prev: Option<char>,
     cur: Option<char>,
@@ -254,6 +284,13 @@ impl Parser<'_> {
     }
 
     fn push(&mut self, token: Token) {
+        if self.fold
+            && let Token::Literal(c) = token
+        {
+            self.tokens()
+                .push(Token::Literal(crate::platform::filename_upper(c)));
+            return;
+        }
         self.tokens().push(token);
     }
 
@@ -350,6 +387,18 @@ impl Parser<'_> {
                 }
             }
             set.insert_range(lo as u8, hi as u8);
+            // Fold members, never range endpoints: [Z-a] also spans
+            // punctuation. Include both cases before applying negation.
+            if self.fold {
+                for b in lo as u8..=hi as u8 {
+                    let other = if b.is_ascii_uppercase() {
+                        b.to_ascii_lowercase()
+                    } else {
+                        b.to_ascii_uppercase()
+                    };
+                    set.insert_range(other, other);
+                }
+            }
         }
         self.push(Token::Class(if negated { set.complement() } else { set }));
         Ok(())
@@ -523,8 +572,8 @@ fn glob(tokens: &[Token], nfa: &mut Nfa, accept: usize) -> usize {
 }
 
 /// The NFA for the claimed set of a non-`agent://` pattern.
-fn claimed(pattern: &str) -> Result<Nfa, PatternError> {
-    let mut tokens = parse(pattern)?;
+fn claimed(pattern: &str, fold: bool) -> Result<Nfa, PatternError> {
+    let mut tokens = parse_with_case(pattern, fold)?;
     let mut nfa = Nfa::new();
     let accept = nfa.push(State::Accept);
     let literal = !tokens.is_empty() && tokens.iter().all(|t| matches!(t, Token::Literal(_)));
@@ -576,7 +625,32 @@ fn intersect(a: &Nfa, b: &Nfa) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use globset::{Glob, GlobSetBuilder};
+    use globset::{Glob, GlobBuilder, GlobSetBuilder};
+
+    #[test]
+    fn windows_paths_overlap_whatever_their_case() {
+        assert!(overlap("C:/repo/NewFile.rs", "C:/repo/newfile.rs"));
+        assert!(overlap("c:/repo/src/*.rs", "C:/Repo/SRC/new.RS"));
+        assert!(overlap("C:/Repo/**", "c:/repo/a/b"));
+        assert!(matches("C:/repo/src/", "c:/REPO/src/x.rs"));
+        assert!(matches("C:/repo/Σ.rs", "c:/repo/ς.rs"));
+        assert!(overlap("C:/repo/Σ.*", "c:/repo/ς.rs"));
+        assert!(!overlap("C:/repo/ß.rs", "C:/repo/ss.rs"));
+        assert!(!overlap("C:/repo/a.rs", "C:/repo/b.rs"));
+        assert!(matches("C:/repo/[Z-a]", "c:/repo/_"));
+        assert!(overlap("C:/repo/[Z-a]", "c:/repo/z"));
+        assert!(!overlap("C:/repo/[Z-a]", "c:/repo/b"));
+        assert!(!overlap("C:/repo/[!A-Z]", "c:/repo/[a-z]"));
+    }
+
+    #[test]
+    fn unix_paths_and_uris_stay_case_sensitive() {
+        assert!(!overlap("/repo/NewFile.rs", "/repo/newfile.rs"));
+        assert!(!overlap("bead://proj/BD-1", "bead://proj/bd-1"));
+        assert!(!overlap("agent://Swift", "agent://swift"));
+        assert!(!overlap("x://Swift", "x://swift"));
+        assert!(!overlap("C:/repo/a.rs", "/repo/a.rs"));
+    }
     use proptest::prelude::*;
     use std::sync::OnceLock;
 
@@ -610,17 +684,24 @@ mod tests {
         Ok(intersect(&nfa, &Nfa::exact(path)))
     }
 
+    /// `Glob::new` as it behaves on Unix. globset reads `\` as a path
+    /// separator on Windows by default; rite's dialect is the Unix one on
+    /// every platform, where `\` escapes.
+    fn unix_glob(pattern: &str) -> Result<Glob, globset::Error> {
+        GlobBuilder::new(pattern).backslash_escape(true).build()
+    }
+
     /// How rite matched a glob before this module: a one-glob `GlobSet`
     /// from `Glob::new`. `None` when globset rejects the pattern.
     fn globset(pattern: &str) -> Option<globset::GlobSet> {
         let mut builder = GlobSetBuilder::new();
-        builder.add(Glob::new(pattern).ok()?);
+        builder.add(unix_glob(pattern).ok()?);
         builder.build().ok()
     }
 
     /// The glob's defining regex, without `GlobSet`'s shortcuts.
     fn glob_regex(pattern: &str) -> Option<globset::GlobMatcher> {
-        Some(Glob::new(pattern).ok()?.compile_matcher())
+        Some(unix_glob(pattern).ok()?.compile_matcher())
     }
 
     /// `GlobSet`'s basename shortcuts (`*.rs` checks the extension, `**/x`
@@ -759,7 +840,7 @@ mod tests {
             // `matches` without re-parsing per path: the same `claimed` and
             // `intersect` it calls (its namespace step is covered below by
             // `overlap` and by the unit tests).
-            let (nfa_a, nfa_b) = (claimed(&a).unwrap(), claimed(&b).unwrap());
+            let (nfa_a, nfa_b) = (claimed(&a, false).unwrap(), claimed(&b, false).unwrap());
             prop_assert_eq!(matches(&a, &a), oracle_member(&set_a, &a, &a));
             let mut witness = None;
             for suffix in oracle_paths() {

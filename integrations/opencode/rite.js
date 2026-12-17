@@ -664,7 +664,9 @@ class Conversation {
 export default {
   id: "rite",
   async setup(ctx) {
-    const store = process.env.RITE_DATA_DIR || join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "rite")
+    const store = process.env.RITE_DATA_DIR || (process.platform === "win32"
+      ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "rite", "data")
+      : join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "rite"))
     const prefix = `bindings/${digest(JSON.stringify([ctx.location.directory, ctx.location.workspaceID, store]))}/`
     const bindings = new Map()
     // A tab may report before session.created or a manual /rite on.

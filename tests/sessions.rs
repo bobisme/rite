@@ -623,7 +623,7 @@ fn an_attached_agent_suppresses_its_responder_hook() {
     let responder = project.agent("responder");
     let marker = project.work_dir().join("spawned.txt");
     let cwd = project.work_dir().display().to_string();
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", common::sh_path(&marker));
 
     project
         .run_rite_with_env(
@@ -1409,7 +1409,7 @@ fn a_live_reservation_blocks_responder_admission() {
     let mut project = TestProject::with_name("sessions-pending-admission");
     let marker = project.work_dir().join("spawned.txt");
     let cwd = project.work_dir().display().to_string();
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", common::sh_path(&marker));
     project
         .run_rite_with_env(
             &[
@@ -1676,7 +1676,7 @@ fn reserve_holds_the_identity_before_the_harness_exists_and_bind_completes_it() 
     let agent = project.agent("responder");
     let marker = project.work_dir().join("spawned.txt");
     let cwd = project.work_dir().display().to_string();
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", common::sh_path(&marker));
     project
         .run_rite_with_env(
             &[
@@ -2125,7 +2125,7 @@ fn an_unknown_session_event_fails_closed() {
     let agent = project.agent("responder");
     let marker = project.work_dir().join("spawned.txt");
     let cwd = project.work_dir().display().to_string();
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", common::sh_path(&marker));
     project
         .run_rite_with_env(
             &[
@@ -2205,7 +2205,7 @@ fn hook_admission_reconciles_an_abandoned_reservation_before_deciding() {
     let mut project = TestProject::with_name("sessions-abandoned-hook");
     let marker = project.work_dir().join("spawned.txt");
     let cwd = project.work_dir().display().to_string();
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", common::sh_path(&marker));
     project
         .run_rite_with_env(
             &[
@@ -2425,6 +2425,7 @@ mod model_counterexamples {
     fn lock_claims(project: &TestProject) -> std::fs::File {
         let f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(claims_file(project))
             .unwrap();

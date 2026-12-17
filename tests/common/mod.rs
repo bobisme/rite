@@ -13,6 +13,29 @@ use tempfile::TempDir;
 
 static PROJECT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Read a rite log the way rite does: under a shared lock. Windows enforces
+/// a writer's exclusive lock against plain reads, where Unix does not.
+fn read_locked(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    file.lock_shared()?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
+}
+
+/// A path as a `sh -c` script in a test spells it. On Windows the script runs
+/// in Git's `sh`, which reads `\` as an escape and takes `C:/x` as a path.
+#[allow(dead_code)]
+pub fn sh_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown
+    }
+}
+
 /// Get the path to the rite binary.
 pub fn rite_bin() -> PathBuf {
     // Cargo exposes the freshly built binary to integration tests. Prefer it
@@ -130,7 +153,7 @@ impl TestProject {
             return Vec::new();
         }
 
-        let content = std::fs::read_to_string(&path).expect("Failed to read channel");
+        let content = read_locked(&path).expect("Failed to read channel");
         content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -145,7 +168,7 @@ impl TestProject {
             return Vec::new();
         }
 
-        let content = std::fs::read_to_string(&path).expect("Failed to read claims");
+        let content = read_locked(&path).expect("Failed to read claims");
         let all_claims: Vec<serde_json::Value> = content
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -182,7 +205,7 @@ impl TestProject {
             for entry in entries.filter_map(|e| e.ok()) {
                 let path = entry.path();
                 if path.extension().is_some_and(|ext| ext == "jsonl") {
-                    if let Ok(content) = std::fs::read_to_string(&path) {
+                    if let Ok(content) = read_locked(&path) {
                         for line in content.lines() {
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
                                 if let Some(agent) = msg.get("agent").and_then(|v| v.as_str()) {

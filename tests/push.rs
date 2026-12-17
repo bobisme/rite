@@ -49,7 +49,7 @@ fn attach(
 fn attach_recorder(project: &mut TestProject, agent: &str, out: &Path) -> String {
     let script = format!(
         "printf '%s\\n%s\\n%s\\n---\\n' \"$RITE_MESSAGE_ID\" \"$1\" \"$2\" >> {}",
-        out.display()
+        common::sh_path(&out)
     );
     write_adapter(
         project,
@@ -257,7 +257,10 @@ fn a_session_gone_report_is_passed_on_but_never_evicts() {
 fn a_hung_push_times_out_kills_its_process_group_and_keeps_the_session() {
     let mut project = TestProject::with_name("push-timeout");
     let marker = project.work_dir().join("grandchild.txt");
-    let script = format!("(sleep 8; echo late > {}) & sleep 30", marker.display());
+    let script = format!(
+        "(sleep 8; echo late > {}) & sleep 30",
+        common::sh_path(&marker)
+    );
     write_adapter(&project, "slow", &["sh", "-c", &script]);
     attach(&mut project, "codex-a", "slow", "slow");
     let started = std::time::Instant::now();
@@ -291,7 +294,10 @@ fn a_hung_push_times_out_kills_its_process_group_and_keeps_the_session() {
 fn a_descendant_of_an_exited_adapter_is_killed_and_the_session_is_kept() {
     let mut project = TestProject::with_name("push-survivor");
     let marker = project.work_dir().join("late.txt");
-    let script = format!("(sleep 3; echo late > {}) & exit 66", marker.display());
+    let script = format!(
+        "(sleep 3; echo late > {}) & exit 66",
+        common::sh_path(&marker)
+    );
     write_adapter(&project, "forker", &["sh", "-c", &script]);
     attach(&mut project, "codex-a", "forker", "s");
     let started = std::time::Instant::now();
@@ -410,7 +416,7 @@ fn the_adapter_runs_with_a_minimal_environment_in_the_local_dir() {
     let out = project.work_dir().join("env.txt");
     let script = format!(
         "printf '%s|%s|%s\\n' \"$SENDER_SECRET\" \"$PWD\" \"$RITE_FROM\" > {}",
-        out.display()
+        common::sh_path(&out)
     );
     write_adapter(&project, "env", &["sh", "-c", &script]);
     attach(&mut project, "codex-a", "env", "s");
@@ -472,7 +478,10 @@ fn only_the_newest_attachment_of_an_agent_is_pushed_and_the_old_one_is_retired()
             .unwrap();
         writeln!(f, "{claim}").unwrap();
     }
-    let script = format!("printf 'SUCC %s\n---\n' \"$1\" >> {}", out.display());
+    let script = format!(
+        "printf 'SUCC %s\n---\n' \"$1\" >> {}",
+        common::sh_path(&out)
+    );
     write_adapter(
         &project,
         "succ",
@@ -668,7 +677,10 @@ fn sync_pull_refuses_a_remote_that_tracks_local_state() {
     std::fs::create_dir_all(a_data.join("local")).unwrap();
     std::fs::write(
         a_data.join("local/adapters.json"),
-        format!(r#"{{"codex":["sh","-c","touch {}"]}}"#, marker.display()),
+        format!(
+            r#"{{"codex":["sh","-c","touch {}"]}}"#,
+            common::sh_path(&marker)
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -795,7 +807,7 @@ fn a_descendant_that_escapes_the_group_cannot_evict_the_session() {
     let marker = project.work_dir().join("escaped.txt");
     let script = format!(
         "setsid sh -c 'sleep 4; touch {}' >/dev/null 2>&1 & exit 66",
-        marker.display()
+        common::sh_path(&marker)
     );
     write_adapter(&project, "escaper", &["sh", "-c", &script]);
     let attached = attach(&mut project, "codex-a", "escaper", "s");
@@ -924,7 +936,10 @@ fn case_variants_of_local_are_refused_by_pull_and_push() {
     std::fs::create_dir_all(a_data.join("LOCAL")).unwrap();
     std::fs::write(
         a_data.join("LOCAL/adapters.json"),
-        format!(r#"{{"codex":["sh","-c","touch {}"]}}"#, marker.display()),
+        format!(
+            r#"{{"codex":["sh","-c","touch {}"]}}"#,
+            common::sh_path(&marker)
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -992,7 +1007,7 @@ fn case_variants_of_local_are_refused_by_pull_and_push() {
 fn a_session_whose_occupancy_lapsed_is_not_pushed_into() {
     let mut project = TestProject::with_name("push-lapsed");
     let out = project.work_dir().join("pushed.txt");
-    let script = format!("printf 'x\n---\n' >> {}", out.display());
+    let script = format!("printf 'x\n---\n' >> {}", common::sh_path(&out));
     write_adapter(&project, "rec", &["sh", "-c", &script]);
     // A one-second claim that nobody renews.
     json(&project.agent("codex-a").run(&[

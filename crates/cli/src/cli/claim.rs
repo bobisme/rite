@@ -17,6 +17,50 @@ use crate::env::Env;
 use crate::storage::jsonl::{append_record, read_records_reporting};
 use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
+/// Whether a typed path is absolute: rooted at `/`, or (on Windows) a drive
+/// or UNC path.
+fn is_absolute_path(typed: &str) -> bool {
+    typed.starts_with('/') || Path::new(typed).is_absolute()
+}
+
+/// Normalize a slash-separated Windows base after joining it to the cwd.
+/// Work on the claim spelling so escapes in a literal cwd remain intact.
+#[cfg(any(windows, test))]
+fn windows_base(base: &str) -> String {
+    let (prefix, rest, floor) = if let Some(rest) = base.strip_prefix("//") {
+        ("//", rest, 2) // Never ascend out of a UNC share.
+    } else if matches!(base.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]) {
+        (&base[..3], &base[3..], 0)
+    } else {
+        return base.to_owned();
+    };
+    let mut parts = Vec::new();
+    for part in rest.split('/') {
+        if parts.len() < floor && !part.is_empty() {
+            parts.push(part);
+            continue;
+        }
+        // Claims use ordinary Win32 spelling even for verbatim inputs:
+        // claim_path strips the extended-length prefix. Resolve navigation
+        // before trimming periods so `..` still moves up a directory.
+        match part.trim_end_matches(' ') {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > floor {
+                    parts.pop();
+                }
+            }
+            _ => {
+                let name = part.trim_end_matches([' ', '.']);
+                if !name.is_empty() {
+                    parts.push(name);
+                }
+            }
+        }
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
 /// Expand a claim pattern to an absolute, canonicalized path.
 /// Relative patterns are expanded from current working directory.
 /// Glob wildcards are preserved.
@@ -26,10 +70,16 @@ use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_releas
 /// Canonicalizes the base path portion to resolve symlinks and normalize
 /// path components like `.` and `..`, preventing path confusion attacks.
 fn expand_pattern(pattern: &str) -> String {
-    // URIs pass through unchanged - they're not file paths
-    if is_uri(pattern) {
+    // Windows interprets C://dir as a drive path, even with repeated `/`.
+    let drive = cfg!(windows)
+        && matches!(
+            pattern.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]
+        );
+    if !drive && is_uri(pattern) {
         return pattern.to_string();
     }
+    let pattern = &*crate::platform::typed_claim_pattern(pattern);
     // Get cwd for expansion
     let cwd = std::env::current_dir().unwrap_or_default();
 
@@ -51,7 +101,7 @@ fn expand_pattern(pattern: &str) -> String {
     // (the cwd, or a path that canonicalizes, so it exists) are literal and
     // are escaped: a checkout under `~/src/[wip]/` must not turn into a
     // character class. Characters the user typed keep their glob meaning.
-    let (abs_base, typed) = if base.starts_with('/') {
+    let (abs_base, typed) = if is_absolute_path(base) {
         (Path::new(base).to_path_buf(), base)
     } else if base.is_empty() {
         (cwd.clone(), "")
@@ -65,31 +115,37 @@ fn expand_pattern(pattern: &str) -> String {
     let canonical = abs_base.canonicalize();
     let is_dir = canonical.as_ref().is_ok_and(|c| c.is_dir());
     let escaped_base = match canonical {
-        Ok(canonical) => claim_pattern::escape(&canonical.to_string_lossy()),
-        Err(_) if typed.starts_with('/') => typed.to_string(),
-        Err(_) if typed.is_empty() => claim_pattern::escape(&cwd.to_string_lossy()),
+        Ok(canonical) => claim_pattern::escape(&crate::platform::claim_path(&canonical)),
+        Err(_) if is_absolute_path(typed) => typed.to_string(),
+        Err(_) if typed.is_empty() => claim_pattern::escape(&crate::platform::claim_path(&cwd)),
         Err(_) => {
-            let cwd = claim_pattern::escape(&cwd.to_string_lossy());
+            let cwd = claim_pattern::escape(&crate::platform::claim_path(&cwd));
             format!("{}/{}", cwd.trim_end_matches('/'), typed)
         }
     };
 
-    // Recombine with glob suffix
+    // Recombine before Win32 normalization: `*.rs.` and `*.rs` are aliases too.
+    let mut expanded = if suffix.is_empty() {
+        escaped_base
+    } else {
+        let base_str = escaped_base.trim_end_matches('/');
+        let suffix_str = suffix.trim_start_matches('/');
+        format!("{}/{}", base_str, suffix_str)
+    };
+    #[cfg(windows)]
+    {
+        expanded = windows_base(&expanded);
+    }
     if suffix.is_empty() {
         // A literal claims its subtree only when it ends in `/` (see
         // `claim_pattern`). Mark directories that exist, and keep a slash
         // the user typed, which canonicalization strips. A file stays exact,
         // so `src/a.rs` never collides with `src/*.md` via `src/a.rs/x.md`.
-        let mut expanded = escaped_base;
         if (is_dir || pattern.ends_with('/')) && !expanded.ends_with('/') {
             expanded.push('/');
         }
-        expanded
-    } else {
-        let base_str = escaped_base.trim_end_matches('/');
-        let suffix_str = suffix.trim_start_matches('/');
-        format!("{}/{}", base_str, suffix_str)
     }
+    expanded
 }
 
 /// Expand a pattern and refuse one that does not parse. A stored invalid
@@ -1175,6 +1231,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_future_base_aliases() {
+        assert_eq!(
+            windows_base("C://repo/./sub/../NewFile.rs"),
+            "C:/repo/NewFile.rs"
+        );
+        assert_eq!(windows_base("C:/../../leaf"), "C:/leaf");
+        assert_eq!(windows_base("C:/dir. /file . ."), "C:/dir/file");
+        assert_eq!(windows_base("C:/dir*/sub. /*.rs. "), "C:/dir*/sub/*.rs");
+        assert_eq!(
+            windows_base("//host/share/dir./file "),
+            "//host/share/dir/file"
+        );
+        assert_eq!(
+            windows_base("//host/share/../dir//file"),
+            "//host/share/dir/file"
+        );
+        assert_eq!(windows_base(r"C:/\[wip\]/sub/../file"), r"C:/\[wip\]/file");
+    }
+
+    #[test]
     fn test_expand_pattern() {
         // Absolute paths pass through unchanged
         assert_eq!(expand_pattern("/home/user/src/**"), "/home/user/src/**");
@@ -1182,8 +1258,8 @@ mod tests {
         // Relative paths get expanded (depends on cwd, so just check it's absolute)
         let expanded = expand_pattern("src/**");
         assert!(
-            expanded.starts_with('/'),
-            "Should be absolute: {}",
+            is_absolute_path(&expanded) && !expanded.contains('\\'),
+            "Should be absolute and /-separated: {}",
             expanded
         );
         assert!(

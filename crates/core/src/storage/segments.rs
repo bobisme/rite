@@ -32,8 +32,6 @@ use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -223,20 +221,18 @@ where
         return Ok(Replace::Declined);
     };
 
-    let mode = old
-        .metadata()
-        .with_context(|| format!("Failed to stat: {}", log.display()))?
-        .permissions()
-        .mode();
+    let mode = crate::platform::mode_bits(
+        &old.metadata()
+            .with_context(|| format!("Failed to stat: {}", log.display()))?,
+    );
     let tmp = unique_tmp_path(log);
     let new = (|| -> Result<File> {
-        let mut new = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(mode & 0o7777)
-            .open(&tmp)
-            .with_context(|| format!("Failed to create temp file: {}", tmp.display()))?;
+        let mut new = crate::platform::create_mode(
+            OpenOptions::new().create_new(true).read(true).write(true),
+            mode,
+        )
+        .open(&tmp)
+        .with_context(|| format!("Failed to create temp file: {}", tmp.display()))?;
         new.write_all(&replacement)
             .with_context(|| format!("Failed to write temp file: {}", tmp.display()))?;
         new.sync_all()
@@ -654,6 +650,10 @@ mod tests {
     /// A pre-fence writer (flock only) that opened the log before the swap
     /// and appends after it: its record must end up in the new log, after
     /// the replacement content and before anything written to the new file.
+    ///
+    /// Unix only: on Windows a handle to a file renamed over is refused
+    /// further writes, and no pre-fence rite ever ran there.
+    #[cfg(unix)]
     #[test]
     fn a_pre_fence_writer_waiting_on_the_old_inode_is_carried_over() {
         let dir = TempDir::new().unwrap();

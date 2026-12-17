@@ -22,7 +22,6 @@ chrono.workspace = true
 directories.workspace = true
 fs2.workspace = true
 infer.workspace = true
-libc.workspace = true
 mime2ext.workspace = true
 notify.workspace = true
 rand.workspace = true
@@ -39,6 +38,12 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-appender-tracing = { workspace = true, optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 globset.workspace = true

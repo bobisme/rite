@@ -6,6 +6,7 @@ pub mod env;
 pub mod hooks;
 pub mod index;
 pub mod mentions;
+pub mod platform;
 pub mod post;
 pub mod send;
 pub mod sessions;

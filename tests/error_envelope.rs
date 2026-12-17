@@ -163,6 +163,7 @@ fn test_subscriptions_and_mark_read_json() {
 
 /// A read failure is `io`, except in a JSONL stream (`history --follow`,
 /// `mentions follow`), whose stdout stays records only.
+#[cfg(unix)]
 #[test]
 fn test_io_envelope_and_no_envelope_in_a_stream() {
     use std::os::unix::fs::PermissionsExt;

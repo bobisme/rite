@@ -191,13 +191,12 @@ fn is_not_found(e: &anyhow::Error) -> bool {
 
 /// `(dev, ino)` of the directory at `path`.
 fn directory_identity(path: &Path) -> Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)
+    let (meta, identity) = crate::platform::path_stat(path)
         .with_context(|| format!("cannot stat channels directory {}", path.display()))?;
     if !meta.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
     }
-    Ok((meta.dev(), meta.ino()))
+    Ok(identity)
 }
 
 /// Fail unless the directory at `path` is still the one the watcher was
@@ -524,7 +523,6 @@ mod tests {
     use super::*;
     use crate::core::message::MessageMeta;
     use crate::core::message::SystemEvent;
-    use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
     fn msg(agent: &str, channel: &str, body: &str) -> Message {
@@ -789,7 +787,7 @@ mod tests {
         assert_eq!(delivered.messages.len(), 1);
         assert_eq!(delivered.messages[0].id, second.id);
         let end = delivered.end;
-        let ino = std::fs::metadata(&path).unwrap().ino();
+        let ino = crate::platform::path_identity(&path).unwrap();
 
         // Rewrite in place: the first line stays, the second is a different
         // message of exactly the same length (a fresh ULID is as long as the
@@ -805,7 +803,7 @@ mod tests {
         assert_eq!(third_line.len(), lines.next().unwrap().len());
         std::fs::write(&path, format!("{first_line}\n{third_line}\n")).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), end);
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(crate::platform::path_identity(&path).unwrap(), ino);
 
         let delivered = cursors.consume("general", &path).unwrap();
         assert!(!delivered.resumed, "consumed bytes changed");
@@ -850,7 +848,7 @@ mod tests {
         assert_eq!(delivered.messages.len(), 1);
         let end = delivered.end;
         assert!(end > 16 * 1024);
-        let ino = std::fs::metadata(&path).unwrap().ino();
+        let ino = crate::platform::path_identity(&path).unwrap();
 
         // Replace only the first line with a mention of the same length.
         let content = std::fs::read_to_string(&path).unwrap();
@@ -864,7 +862,7 @@ mod tests {
         lines[0] = inserted_line;
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), end);
-        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(crate::platform::path_identity(&path).unwrap(), ino);
 
         let delivered = cursors.consume("general", &path).unwrap();
         assert!(!delivered.resumed, "an early byte changed");
@@ -1007,6 +1005,7 @@ mod tests {
 
     /// A channel that cannot be read at startup fails the seed, so a
     /// consumer never starts with a channel it would replay in full.
+    #[cfg(unix)]
     #[test]
     fn seeding_fails_closed_on_an_unreadable_channel() {
         use std::os::unix::fs::PermissionsExt;
@@ -1030,6 +1029,7 @@ mod tests {
     /// The channels directory itself cannot be listed: the seed fails, so a
     /// channel the listing would have missed is never read from its start
     /// later under held occupancy.
+    #[cfg(unix)]
     #[test]
     fn seeding_fails_closed_when_the_channels_directory_cannot_be_listed() {
         use std::os::unix::fs::PermissionsExt;

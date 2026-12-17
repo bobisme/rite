@@ -115,8 +115,7 @@ fn build_command(bin: &str, channel: Option<&str>, data_dir: &Path, extra: &[Str
 fn detach(command: &mut Command) {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        crate::platform::new_process_group(command);
     }
     #[cfg(windows)]
     {

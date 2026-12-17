@@ -363,6 +363,7 @@ fn test_refresh_takes_several_patterns() {
 
 /// A claims log this build cannot even open (I/O or lock error) must report
 /// failure with a distinct exit code, not the conflict exit and not success.
+#[cfg(unix)]
 #[test]
 fn test_check_fails_closed_when_claims_log_unreadable() {
     use std::os::unix::fs::PermissionsExt;
@@ -980,4 +981,51 @@ fn test_invalid_pattern_json_envelope() {
     let json = stdout_json(&output);
     assert_eq!(json["error"]["kind"], "invalid_pattern");
     assert!(project.active_claims().is_empty());
+}
+
+/// Windows volumes are case-insensitive: a future file staked as `NewFile.rs`
+/// and a stake on `newfile.rs` name the same file, and so do a glob and a
+/// future path that differ in case. Neither exists, so neither is
+/// canonicalized; the overlap itself has to fold case.
+#[cfg(windows)]
+#[test]
+fn windows_case_aliases_of_a_future_file_conflict() {
+    let mut project = TestProject::with_name("windows-case");
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["NewFile.rs"]).assert_success();
+    beta.claim(&["newfile.rs"]).assert_failure();
+    beta.run(&["claims", "check", "NEWFILE.RS"])
+        .assert_failure();
+    let absolute = rite::platform::claim_path(&project.work_dir().join("NewFile.rs"));
+    for alias in [
+        absolute.replacen(":/", "://", 1),
+        absolute.replace("NewFile.rs", "missing/../NewFile.rs"),
+        format!("{absolute}."),
+        format!("{absolute} "),
+        "NewFile.rs. ".to_owned(),
+        "NewFile.rs ".to_owned(),
+        "*.rs.".to_owned(),
+        "*.rs ".to_owned(),
+        r".\missing\..\NewFile.rs".to_owned(),
+    ] {
+        beta.claim(&[&alias]).assert_failure();
+        assert_eq!(
+            beta.run(&["claims", "check", &alias]).status.code(),
+            Some(1)
+        );
+    }
+
+    alpha.claim(&["Σ.rs"]).assert_success();
+    beta.claim(&["ς.rs"]).assert_failure();
+    assert_eq!(beta.run(&["claims", "check", "ς.*"]).status.code(), Some(1));
+    alpha.claim(&["src/*.rs"]).assert_success();
+    beta.claim(&["src. /Later.rs."]).assert_failure();
+    beta.claim(&["SRC/Later.RS"]).assert_failure();
+    beta.run(&["claims", "check", "Src/later.rs"])
+        .assert_failure();
+
+    // Different files still do not collide.
+    beta.claim(&["other.rs"]).assert_success();
 }

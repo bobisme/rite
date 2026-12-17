@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 fn record_batch_cmd(out: &Path) -> String {
     format!(
         "printf '%s\\n' \"$RITE_BATCH_MESSAGE_IDS\" >> {}",
-        out.display()
+        common::sh_path(&out)
     )
 }
 
@@ -54,7 +54,7 @@ fn wait_for_spawns(out: &Path, want: usize) -> Vec<String> {
             panic!(
                 "timed out waiting for {} spawn(s) in {}; saw {:?}",
                 want,
-                out.display(),
+                common::sh_path(&out),
                 lines
             );
         }

@@ -5,6 +5,37 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **rite builds and runs on Windows.** The Unix-only calls now sit behind one
+  module, `src/platform.rs`, with a Windows equivalent for each; Unix keeps the
+  calls it made before.
+  - File identity (rotation, replaced-file and replaced-directory checks) is
+    the volume serial number and file index. The follower reads size and
+    times through a handle, since a directory listing can lag behind a file
+    being written.
+  - A push adapter, a channel reply, and the processes either one starts run
+    in a job object, so a timeout ends the whole tree, including descendants
+    of a leader that already exited.
+  - Hook and adapter commands resolve through `PATHEXT`, so `claude`, `codex`
+    and other npm-installed `.cmd` shims run by their bare name, and hooks
+    start without a console window when rite runs from a desktop app. A
+    cleared adapter environment keeps what Windows needs to start a program
+    (`SystemRoot`, `PATHEXT`, ...).
+  - Claim patterns are `/`-separated on Windows too: the `\\?\` prefix is
+    dropped, `\` becomes `/` and the drive letter is upper-cased, so
+    `src\api\**` typed in one terminal and an agent's canonical path name the
+    same claim. On Windows `\` in a typed pattern is a separator, not a glob
+    escape.
+  - The `rite` binary gets an 8 MiB main-thread stack on Windows (1 MiB is
+    the default there), which parsing the command line needs in a debug build.
+  - Mode bits are not checked or set on Windows, where access is the
+    directory's ACL. The channel server writes stdout from one thread with a
+    deadline instead of a non-blocking descriptor.
+  - Tests that need Unix (mode bits, tmux, flock-only stragglers, a writer
+    holding a file open across a half line) are gated on Unix; the test
+    harness quotes `sh` paths and locks before reading on Windows.
+
 ## [0.37.1] - 2026-12-15
 
 Security release: dependency updates for every open `cargo audit` advisory,

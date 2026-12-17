@@ -3,6 +3,7 @@ pub mod cli;
 pub mod core;
 pub mod env;
 pub mod index;
+pub mod platform;
 pub mod storage;
 pub mod sync;
 pub mod telegram;

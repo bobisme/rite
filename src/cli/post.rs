@@ -122,7 +122,6 @@ fn effects_command(
     record: &Message,
     no_hooks: bool,
 ) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let id = record.id.to_string();
@@ -133,8 +132,8 @@ fn effects_command(
         .env(DATA_DIR_ENV_VAR, env.paths.data_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    crate::platform::new_process_group(&mut command);
     if no_hooks {
         command.arg("--no-hooks");
     }
@@ -198,8 +197,10 @@ fn id_fence(env: &Env) -> Result<std::fs::File> {
     let dir = env.paths.local_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     let path = dir.join("send-id.lock");
+    // Read access too: Windows refuses to lock an append-only handle.
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("Failed to open {}", path.display()))?;

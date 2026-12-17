@@ -25,11 +25,18 @@ use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_releas
 /// # Security
 /// Canonicalizes the base path portion to resolve symlinks and normalize
 /// path components like `.` and `..`, preventing path confusion attacks.
+/// Whether a typed path is absolute: rooted at `/`, or (on Windows) a drive
+/// or UNC path.
+fn is_absolute_path(typed: &str) -> bool {
+    typed.starts_with('/') || Path::new(typed).is_absolute()
+}
+
 fn expand_pattern(pattern: &str) -> String {
     // URIs pass through unchanged - they're not file paths
     if is_uri(pattern) {
         return pattern.to_string();
     }
+    let pattern = &*crate::platform::typed_claim_pattern(pattern);
     // Get cwd for expansion
     let cwd = std::env::current_dir().unwrap_or_default();
 
@@ -51,7 +58,7 @@ fn expand_pattern(pattern: &str) -> String {
     // (the cwd, or a path that canonicalizes, so it exists) are literal and
     // are escaped: a checkout under `~/src/[wip]/` must not turn into a
     // character class. Characters the user typed keep their glob meaning.
-    let (abs_base, typed) = if base.starts_with('/') {
+    let (abs_base, typed) = if is_absolute_path(base) {
         (Path::new(base).to_path_buf(), base)
     } else if base.is_empty() {
         (cwd.clone(), "")
@@ -65,11 +72,11 @@ fn expand_pattern(pattern: &str) -> String {
     let canonical = abs_base.canonicalize();
     let is_dir = canonical.as_ref().is_ok_and(|c| c.is_dir());
     let escaped_base = match canonical {
-        Ok(canonical) => claim_pattern::escape(&canonical.to_string_lossy()),
-        Err(_) if typed.starts_with('/') => typed.to_string(),
-        Err(_) if typed.is_empty() => claim_pattern::escape(&cwd.to_string_lossy()),
+        Ok(canonical) => claim_pattern::escape(&crate::platform::claim_path(&canonical)),
+        Err(_) if is_absolute_path(typed) => typed.to_string(),
+        Err(_) if typed.is_empty() => claim_pattern::escape(&crate::platform::claim_path(&cwd)),
         Err(_) => {
-            let cwd = claim_pattern::escape(&cwd.to_string_lossy());
+            let cwd = claim_pattern::escape(&crate::platform::claim_path(&cwd));
             format!("{}/{}", cwd.trim_end_matches('/'), typed)
         }
     };
@@ -1182,8 +1189,8 @@ mod tests {
         // Relative paths get expanded (depends on cwd, so just check it's absolute)
         let expanded = expand_pattern("src/**");
         assert!(
-            expanded.starts_with('/'),
-            "Should be absolute: {}",
+            is_absolute_path(&expanded) && !expanded.contains('\\'),
+            "Should be absolute and /-separated: {}",
             expanded
         );
         assert!(

@@ -98,6 +98,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Put stdout in non-blocking mode, so [`write_bounded`] can wait with a
 /// deadline instead of blocking in the kernel.
+#[cfg(unix)]
 fn stdout_nonblocking() -> std::io::Result<()> {
     // SAFETY: fcntl on our own stdout descriptor with valid flags.
     let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
@@ -114,6 +115,7 @@ fn stdout_nonblocking() -> std::io::Result<()> {
 /// Write all of `bytes` to stdout within `timeout`. `Ok(false)` means the
 /// deadline passed with the client not reading; whatever was written by
 /// then is out, the rest never will be, and the caller stops the server.
+#[cfg(unix)]
 fn write_bounded(bytes: &[u8], deadline: std::time::Instant) -> std::io::Result<bool> {
     let mut written = 0usize;
     while written < bytes.len() {
@@ -156,6 +158,61 @@ fn write_bounded(bytes: &[u8], deadline: std::time::Instant) -> std::io::Result<
         }
     }
     Ok(true)
+}
+
+/// Windows has no non-blocking mode for an anonymous pipe, so stdout is
+/// owned by one writer thread and [`write_bounded`] waits for it with a
+/// deadline instead.
+#[cfg(windows)]
+fn stdout_nonblocking() -> std::io::Result<()> {
+    stdout_writer();
+    Ok(())
+}
+
+/// One write handed to the stdout writer thread, and where it says how the
+/// write went.
+#[cfg(windows)]
+type StdoutJob = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
+
+#[cfg(windows)]
+fn stdout_writer() -> &'static std::sync::Mutex<mpsc::Sender<StdoutJob>> {
+    static WRITER: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<StdoutJob>>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<StdoutJob>();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            for (bytes, done) in rx {
+                let result = out.write_all(&bytes).and_then(|()| out.flush());
+                let _ = done.send(result);
+            }
+        });
+        std::sync::Mutex::new(tx)
+    })
+}
+
+/// Write all of `bytes` to stdout by `deadline`. `Ok(false)` means the
+/// deadline passed with the client not reading. Unlike on Unix, the write
+/// stays queued and may still finish; the caller stops the server either
+/// way, so nothing written after that is a delivery it relies on.
+#[cfg(windows)]
+fn write_bounded(bytes: &[u8], deadline: std::time::Instant) -> std::io::Result<bool> {
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    stdout_writer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send((bytes.to_vec(), done_tx))
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    match done_rx.recv_timeout(left) {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
 }
 
 impl Server {
@@ -359,13 +416,14 @@ enum Bounded {
     Done(Value),
     /// Still running at the deadline. The child is in its own process group
     /// and still under the caller's control.
-    Running(std::process::Child),
+    Running(std::process::Child, crate::platform::ProcessGroup),
 }
 
 /// A `rite` subprocess that has been started and whose output is being
 /// collected; [`wait_rite`] finishes it.
 struct Spawned {
     child: std::process::Child,
+    group: crate::platform::ProcessGroup,
     output: mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
     args: String,
 }
@@ -376,15 +434,14 @@ struct Spawned {
 /// for a spawn, never for a run.
 fn spawn_rite(env: &Env, args: &[&str]) -> Result<Spawned> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let mut child = rite_command(env, args)?
+    let mut command = rite_command(env, args)?;
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
+        .stderr(Stdio::piped());
+    let (mut child, group) = crate::platform::spawn_group(&mut command)
         .with_context(|| format!("failed to run rite {}", args.join(" ")))?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -402,6 +459,7 @@ fn spawn_rite(env: &Env, args: &[&str]) -> Result<Spawned> {
     });
     Ok(Spawned {
         child,
+        group,
         output,
         args: args.join(" "),
     })
@@ -413,6 +471,7 @@ fn spawn_rite(env: &Env, args: &[&str]) -> Result<Spawned> {
 fn wait_rite(spawned: Spawned, timeout: Duration) -> Result<Bounded> {
     let Spawned {
         mut child,
+        group,
         output,
         args,
     } = spawned;
@@ -426,7 +485,7 @@ fn wait_rite(spawned: Spawned, timeout: Duration) -> Result<Bounded> {
         }
     };
     let Some(status) = status else {
-        return Ok(Bounded::Running(child));
+        return Ok(Bounded::Running(child, group));
     };
     let (out, err) = output
         .recv_timeout(Duration::from_secs(2))
@@ -462,10 +521,8 @@ impl std::fmt::Display for Revoked {
 impl std::error::Error for Revoked {}
 
 /// End a child's whole process group. ESRCH means it is already gone.
-fn end_group(child: &mut std::process::Child) {
-    // SAFETY: killpg has no memory-safety preconditions; it only signals a
-    // process group this process created.
-    let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+fn end_group(child: &mut std::process::Child, group: &crate::platform::ProcessGroup) {
+    let _ = group.kill();
     let _ = child.wait();
 }
 
@@ -880,7 +937,7 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
         Bounded::Done(v) => {
             Ok(json!({"id": v["id"], "channel": v["channel"], "reply_to": reply_to}))
         }
-        Bounded::Running(mut child) => {
+        Bounded::Running(mut child, group) => {
             // The child is past its deadline. `send` appends before it runs
             // hooks, so the file says which side of the append it is on:
             // written, and only a hook keeps it busy, it may finish on its
@@ -900,7 +957,7 @@ fn reply(server: &Arc<Server>, args: &Value) -> Result<Value> {
                     ),
                 }));
             }
-            end_group(&mut child);
+            end_group(&mut child, &group);
             match appended_reply(&server.env, agent, target, &attempt) {
                 // Appended in the instant between the check and the end:
                 // on the bus, but its hooks did not run.

@@ -62,7 +62,12 @@ opentelemetry-otlp = { version = "0.31", features = ["http-proto", "reqwest-bloc
 opentelemetry-appender-tracing = { version = "0.31", optional = true }
 tracing-opentelemetry = { version = "0.32", optional = true }
 ulid = { version = "1.2.1", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 globset = "0.4.18"

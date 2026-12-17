@@ -122,6 +122,7 @@ impl CachePaths {
     /// Ensure the cache directory exists (owner-only permissions on Unix).
     pub fn ensure(&self) -> Result<PathBuf> {
         let dir = self.dir.clone();
+        #[cfg(unix)]
         let created = !dir.exists();
 
         fs::create_dir_all(&dir)
@@ -188,6 +189,7 @@ impl Paths {
     /// to protect message history and agent state from other users.
     pub fn ensure_data_dir(&self) -> Result<PathBuf> {
         let dir = self.data_dir.clone();
+        #[cfg(unix)]
         let created = !dir.exists();
 
         fs::create_dir_all(&dir)

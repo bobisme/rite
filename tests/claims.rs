@@ -363,6 +363,7 @@ fn test_refresh_takes_several_patterns() {
 
 /// A claims log this build cannot even open (I/O or lock error) must report
 /// failure with a distinct exit code, not the conflict exit and not success.
+#[cfg(unix)]
 #[test]
 fn test_check_fails_closed_when_claims_log_unreadable() {
     use std::os::unix::fs::PermissionsExt;

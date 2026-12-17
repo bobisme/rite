@@ -623,6 +623,7 @@ fn a_reply_stalled_before_the_append_is_ended_and_never_writes_later() {
 
     // Hold the channel's exclusive lock: the send cannot append.
     let lock = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .open(&channel_file)
         .unwrap();
@@ -861,6 +862,7 @@ fn a_slow_drain_of_the_activation_backlog_is_bounded_as_a_whole() {
     let claims_file = project.data_path().join("claims.jsonl");
     let lock = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&claims_file)
         .unwrap();
@@ -899,7 +901,10 @@ fn a_slow_drain_of_the_activation_backlog_is_bounded_as_a_whole() {
     // Without hooks a send never touches the claims lock. Each event is
     // larger than a pipe buffer, so no write below completes until the
     // reader takes the one before it.
-    let filler = "x".repeat(64 * 1024);
+    // Windows caps a command line at 32K characters; its pipe buffer is 4K,
+    // so a smaller event there is still larger than the buffer.
+    let event_size = if cfg!(windows) { 24 * 1024 } else { 64 * 1024 };
+    let filler = "x".repeat(event_size);
     for i in 0..12 {
         project
             .agent("someone")
@@ -916,7 +921,7 @@ fn a_slow_drain_of_the_activation_backlog_is_bounded_as_a_whole() {
     // A reader that drains one event's worth every 1.5s: each line alone
     // fits a per-write deadline, the backlog as a whole does not.
     let drain = std::thread::spawn(move || {
-        let mut chunk = vec![0u8; 64 * 1024 + 4096];
+        let mut chunk = vec![0u8; event_size + 4096];
         loop {
             std::thread::sleep(Duration::from_millis(1500));
             match stdout.read(&mut chunk) {
@@ -1006,6 +1011,7 @@ fn caller_supplied_ids_are_fenced_store_wide() {
     std::fs::create_dir_all(&local).unwrap();
     let fence = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(local.join("send-id.lock"))
         .unwrap();

@@ -2,6 +2,9 @@
 //!
 //! Tests for the terminal UI using tmux as a test harness.
 
+// tmux is the harness, and tmux runs on Unix only.
+#![cfg(unix)]
+
 mod common;
 
 use common::{TestProject, TuiHarness};

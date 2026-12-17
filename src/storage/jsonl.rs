@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -833,7 +832,8 @@ pub fn read_records_continuing<T: DeserializeOwned>(
     let meta = file
         .metadata()
         .with_context(|| format!("Failed to stat: {}", path.display()))?;
-    let identity = (meta.dev(), meta.ino());
+    let identity = crate::platform::file_identity(&file, &meta)
+        .with_context(|| format!("Failed to stat: {}", path.display()))?;
 
     let mut reader = BufReader::new(&file);
     let mut resumed = false;

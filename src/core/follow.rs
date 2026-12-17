@@ -48,11 +48,10 @@ struct Stat {
 }
 
 fn stat(path: &Path) -> Option<Stat> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
+    let (meta, (dev, ino)) = crate::platform::path_stat(path).ok()?;
     Some(Stat {
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev,
+        ino,
         len: meta.len(),
         modified: meta.modified().ok(),
     })

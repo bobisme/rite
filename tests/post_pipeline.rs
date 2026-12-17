@@ -7,7 +7,9 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{TestProject, TuiHarness};
+use common::TestProject;
+#[cfg(unix)]
+use common::TuiHarness;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,7 +33,10 @@ fn write_recorder(project: &TestProject, name: &str, out: &Path) {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let script = format!("printf '%s\\n' \"$RITE_MESSAGE_ID\" >> {}", out.display());
+    let script = format!(
+        "printf '%s\\n' \"$RITE_MESSAGE_ID\" >> {}",
+        common::sh_path(&out)
+    );
     table.insert(name.to_string(), serde_json::json!(["sh", "-c", script]));
     std::fs::write(&path, Value::Object(table).to_string()).unwrap();
 }
@@ -81,7 +86,7 @@ fn fixture(name: &str) -> Fixture {
     let cwd = project.work_dir().to_string_lossy().to_string();
     let hook_cmd = format!(
         "printf '%s\\n' \"$RITE_MESSAGE_ID\" >> {}; sleep 1",
-        hooked.display()
+        common::sh_path(&hooked)
     );
     project
         .run_rite_with_env(
@@ -246,6 +251,8 @@ fn telegram_post_has_every_effect_and_is_not_pushed_back_to_the_bridge() {
 /// `rite ui` appends and hands the rest to a detached child. The UI quits
 /// right after sending, while the blocking hook is still running; the push,
 /// the audit and the commit must land anyway.
+// Drives the TUI through tmux, which runs on Unix only.
+#[cfg(unix)]
 #[test]
 fn tui_send_has_every_effect_after_the_ui_exits() {
     let mut fx = fixture("post-tui");

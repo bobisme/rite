@@ -576,7 +576,7 @@ fn intersect(a: &Nfa, b: &Nfa) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use globset::{Glob, GlobSetBuilder};
+    use globset::{Glob, GlobBuilder, GlobSetBuilder};
     use proptest::prelude::*;
     use std::sync::OnceLock;
 
@@ -610,17 +610,24 @@ mod tests {
         Ok(intersect(&nfa, &Nfa::exact(path)))
     }
 
+    /// `Glob::new` as it behaves on Unix. globset reads `\` as a path
+    /// separator on Windows by default; rite's dialect is the Unix one on
+    /// every platform, where `\` escapes.
+    fn unix_glob(pattern: &str) -> Result<Glob, globset::Error> {
+        GlobBuilder::new(pattern).backslash_escape(true).build()
+    }
+
     /// How rite matched a glob before this module: a one-glob `GlobSet`
     /// from `Glob::new`. `None` when globset rejects the pattern.
     fn globset(pattern: &str) -> Option<globset::GlobSet> {
         let mut builder = GlobSetBuilder::new();
-        builder.add(Glob::new(pattern).ok()?);
+        builder.add(unix_glob(pattern).ok()?);
         builder.build().ok()
     }
 
     /// The glob's defining regex, without `GlobSet`'s shortcuts.
     fn glob_regex(pattern: &str) -> Option<globset::GlobMatcher> {
-        Some(Glob::new(pattern).ok()?.compile_matcher())
+        Some(unix_glob(pattern).ok()?.compile_matcher())
     }
 
     /// `GlobSet`'s basename shortcuts (`*.rs` checks the extension, `**/x`

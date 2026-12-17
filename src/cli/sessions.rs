@@ -1934,24 +1934,6 @@ fn codex_says_gone(stderr: &str) -> bool {
     s.contains("no rollout found") || s.contains("thread not found") || s.contains("unknown thread")
 }
 
-/// Kill a whole process group and report whether the kernel accepted it.
-/// The child was started with `process_group(0)`, so its pgid is its pid.
-fn kill_group(pid: u32) -> std::io::Result<()> {
-    // SAFETY: killpg has no memory-safety preconditions; it only sends a
-    // signal to a process group id we created.
-    let rc = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    // ESRCH: nothing left in the group, which is the outcome we wanted.
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(err)
-    }
-}
-
 /// Spawn one push command: own process group, minimal environment, fixed
 /// working directory, stderr piped for [`wait_push`] to drain. Spawning is
 /// the linearization point of a delivery, so the caller does it under the
@@ -1969,11 +1951,11 @@ fn spawn_push(
         return Err(PushError::failed("empty push command"));
     };
     let mut cmd = push_command(env, args, msg, channel, reply_target, route, session);
-    let child = cmd
-        .spawn()
+    let (child, group) = crate::platform::spawn_group(&mut cmd)
         .map_err(|e| PushError::failed(format!("could not run {}: {}", program, e)))?;
     Ok(PushChild {
         child,
+        group,
         program: program.to_string(),
     })
 }
@@ -1988,11 +1970,10 @@ fn push_command(
     route: &str,
     session: &str,
 ) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let (program, rest) = args.split_first().expect("a non-empty push command");
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::platform::command(program);
     cmd.args(rest)
         .env_clear()
         .env("RITE_MESSAGE_ID", msg.id.to_string())
@@ -2004,9 +1985,8 @@ fn push_command(
         .env("RITE_BODY", &msg.body)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    for key in ["PATH", "HOME", "USER", "LANG", "TERM"] {
+        .stderr(Stdio::piped());
+    for &key in crate::platform::PASSTHROUGH_ENV {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
@@ -2025,6 +2005,7 @@ fn push_command(
 /// [`wait_push`] (outside it).
 struct PushChild {
     child: std::process::Child,
+    group: crate::platform::ProcessGroup,
     program: String,
 }
 
@@ -2033,7 +2014,11 @@ struct PushChild {
 fn wait_push(spawned: PushChild, is_codex: bool) -> std::result::Result<(), PushError> {
     use std::io::Read;
 
-    let PushChild { mut child, program } = spawned;
+    let PushChild {
+        mut child,
+        group,
+        program,
+    } = spawned;
     let program = program.as_str();
     let pid = child.id();
 
@@ -2066,7 +2051,7 @@ fn wait_push(spawned: PushChild, is_codex: bool) -> std::result::Result<(), Push
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
-                let _ = kill_group(pid);
+                let _ = group.kill();
                 let _ = child.wait();
                 return Err(PushError::failed(format!("waiting on {}: {}", program, e)));
             }
@@ -2080,7 +2065,7 @@ fn wait_push(spawned: PushChild, is_codex: bool) -> std::result::Result<(), Push
     // Whatever happened to the leader, the group ends here: hygiene, not
     // proof. A descendant that left the group is beyond it, which is why no
     // result below ever evicts the session.
-    if let Err(e) = kill_group(pid) {
+    if let Err(e) = group.kill() {
         eprintln!("warning: could not kill adapter process group {pid}: {e}");
     }
     let status = match status {

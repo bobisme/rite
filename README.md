@@ -35,6 +35,10 @@ installs is `rite`. To build the latest `main` instead:
 cargo install --git https://github.com/bobisme/rite
 ```
 
+rite builds on Linux, macOS and Windows. On Windows, hook and adapter commands
+are found the way the shell finds them (`claude` runs `claude.cmd`), and claim
+patterns use `/` whichever separator you type.
+
 ## Quick Start
 
 ```bash
@@ -425,7 +429,8 @@ Channel names: lowercase alphanumeric with hyphens.
 
 ## Data Storage
 
-All data stored in `~/.local/share/rite/` (global, shared across projects):
+All data stored in `~/.local/share/rite/` (global, shared across projects;
+on Windows `%APPDATA%\rite\data\`, and anywhere `RITE_DATA_DIR` points):
 
 ```
 ~/.local/share/rite/

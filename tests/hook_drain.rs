@@ -119,7 +119,7 @@ fn add_hook(project: &TestProject, extra: &[&str]) -> (String, SpawnLog) {
     let log = project.work_dir().join("spawns.log");
     let script = format!(
         r#"printf '%s|%s|%s\n' "$RITE_CHANNEL" "$RITE_MESSAGE_ID" "$RITE_BATCH_MESSAGE_IDS" >> {}"#,
-        log.display()
+        common::sh_path(&log)
     );
 
     let mut args = vec![
@@ -799,7 +799,7 @@ fn add_second_hook(project: &TestProject) -> (String, SpawnLog) {
     let log = project.work_dir().join("spawns-two.log");
     let script = format!(
         r#"printf '%s|%s|%s\n' "$RITE_CHANNEL" "$RITE_MESSAGE_ID" "$RITE_BATCH_MESSAGE_IDS" >> {}"#,
-        log.display()
+        common::sh_path(&log)
     );
     let args = vec![
         "hooks",

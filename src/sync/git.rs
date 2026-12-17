@@ -919,10 +919,9 @@ pub fn is_local_state_path(path: &str) -> bool {
 
 /// Whether a path's first component is `local`, in any case.
 fn is_local_state_pathbuf(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     match path.components().next() {
         Some(std::path::Component::Normal(first)) => {
-            first.as_bytes().eq_ignore_ascii_case(b"local")
+            first.as_encoded_bytes().eq_ignore_ascii_case(b"local")
         }
         _ => false,
     }
@@ -933,13 +932,26 @@ fn is_local_state_pathbuf(path: &Path) -> bool {
 /// with unusual bytes there, and a quoted `"local/..."` would not start
 /// with `local`.
 fn local_paths_in(listing: &[u8]) -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
     listing
         .split(|b| *b == 0)
         .filter(|entry| !entry.is_empty())
-        .map(|entry| PathBuf::from(std::ffi::OsStr::from_bytes(entry)))
+        .map(path_from_git_bytes)
         .filter(|p| is_local_state_pathbuf(p))
         .collect()
+}
+
+/// A path git printed. Unix paths are bytes and are taken as they are; git
+/// on Windows prints paths as UTF-8.
+fn path_from_git_bytes(entry: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(entry))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(entry).into_owned())
+    }
 }
 
 fn display_paths(paths: &[PathBuf]) -> Vec<String> {

@@ -2171,6 +2171,7 @@ dependencies = [
  "tracing-subscriber",
  "tui-textarea",
  "ulid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

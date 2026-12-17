@@ -96,6 +96,78 @@ fn settle() {
 
 // --- the reply arrives while the wait is running ----------------------------
 
+#[test]
+fn mention_and_label_are_both_required_at_startup_and_live() {
+    for mode in ["indexed", "scan", "live"] {
+        let mut p = TestProject::new();
+        let q = send(&mut p, "lead", "ops", "ready?");
+        let args = [
+            "--reply-to",
+            &q,
+            "--mentions",
+            "-L",
+            "answer",
+            "-L",
+            "decline",
+            "-t",
+            "5",
+        ];
+        let wait = || spawn_wait(&p.data_path, &p.work_dir, "lead", &args);
+        let live = (mode == "live").then(|| {
+            let child = wait();
+            settle();
+            child
+        });
+        for (channel, body, label) in [
+            ("ops", "@lead-other on it", "ack"),
+            ("ops", "@lead-other", "answer"),
+            ("ops", "@lead working", "ack"),
+            ("@someone", "@lead private", "answer"),
+            ("ops", "@LEAD yes", "answer"),
+        ] {
+            p.run_rite_with_env(
+                &["send", channel, body, "--reply-to", &q, "-L", label],
+                Some("peer"),
+            )
+            .assert_success();
+        }
+        if mode == "scan" {
+            std::fs::create_dir(p.data_path.join("index.sqlite")).unwrap();
+        }
+        let result = finish(live.unwrap_or_else(wait));
+        assert_eq!(
+            result.json["message"]["body"], "@LEAD yes",
+            "{mode}: {}",
+            result.json
+        );
+    }
+}
+
+#[test]
+fn channel_arm_cannot_bypass_labels() {
+    let mut p = TestProject::new();
+    let q = send(&mut p, "lead", "ops", "ready?");
+    reply(&mut p, "peer", "ops", "on it", &q);
+    let done = finish(spawn_wait(
+        &p.data_path,
+        &p.work_dir,
+        "lead",
+        &[
+            "--reply-to",
+            &q,
+            "--mentions",
+            "-c",
+            "ops",
+            "-L",
+            "answer",
+            "-t",
+            "1",
+        ],
+    ));
+    assert_eq!(done.code, Some(1));
+    assert_eq!(done.json["reason"], "timeout");
+}
+
 /// The steady-state half: the tail loop sees a reply appended after the wait
 /// began.
 #[test]

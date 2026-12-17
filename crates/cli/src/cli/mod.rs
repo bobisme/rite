@@ -387,7 +387,7 @@ pub enum Commands {
 
     /// Wait for a message (blocking, with optional timeout)
     Wait {
-        /// Wait for @mentions of current agent from any channel
+        /// Match whole stored mentions (case-insensitive) OR a selected channel. DMs require participation
         #[arg(long)]
         mentions: bool,
 
@@ -395,7 +395,7 @@ pub enum Commands {
         #[arg(short, long, action = clap::ArgAction::Append)]
         channels: Vec<String>,
 
-        /// Wait for messages with specific label(s) (can be used multiple times)
+        /// Require any listed label, including for mention and channel matches (repeatable)
         #[arg(short = 'L', long = "label", action = clap::ArgAction::Append)]
         labels: Vec<String>,
 

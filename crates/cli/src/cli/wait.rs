@@ -44,7 +44,7 @@ use ulid::Ulid;
 
 use crate::cli::OutputFormat;
 use crate::cli::output::{CommandError, ErrorKind};
-use crate::core::channel::resolve_channel_filters;
+use crate::core::channel::{dm_agents, is_dm_channel, resolve_channel_filters};
 use crate::core::follow::ChannelFollower;
 use crate::core::message::{Message, MessageMeta};
 use crate::core::project::Paths;
@@ -248,10 +248,6 @@ pub fn run(env: &Env, mut options: WaitOptions, explicit_agent: Option<&str>) ->
         {
             seen.insert(msg.id);
 
-            if agent.as_ref().is_some_and(|a| a == &msg.agent) {
-                continue;
-            }
-
             if filters.matches(&msg, &channel_name) {
                 return report_match(
                     &msg,
@@ -362,11 +358,6 @@ pub fn run(env: &Env, mut options: WaitOptions, explicit_agent: Option<&str>) ->
 
             // Check each message
             for msg in new_messages {
-                // Skip our own messages
-                if agent.as_ref().is_some_and(|a| a == &msg.agent) {
-                    continue;
-                }
-
                 // Already offered by the startup half. Only reachable for a
                 // reply written in the overlap window between the follower
                 // snapshot and the index query, and only when that reply failed
@@ -663,8 +654,9 @@ fn collect_channel_followers(
 
 fn is_mention_for_agent(msg: &Message, agent: Option<&str>) -> bool {
     agent.is_some_and(|agent| {
-        let mention = format!("@{}", agent);
-        msg.body.contains(&mention)
+        msg.mentions
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(agent))
     })
 }
 
@@ -673,8 +665,8 @@ fn is_mention_for_agent(msg: &Message, agent: Option<&str>) -> bool {
 /// # Composition
 ///
 /// `--mentions` and `-c` are places a wanted message might turn up, so they
-/// combine with OR: "@me anywhere, or anything in #rite". `--from` and
-/// `--reply-to` are not places. They are identity, and they narrow: a match
+/// combine with OR: "@me anywhere, or anything in #rite". `--from`,
+/// `--label` and `--reply-to` narrow that result: a match
 /// must satisfy every one of them **and** the OR group.
 ///
 /// `--reply-to` must narrow. Putting it in the OR group would let any message
@@ -693,6 +685,25 @@ struct WaitFilters<'a> {
 
 impl WaitFilters<'_> {
     fn matches(&self, msg: &Message, channel_name: &str) -> bool {
+        if self
+            .agent
+            .is_some_and(|a| a.eq_ignore_ascii_case(&msg.agent))
+        {
+            return false;
+        }
+        // The filename, not a mention or the record's channel field,
+        // determines who participates in a DM.
+        if is_dm_channel(channel_name)
+            && !dm_agents(channel_name).is_some_and(|(a, b)| {
+                self.agent
+                    .is_some_and(|me| a.eq_ignore_ascii_case(me) || b.eq_ignore_ascii_case(me))
+            })
+        {
+            return false;
+        }
+        if !self.labels.is_empty() && !msg.has_any_label(self.labels) {
+            return false;
+        }
         if self.from.is_some_and(|from| msg.agent != from) {
             return false;
         }
@@ -711,15 +722,7 @@ impl WaitFilters<'_> {
         let is_in_channel =
             !self.channels.is_empty() && self.channels.iter().any(|c| c == channel_name);
 
-        if self.mentions && !self.channels.is_empty() {
-            is_mention || is_in_channel
-        } else if self.mentions {
-            is_mention
-        } else if !self.labels.is_empty() {
-            msg.has_any_label(self.labels)
-        } else {
-            true
-        }
+        (!self.mentions && self.channels.is_empty()) || is_mention || is_in_channel
     }
 }
 
@@ -811,6 +814,35 @@ mod tests {
             labels: &[],
             from: None,
             reply_to: None,
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn wait_filter_truth_table(bits in 0u16..1024) {
+            let enabled = |i:u32| bits & (1u16 << i) != 0;
+            let mut msg = test_message("peer", "ops", "@me-other");
+            if enabled(0) {msg.mentions = vec!["ME".into()];}
+            if enabled(1) {msg.labels.push("answer".into());}
+            let channels = ["ops".into()];
+            let labels = ["decline".into(), "answer".into()];
+            let mut f = filters();
+            f.mentions = enabled(2);
+            if enabled(3) { f.channels = &channels; }
+            if enabled(4) { f.labels = &labels; }
+            if enabled(5) { f.from = Some("other"); }
+            if enabled(6) { f.reply_to = Some(Ulid::new()); }
+            let channel = if enabled(7) {"ops"} else {"misc"};
+            if enabled(8) {msg.agent="me".into();}
+            if enabled(9) {msg.body="@me".into();}
+            let place = match (enabled(2),enabled(3)) {
+                (true,true)=>enabled(0)||enabled(7),
+                (true,false)=>enabled(0),
+                (false,true)=>enabled(7),
+                _=>true,
+            };
+            proptest::prop_assert_eq!(f.matches(&msg,channel),
+                place && (!enabled(4)||enabled(1)) && !enabled(5) && !enabled(6) && !enabled(8));
         }
     }
 

@@ -308,8 +308,10 @@ Exit codes:
 
 `--reply-to` narrows the other flags. `--mentions` and `-c` are places, so they
 combine with OR. `--reply-to` is one question, and `--from`, `-c`, and `-L`
-only remove candidate answers from it. With no `-c`, every channel is watched,
-so a reply in a DM counts. Your own reply does not acknowledge you. A reply
+only remove candidate answers from it. `--mentions` matches an exact stored
+name ignoring case. Repeated `-L` requires at least one listed label on either
+arm. Only DMs you participate in count; `-c @peer` includes plain DMs from
+that peer. Your own reply does not acknowledge you. A reply
 that landed before the wait started is still reported, so there is no race
 between `rite send` and `rite wait`. Use `--allow-missing-parent` only when the
 parent is still syncing in from another machine.

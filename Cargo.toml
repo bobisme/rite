@@ -4,7 +4,7 @@ default-members = [".", "crates/core", "crates/cli", "crates/tui", "crates/teleg
 resolver = "3"
 
 [workspace.package]
-version = "0.37.1"
+version = "0.38.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/bobisme/rite"
@@ -54,10 +54,10 @@ tempfile.workspace = true
 ulid.workspace = true
 
 [workspace.dependencies]
-rite-chat-core = { path = "crates/core", version = "=0.37.1" }
-rite-chat-cli = { path = "crates/cli", version = "=0.37.1", default-features = false }
-rite-chat-tui = { path = "crates/tui", version = "=0.37.1" }
-rite-chat-telegram = { path = "crates/telegram", version = "=0.37.1" }
+rite-chat-core = { path = "crates/core", version = "=0.38.0" }
+rite-chat-cli = { path = "crates/cli", version = "=0.38.0", default-features = false }
+rite-chat-tui = { path = "crates/tui", version = "=0.38.0" }
+rite-chat-telegram = { path = "crates/telegram", version = "=0.38.0" }
 anyhow = "1.0.100"
 chrono = { version = "0.4.43", features = ["serde"] }
 clap = { version = "4.5.54", features = ["derive", "env"] }

@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "rite-chat"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "chrono",
  "fs2",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "rite-chat-cli"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "rite-chat-core"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "rite-chat-telegram"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "rite-chat-tui"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "chrono",

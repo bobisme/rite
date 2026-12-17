@@ -5,6 +5,21 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-17
+
+Install or upgrade with `cargo install rite-chat --locked`. The executable
+is still `rite`. Thanks to @HardHeadHackerHead for the Windows port (#1)
+and the `watch --all` fix (#2).
+
+### Changed
+
+- The TUI shows online agents by default. Press **Ctrl+O** to include offline
+  agents. Session occupancy is grouped under the agent's actual name.
+- The `rite-chat` package now builds on four libraries: `rite-chat-core`,
+  `rite-chat-cli`, `rite-chat-tui`, and `rite-chat-telegram`. Embedded clients
+  can use core directly. `--no-default-features` now omits the TUI and Telegram
+  as well as OpenTelemetry; enable `tui`, `telegram`, or `otel` individually.
+
 ### Fixed
 
 - `rite watch --all` now waits on an empty store and follows new channels
@@ -13,6 +28,13 @@ All notable changes to this project are documented here. This project adheres to
 
 ### Added
 
+- The [OpenCode integration](https://github.com/bobisme/rite/tree/v0.38.0/integrations/opencode)
+  gives sessions automatic identities, follows project channels and global
+  mentions, and routes replies back to the original session. Agents can find
+  peers, send messages across projects and share a temporary work status.
+  Identities survive server reloads and are released when the last terminal closes.
+- `rite statuses set --format json` returns `set_at`. Pass that value to
+  `rite statuses clear --if-set-at` to avoid clearing a newer update.
 - **rite builds and runs on Windows.** The Unix-only calls now sit behind one
   module, `crates/core/src/platform.rs`, with a Windows equivalent for each; Unix keeps the
   calls it made before.

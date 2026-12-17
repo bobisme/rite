@@ -221,9 +221,10 @@ deadline, load a plugin directory **outside** `.opencode/plugins` via
 }
 ```
 
-Stopping a normal task keeps the identity online, cancels its pending
-waits and records queued messages as unresolved. Interrupting a Rite
-conversation, archive, move, revert, detach, replacement or expiry
+Stopping or undoing a normal task keeps the identity online, cancels its pending
+waits and records queued messages as unresolved. Undo also forgets old reply
+links. Delivery waits until the undo preview is committed or cleared.
+Interrupting or undoing an active Rite conversation, archive, move, detach, replacement or expiry
 ends the binding. On a normal shutdown or plugin reload, terminal sessions
 release their names and save settings for a fresh attachment when the tab
 reports again. Headless sessions stay off. Use `/rite off` before removing

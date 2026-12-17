@@ -439,7 +439,10 @@ class Conversation {
     if (!s.active && next < 0 && !due && !s.resume) return
     const session = await this.ctx.session.get({ sessionID: s.sessionID })
     if (session.time.archived || session.location.directory !== this.ctx.location.directory ||
-        session.revert || !await owns(s)) return this.stop()
+        !await owns(s)) return this.stop()
+    // An undo can stay staged while the user decides whether to commit it.
+    // Never inject a notice into that preview.
+    if (session.revert) return
     // Keep busy work in our own queue until the turn ends. Unlike an already
     // admitted OpenCode input this is cancellable on detach or interrupt.
     if ((session.time.busy ?? 0) > (session.time.idle ?? 0)) return
@@ -1008,8 +1011,10 @@ export default {
         // Stopping a normal prompt is not opting out of Rite. Drop stale
         // queued work on user cancellation, but retain the live identity.
         // A failed/interrupted Rite turn still needs explicit recovery.
-        const interrupted = type === "session.execution.interrupted"
-        if (type === "session.execution.failed" || (interrupted && !c.s.active && !c.s.resume)) {
+        const undo = type === "session.revert.staged"
+        const interrupted = type === "session.execution.interrupted" || undo
+        if (type === "session.execution.failed" || (interrupted && !c.s.active && !c.s.resume &&
+            !(undo && (c.s.paused || c.s.restartUntil)))) {
           await serial(async () => {
             await c.clearActivity()
             if (c.stopped || c.s.sleeping || c.s.paused) return
@@ -1027,6 +1032,8 @@ export default {
               c.s.unresolved.push(...c.s.queue.map(item => item.id))
               c.s.queue = []
               c.s.waits = {}
+              // Forget reply links but keep recent authors for broadcast filtering.
+              if (undo) c.s.posts = []
             } else {
               if (!c.s.active && !c.s.resume && !Object.keys(c.s.waits).length) return
               c.s.paused = "OpenCode turn failed. Inspect the session before rebinding."
@@ -1053,7 +1060,7 @@ export default {
           if (!s.restartUntil && s.tuiSeen && Date.now() - s.tuiSeen >= 60_000) {
             const session = await ctx.session.get({ sessionID: id })
             if ((session.time.busy ?? 0) > (session.time.idle ?? 0)) return
-            if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory)
+            if (session.time.archived || session.location.directory !== ctx.location.directory)
               return c.stop()
             return c.sleep()
           }

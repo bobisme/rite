@@ -309,6 +309,14 @@ async function deterministic() {
   const cold = JSON.stringify(await context(sam))
   const first = await status(sam)
   assert(cold.includes(`${first.agent}:${first.agent}:${first.agent}`), "cold first prompt lacked identity")
+  const messageID = (await context(sam)).find(m => m.type === "user")!.id
+  await host.sessions.revert.stage({ sessionID: sam, messageID, files: false })
+  await host.sessions.revert.commit({ sessionID: sam })
+  await host.sessions.prompt({ sessionID: sam, text: "Check identity" })
+  await wait(sam)
+  assert(JSON.stringify(await context(sam)).includes(`${first.agent}:${first.agent}:${first.agent}`),
+    "undo lost the shell identity")
+  assert.equal((await status(sam)).agent, first.agent)
   const project = dir.split("/").at(-1)!.toLowerCase()
   assert.deepEqual(first.channels, [project])
   assert.match(first.agent, new RegExp(`^${project}-[a-z0-9]{3}$`))

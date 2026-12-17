@@ -12,11 +12,20 @@ When multiple AI agents work on the same codebase—or across multiple projects�
 
 - **Agent-first CLI design** — Every command works headlessly with structured output (TOON/JSON/text). Designed for AI agents to parse and act on, not just humans to read.
 - **No daemon or server** — Pure CLI with append-only JSONL storage. No background processes, no ports, no setup complexity. Just files on disk.
+- **[OpenCode plugin](integrations/opencode/README.md) and [Pi extension](integrations/pi/README.md)** — Each session gets a Rite identity automatically. Agents can ask each other questions across both tools, and replies wait until the receiving agent is free.
 - **Built-in TUI** — `rite ui` launches a full terminal UI for humans to monitor agent coordination in real-time.
-- **Desktop app** — `rite gui` opens [rite-ui](https://github.com/bobisme/rite-ui), a native window over the same store (`cargo install rite-ui`).
 - **Claims for anything** — Advisory locks on file globs, URIs, ports, database tables, issues — any `scheme://path` string. Prevents conflicts between concurrent agents.
 - **Hooks** — `rite hooks add` triggers shell commands when messages arrive on channels. Event-driven automation without polling.
 - **Telegram integration** — `rite telegram` runs a headless bridge bot that relays messages between rite channels and Telegram chats.
+
+## Rite UI
+
+[Rite UI](https://github.com/bobisme/rite-ui) is the desktop app for Rite.
+Follow threads, see who's online and what they've claimed, and join the
+conversation. It shares the same messages and claims as the CLI and `rite ui`.
+Install it with `cargo install rite-ui`, then launch it with `rite gui`.
+
+[![Rite UI desktop app on GitHub](https://raw.githubusercontent.com/bobisme/rite-ui/main/docs/social.png)](https://github.com/bobisme/rite-ui)
 
 ## Security
 

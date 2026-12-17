@@ -1,7 +1,7 @@
 // Run from an empty scratch HOME as documented in README.md. This exercises
 // the actual server plugin, OpenCode session store and Rite binary.
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync } from "node:fs"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { OpenCode } from "@opencode/sdk"
 
@@ -177,7 +177,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 125) return new Response("Too many steps", { status: 400 })
+  if (++steps > 140) return new Response("Too many steps", { status: 400 })
   let result
   if (!local && (last.content?.includes("fail this turn") ||
       (last.role === "tool" && messages.at(-2)?.tool_calls?.[0]?.function.arguments.includes("Proceed?")))) {
@@ -256,7 +256,7 @@ const open = () => OpenCode.create({
   database: { path: `${scratch}/host.sqlite` }, fetch: provider,
   models: { snapshot: false, fetch: false }, config: { project: false, claude: false },
   plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => {
-    heartbeat = ctx.rpc(presence).heartbeat
+    if (ctx.location.directory === dir) heartbeat = ctx.rpc(presence).heartbeat
     const storage = { ...ctx.storage, set: (key: string, value: any) => {
       if (value.restartUntil && legacy.delete(value.sessionID)) {
         // Simulate the binding written by the pre-heartbeat plugin.
@@ -591,6 +591,63 @@ async function deterministic() {
 
   await lifetime(other, b)
   await notifications()
+  await terminalReload()
+}
+
+async function terminalReload() {
+  const id = await create("terminal reload")
+  const off = await create("explicit opt-out")
+  const optedOut = (await status(off)).agent
+  await heartbeat({ sessionID: off })
+  await command(off, "off")
+  await command(id, "off")
+  await command(id, "on reload-test -c remote")
+  await heartbeat({ sessionID: id })
+  const held = (name: string) => rite("bob", "sessions", "list", "--name", name).sessions[0]?.attachment_id
+  const old = held("reload-test")
+  assert(old)
+  const stale = await create("replaced during shutdown")
+  const retiring = (await status(stale)).agent
+  await heartbeat({ sessionID: stale })
+  // Interpose only the old attachment's detach, after the ownership read.
+  const prior = process.env.PATH!
+  const binary = Bun.which("rite")!
+  const wrapper = `${scratch}/bin/rite`
+  await Bun.write(wrapper, `#!/bin/sh
+if [ "$5 $6 $7 $8" = "sessions detach --attachment ${held(retiring)}" ]; then
+  "$REAL_RITE" --agent ${retiring} sessions attach --harness opencode --kind stream --session ses_new --replace "$8" >/dev/null || exit 1
+fi
+exec "$REAL_RITE" "$@"
+`)
+  chmodSync(wrapper, 0o700)
+  process.env.REAL_RITE = binary
+  process.env.PATH = `${scratch}/bin:${prior}`
+  try {
+    await restart()
+  } finally {
+    process.env.PATH = prior
+    delete process.env.REAL_RITE
+  }
+  await Bun.sleep(1500)
+  assert.equal(rite(retiring, "sessions", "list").sessions[0]?.session, "ses_new")
+  await heartbeat({ sessionID: stale })
+  rite(retiring, "sessions", "detach", "--session", "ses_new")
+  await heartbeat({ sessionID: stale })
+  assert(!held(retiring), "superseded binding must never reclaim the successor's identity")
+  assert(!held("reload-test"), "server startup alone must not reclaim a terminal binding")
+  send("bob", "@reload-test delivery probe while unloaded")
+  await heartbeat({ sessionID: off })
+  assert(!held(optedOut))
+  await heartbeat({ sessionID: id })
+  assert(held("reload-test") && held("reload-test") !== old)
+  assert((await status(id)).channels.includes("remote"))
+  await host.sessions.prompt({ sessionID: id, text: "Notify project" })
+  await wait(id)
+  const sent = rite("bob", "history", "ward-next").messages.at(-1)
+  assert.equal(sent.agent, "reload-test")
+  assert.equal((await notices(id)).length, 0)
+  await command(id, "off")
+  log("terminal heartbeat reclaimed identity and rite_send after clean server reload; explicit off stayed off")
 }
 
 async function notifications() {

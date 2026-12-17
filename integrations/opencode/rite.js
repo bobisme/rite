@@ -536,6 +536,26 @@ class Conversation {
     }
   }
 
+  // A fresh tab heartbeat can reclaim the name, never old conversation
+  // authority. An explicit stop, replacement or uncertain turn stays off.
+  async sleep() {
+    const s = this.s
+    if (!s.tuiSeen || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
+      return this.stop()
+    await this.release(false)
+    const result = await rite(s, "sessions", "detach", "--attachment", s.attachment)
+    // A replacement can win after owns(). A stale detach exits zero too;
+    // only our conditional retirement and claim release authorize a return.
+    if (result.detached !== s.attachment || !result.released_claim) {
+      this.stopped = true
+      return this.ctx.storage.remove(this.key)
+    }
+    const { sessionID, root, agent, store, attachment, task, tuiSeen } = s
+    this.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true,
+      channels: watched(s).map(channel => ({ channel })) }
+    await this.ctx.storage.set(this.key, this.s)
+  }
+
   async restart() {
     const s = this.s
     const session = await this.ctx.session.get({ sessionID: s.sessionID })
@@ -951,17 +971,9 @@ export default {
           if (!s.restartUntil && s.tuiSeen && Date.now() - s.tuiSeen >= 60_000) {
             const session = await ctx.session.get({ sessionID: id })
             if ((session.time.busy ?? 0) > (session.time.idle ?? 0)) return
-            if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory ||
-                !await owns(s) || s.paused || s.active || s.resume) return c.stop()
-            await c.release(false)
-            await rite(s, "sessions", "detach", "--attachment", s.attachment)
-            // Retain only the settings for a fresh attachment, not queues
-            // or permission to resume tasks from a previous conversation.
-            const { sessionID, root, agent, store, attachment, task, tuiSeen } = s
-            c.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true,
-              channels: watched(s).map(channel => ({ channel })) }
-            await ctx.storage.set(c.key, c.s)
-            return
+            if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory)
+              return c.stop()
+            return c.sleep()
           }
           return c.tick()
         }).catch(report)
@@ -972,14 +984,20 @@ export default {
     return async () => {
       cancel.abort()
       clearTimeout(timer)
-      for (const c of bindings.values()) c.stopped = true
-      await tail
-      // OpenCode calls the same cleanup for plugin removal and graceful
-      // shutdown. Default to removal. A crash skips cleanup and recovers
-      // from storage; a planned restart needs the explicit handoff above.
+      const live = new Set()
       for (const c of bindings.values()) {
-        if (c.s.sleeping || (c.handoff && c.s.restartUntil > Date.now())) continue
-        await c.stop().catch(report)
+        if (!c.stopped && !c.s.sleeping) live.add(c)
+        c.stopped = true
+      }
+      await tail
+      // Plugin reload and graceful shutdown share this callback. Release
+      // occupancy now; only a returning TUI can activate sleeping settings.
+      for (const c of bindings.values()) {
+        if (!live.has(c) || c.s.sleeping || (c.handoff && c.s.restartUntil > Date.now())) continue
+        await c.sleep().catch(async error => {
+          report(error)
+          await c.stop().catch(report)
+        })
       }
     }
   },

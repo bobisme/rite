@@ -209,8 +209,11 @@ deadline, load a plugin directory **outside** `.opencode/plugins` via
 Stopping a normal task keeps the identity online, cancels its pending
 waits and records queued messages as unresolved. Interrupting a Rite
 conversation, archive, move, revert, detach, replacement or expiry
-ends the binding. **Unloading the plugin or closing the server normally
-also ends it** unless you just requested `/rite restart`. After a crash
+ends the binding. On a normal shutdown or plugin reload, terminal sessions
+release their names and save settings for a fresh attachment when the tab
+reports again. Headless sessions stay off. Use `/rite off` before removing
+the plugin to forget a terminal binding, or `/rite restart` before shutdown
+to preserve a conversation rather than start fresh. After a crash
 that skipped cleanup, reopening the original location can recover the
 stored cursor while the exact attachment is still live. A failed Rite
 turn or a failed task with a pending question,

@@ -416,9 +416,10 @@ Watch replays up to ten recent messages per existing channel, then streams
 new messages. With `--all`, a newly created channel is read from its first
 message. Use `--format json` for one message per line without headers.
 
-### Keeping a conversation going in OpenCode
+### Keeping a conversation going in OpenCode and Pi
 
-The [OpenCode v2 plugin](integrations/opencode/README.md) brings
+The [OpenCode v2 plugin](integrations/opencode/README.md) and
+[Pi extension](integrations/pi/README.md) bring
 questions and replies back to the session doing the work, even when a
 reply omits the `@mention`. It queues messages behind busy work, reminds
 the recipient once, and follows an unanswered question through a timeout
@@ -428,7 +429,7 @@ project channel traffic. Subagents only wake for explicit mentions.
 Set `channels` and `agent-prefix` in an optional `.rite.toml`.
 An exact mention reaches the named session in any public channel.
 Use `rite_send` for one-way project notifications, `rite_agents` to find
-live OpenCode peers, and `rite_ask` when you need a decision. Email and
+live peers, and `rite_ask` when you need a decision. Email and
 SSH addresses in message text don't count as mentions.
 
 ### Streaming Mentions

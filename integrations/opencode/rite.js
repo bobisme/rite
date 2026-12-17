@@ -2,7 +2,7 @@
 import { presence } from "./rpc.js"
 import { execFile } from "node:child_process"
 import { createHash, randomInt } from "node:crypto"
-import { lstat, mkdir, readdir, rename, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
@@ -83,7 +83,8 @@ const generate = prefix => `${prefix}-${randomInt(36 ** 3).toString(36).padStart
 async function rite(state, ...args) {
   try {
     const { stdout, stderr } = await run("rite", ["--agent", state.agent, "--format", "json", ...args], {
-      cwd: homedir(), env: { ...process.env, RITE_AGENT: state.agent, RITE_DATA_DIR: state.store },
+      cwd: homedir(), env: { ...process.env, RITE_AGENT: state.agent, RITE_DATA_DIR: state.store,
+        ...(state.harness === "pi" && { RITE_HOST_PID: String(process.pid) }) },
       timeout: 15000, maxBuffer: 8 * 1024 * 1024,
     })
     if (args[0] === "sessions" && args[1] === "list" && stderr.trim()) throw new Error()
@@ -104,7 +105,7 @@ async function rite(state, ...args) {
 async function owns(state) {
   const { sessions } = await rite(state, "sessions", "list", "--name", state.agent)
   return sessions.some(s => s.agent === state.agent && s.session === state.sessionID &&
-    s.attachment_id === state.attachment && s.harness === "opencode" && s.kind === "stream" &&
+    s.attachment_id === state.attachment && s.harness === (state.harness ?? "opencode") && s.kind === "stream" &&
     s.state === "attached" && s.occupancy === "held")
 }
 
@@ -136,12 +137,24 @@ async function discover(s, initial = false) {
 
 const watched = s => s.channels.filter(c => !c.mentionsOnly).map(c => c.channel)
 
+// Local routing hints never establish liveness. Key by attachment so a
+// stale close can't remove another process's route for the same name.
+const routes = store => join(store, "local", "agent-routes")
+const routeFile = (store, attachment) => join(routes(store), digest(attachment) + ".json")
+async function advertise(s, online) {
+  const path = routeFile(s.store, s.attachment)
+  if (!online) return unlink(path).catch(() => {})
+  await mkdir(routes(s.store), { recursive: true, mode: 0o700 })
+  const route = { project: s.project, channels: watched(s), mentionsOnly: s.child }
+  await writeFile(path, JSON.stringify(route), { flag: "wx", mode: 0o600 })
+}
+
 // Only report public routing metadata, never private tasks or session IDs.
 async function agents(ctx, state, { channel, project }) {
   if ([channel, project].some(v => v !== undefined && !valid(v))) throw new Error("Use a project or channel name without #")
   const { sessions } = await rite(state, "sessions", "list", "--all")
   const live = new Map(sessions.filter(s => s.occupancy === "held" && s.state === "attached" &&
-    s.harness === "opencode" && s.kind === "stream").map(s => [s.attachment_id, s]))
+    ["opencode", "pi"].includes(s.harness) && s.kind === "stream").map(s => [s.attachment_id, s]))
   const result = []
   let after
   do {
@@ -156,6 +169,19 @@ async function agents(ctx, state, { channel, project }) {
     }
     after = page.next
   } while (after)
+  // Each Pi process has its own private binding store.
+  for (const s of live.values()) {
+    if (s.agent === state.agent || !actor(s.agent) || (s.harness !== "pi" && state.harness !== "pi")) continue
+    try {
+      const route = JSON.parse(await readFile(routeFile(state.store, s.attachment_id), "utf8"))
+      if (!valid(route.project) || !Array.isArray(route.channels) || !route.channels.every(valid)) continue
+      if ((project && route.project !== project) || (channel && !route.channels.includes(channel))) continue
+      result.push({ agent: s.agent, project: route.project, channels: route.channels, mentionsOnly: !!route.mentionsOnly })
+    } catch {
+      // Older plugins only support discovery by exact name.
+      if (!project && !channel) result.push({ agent: s.agent, harness: s.harness, mentionsOnly: true })
+    }
+  }
   return { content: JSON.stringify({ agents: result }) }
 }
 
@@ -552,6 +578,7 @@ class Conversation {
 
   async stop() {
     this.stopped = true
+    await advertise(this.s, false)
     await this.clearActivity()
     try {
       await this.release(false)
@@ -568,6 +595,7 @@ class Conversation {
     await this.clearActivity()
     if (!s.tuiSeen || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
       return this.stop()
+    await advertise(s, false)
     await this.release(false)
     const result = await rite(s, "sessions", "detach", "--attachment", s.attachment)
     // A replacement can win after owns(). A stale detach exits zero too;
@@ -664,9 +692,9 @@ class Conversation {
   }
 }
 
-export default {
-  id: "rite",
-  async setup(ctx) {
+export default { id: "rite", setup: ctx => setupRite(ctx) }
+
+export async function setupRite(ctx, pi = false) {
     const store = process.env.RITE_DATA_DIR || (process.platform === "win32"
       ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "rite", "data")
       : join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "rite"))
@@ -766,7 +794,8 @@ export default {
         ? { agent: returning.agent, channels: watched(returning), task: returning.task }
         : await options(ctx.location, args)
       const cursors = []
-      const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors }
+      const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors,
+        harness: pi ? "pi" : "opencode" }
       base.project = projectName(ctx.location)
       base.root = await rootOf(session)
       if (returning && returning.root !== base.root) throw new Error("Rite session root changed")
@@ -782,7 +811,7 @@ export default {
       let result
       for (let attempt = 0; ; attempt++) {
         try {
-          result = await rite(base, "sessions", "attach", "--harness", "opencode", "--kind", "stream", "--session", sessionID)
+          result = await rite(base, "sessions", "attach", "--harness", base.harness, "--kind", "stream", "--session", sessionID)
           break
         } catch (error) {
           // Retry only a confirmed collision, never an uncertain attach.
@@ -800,6 +829,7 @@ export default {
         posts: [], queue: [], waits: {}, active: null, unresolved: [], turns: {}, total: 0, paused: null })
       try {
         await current(sessionID).save()
+        await advertise(current(sessionID).s, true).catch(report)
       } catch (error) {
         await current(sessionID).stop()
         throw error
@@ -807,7 +837,7 @@ export default {
     }
     // Only previously attached sessions can opt into client lifetime. A
     // heartbeat never starts a new binding or overrides an explicit stop.
-    await ctx.rpc.register(presence, {
+    if (!pi) await ctx.rpc.register(presence, {
       heartbeat: ({ sessionID }) => serial(async () => {
         if (cancel.signal.aborted) return false
         const root = await liveSession(sessionID).catch(() => null)
@@ -841,8 +871,8 @@ export default {
       if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
-    await ctx.session.hook("prompt", ({ sessionID }) => serial(() => start(sessionID)).catch(report))
-    await ctx.command.transform(editor => editor.add({
+    if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(() => start(sessionID)).catch(report))
+    if (!pi) await ctx.command.transform(editor => editor.add({
       name: "rite", description: usage, execute: input => serial(async () => {
         await start(input.sessionID, ["", "status"].includes(input.prompt.text.trim()))
         return command(input)
@@ -850,13 +880,13 @@ export default {
     }))
     // shell.create.before has no session ID in OpenCode 2.5.1. Use the
     // session-scoped tool hook, never process.env shared by sibling sessions.
-    await ctx.tool.hook("execute.before", async ({ tool, sessionID, input }) => {
+    if (!pi) await ctx.tool.hook("execute.before", async ({ tool, sessionID, input }) => {
       if (tool !== "shell" || typeof input?.command !== "string") return
       const c = current(sessionID)
       if (!c || !actor(c.s.agent) || !await owns(c.s).catch(() => false) || c.stopped) return
       input.command = `export AGENT=${c.s.agent} RITE_AGENT=${c.s.agent}\n${input.command}`
     })
-    await ctx.tool.transform(editor => {
+    function registerTools(editor) {
       editor.add({
         name: "rite_status", options: { codemode: false },
         description: "Set your own public Rite status when starting substantial work. Update on activity changes or blockers. Clear when done. Skip trivial tasks and keep private details out.",
@@ -885,7 +915,7 @@ export default {
             throw new Error("Use action clear without message or minutes")
           }
           const binding = c.s
-          await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
+          if (!pi) await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
             action: "rite_status", resources: [binding.agent] })
           return serial(async () => {
             if (current(sessionID) !== c || c.s !== binding || !c.canSetStatus || binding.paused ||
@@ -902,7 +932,7 @@ export default {
       })
       editor.add({
         name: "rite_agents", options: { codemode: false },
-        description: "List other live OpenCode agents by optional project or public channel. mentionsOnly agents need an exact peer name.",
+        description: "List live Rite agents. Project/channel filters apply to this host. mentionsOnly agents need an exact peer name.",
         input: { type: "object", additionalProperties: false, properties: {
           project: { type: "string" }, channel: { type: "string" },
         } },
@@ -928,15 +958,15 @@ export default {
             : kind === "rite_send" ? input.channel : input.channel ?? c.s.channels[0].channel
           if (!valid(channel)) throw new Error("Specify a public Rite channel without #")
           if (kind === "rite_ask" && !watched(c.s).includes(channel)) throw new Error("Not a watched Rite channel")
-          if (kind !== "rite_handle" || ["reply", "clarify"].includes(input.action)) {
+          if (!pi && (kind !== "rite_handle" || ["reply", "clarify"].includes(input.action))) {
             await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
               action: "rite_send", resources: [channel] })
           }
           return serial(() => c.tool(input, kind, signal, channel))
         },
       })
-    })
-    await ctx.session.hook("context", event => serial(async () => {
+    }
+    const prepare = event => serial(async () => {
       const c = current(event.sessionID)
       const handle = event.tools.rite_handle
       const ask = event.tools.rite_ask
@@ -993,8 +1023,12 @@ export default {
         event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_send for notifications to a project channel without guessing a peer. Use rite_agents to find exact names and rite_ask for questions. ` +
           `Replies wake this session; continue independent work instead of polling. ${s.task}` })
       }
-    }).catch(report))
-    await ctx.session.hook("experimental.idle", ({ sessionID }) => serial(() => current(sessionID)?.idle()).catch(report))
+    })
+    if (!pi) {
+      await ctx.tool.transform(registerTools)
+      await ctx.session.hook("context", event => prepare(event).catch(report))
+      await ctx.session.hook("experimental.idle", ({ sessionID }) => serial(() => current(sessionID)?.idle()).catch(report))
+    }
 
     async function events() {
       const types = ["session.created", "session.execution.interrupted", "session.execution.failed", "session.inbox.cancelled",
@@ -1046,7 +1080,7 @@ export default {
         await serial(() => bindings.get(data.sessionID) === c && c.stop()).catch(report)
       }
     }
-    events().catch(error => { if (!cancel.signal.aborted) report(error) })
+    if (!pi) events().catch(error => { if (!cancel.signal.aborted) report(error) })
     let timer
     async function pump() {
       for (const [id, seen] of recentTabs) if (Date.now() - seen >= 60_000) recentTabs.delete(id)
@@ -1069,8 +1103,8 @@ export default {
       }
       if (!cancel.signal.aborted) timer = setTimeout(pump, 1000)
     }
-    timer = setTimeout(pump, 1000)
-    return async () => {
+    if (!pi) timer = setTimeout(pump, 1000)
+    async function close() {
       cancel.abort()
       clearTimeout(timer)
       const live = new Set()
@@ -1089,5 +1123,6 @@ export default {
         })
       }
     }
-  },
+    if (!pi) return close
+    return { close, start, command, current, serial, prepare, registerTools, owns }
 }

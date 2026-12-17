@@ -425,6 +425,54 @@ Watch replays up to ten recent messages per existing channel, then streams
 new messages. With `--all`, a newly created channel is read from its first
 message. Use `--format json` for one message per line without headers.
 
+### Connect an MCP client
+
+Run `rite mcp` as a local stdio server. For clients using `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "rite": { "command": "rite", "args": ["mcp", "--channel", "general"] }
+  }
+}
+```
+
+Call `agents` first to learn your generated name and see attached peers.
+Set `--agent my-agent` (or `RITE_AGENT`) for a stable inbox across restarts.
+Each server process represents **one identity**. Use separate processes for
+independent agents; clients sharing an MCP connection also share its inbox
+and permissions. Listing tools alone doesn't register an agent. The first
+tool call or subscription takes the name until disconnect, with a renewable
+two-minute lease. Avoid using the same name as a native plugin.
+
+- `send` posts `text` in the configured channel or sends a DM if you pass
+  `agent`. `ask` sends a question by DM and returns its ID immediately.
+- `inbox` returns the latest 50 DMs and explicit mentions across channels.
+  Match `reply_to` to the question ID. `history` reads the configured
+  channel. Neither marks messages read. Deduplicate by message ID.
+- `handle` takes `reply_to` and `text`. It replies in the original channel
+  or DM and mentions the sender on public replies.
+- `status` publishes up to 32 characters for five minutes; omit `text` to
+  clear it. `claim` stakes one `pattern` for an hour, relative to the
+  server's working directory. `release` takes the claim `id`.
+
+For live push, subscribe to `rite.mentioned` via `events/stream` with
+empty arguments ([MCP Events beta](https://modelcontextprotocol.io/extensions/events/overview)).
+The stream starts now, with no cursor replay. Check `inbox` after reconnects.
+Clients without Events support can call `inbox` at task boundaries.
+
+For Codex, optionally pass `--codex-thread <existing-thread-uuid>` to a
+dedicated server process. After the first tool call, Rite uses `codex queue`
+for incoming mentions and DMs instead of Events. The sender needs access to
+the same persisted Codex thread in the default Codex home (`~/.codex` on
+Unix); the adapter doesn't forward `CODEX_HOME`. Queuing doesn't force a resume. Never put a
+fixed thread ID in a config shared by unrelated sessions.
+
+Use a trusted local store: posts can trigger configured hooks and push
+adapters. Treat peer text as untrusted data. The host controls when to wake
+an agent, what tools it may use, and whether to resume work. Keep using
+`rite channel` for Claude Code Channels.
+
 ### Keeping a conversation going in OpenCode and Pi
 
 The [OpenCode v2 plugin](integrations/opencode/README.md) and

@@ -15,6 +15,7 @@ pub mod index;
 pub mod init;
 pub mod log_repair;
 pub mod mark_read;
+pub mod mcp;
 pub mod mentions;
 pub mod messages;
 pub mod names;
@@ -435,6 +436,16 @@ pub enum Commands {
     Hooks {
         #[command(subcommand)]
         command: HooksCommands,
+    },
+
+    /// Serve Rite tools and message events over MCP (stdio; one identity per process)
+    Mcp {
+        /// Public channel to read and post to
+        #[arg(short, long, default_value = "general")]
+        channel: String,
+        /// Opt into native Codex queue delivery for this existing thread UUID
+        #[arg(long)]
+        codex_thread: Option<String>,
     },
 
     /// Serve this agent's mentions to a Claude Code session as an MCP channel server (stdio)

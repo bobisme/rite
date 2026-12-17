@@ -114,7 +114,10 @@ fn tty_format() -> OutputFormat {
 fn is_stream(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Mentions { .. } | Commands::History { follow: true, .. } | Commands::Watch { .. }
+        Commands::Mcp { .. }
+            | Commands::Mentions { .. }
+            | Commands::History { follow: true, .. }
+            | Commands::Watch { .. }
     )
 }
 
@@ -168,6 +171,13 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
     // The clock and paths every Env-aware command decides against, built
     // once. See rite::env.
     let env = &env::Env::from_process();
+    if let Commands::Mcp {
+        channel,
+        codex_thread,
+    } = cli.command
+    {
+        return cli::mcp::run(env, cli.agent, channel, codex_thread);
+    }
 
     // Ensure data directory exists for most commands
     // (init creates it explicitly; generate-name, doctor, and tldr don't require it)
@@ -602,6 +612,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
             }
         }
 
+        Commands::Mcp { .. } => unreachable!("handled before the CLI identity fallback"),
         Commands::Channel {
             labels,
             renew,

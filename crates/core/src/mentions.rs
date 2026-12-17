@@ -351,6 +351,50 @@ impl Cursors {
     }
 }
 
+/// Nonblocking mention feed for hosts multiplexing a command transport.
+/// Arm before seeding. Idle checks never need to hash the channel logs.
+pub struct MentionFeed {
+    cursors: Cursors,
+    filter: MentionFilter,
+    path: std::path::PathBuf,
+    _watch: notify::RecommendedWatcher,
+    rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+}
+
+impl MentionFeed {
+    pub fn open(env: &Env, agent: &str) -> Result<Self> {
+        let path = env.paths.channels_dir();
+        let (watch, rx) = watch_directory(&path)?;
+        Ok(Self {
+            cursors: Cursors::seeded_at_now(&path)?,
+            filter: MentionFilter::new(agent, true, vec![]),
+            path,
+            _watch: watch,
+            rx,
+        })
+    }
+
+    pub fn drain(&mut self) -> Result<Vec<(String, Message)>> {
+        let mut changed = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => {
+                    let event = event?;
+                    changed |= event.need_rescan() || !event.kind.is_access();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !changed {
+            return Ok(vec![]);
+        }
+        let mut messages = self.cursors.catch_up(&self.path)?;
+        messages.retain(|(c, m)| self.filter.classify(m, c).is_some());
+        Ok(messages)
+    }
+}
+
 /// Stream mentions and DMs with a readiness callback, invoked once the directory
 /// watcher is registered and the cursors are seeded: from that point on,
 /// every new message is guaranteed to be seen. A consumer that must not

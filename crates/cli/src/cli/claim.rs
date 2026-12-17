@@ -151,7 +151,7 @@ fn expand_pattern(pattern: &str) -> String {
 /// Expand a pattern and refuse one that does not parse. A stored invalid
 /// pattern would overlap everything in its namespace (see
 /// `claim_pattern`), so it is rejected here rather than written.
-fn expand_valid_pattern(pattern: &str) -> Result<String> {
+pub(super) fn expand_valid_pattern(pattern: &str) -> Result<String> {
     let expanded = expand_pattern(pattern);
     claim_pattern::validate(&expanded)
         .with_context(|| format!("Invalid claim pattern {expanded:?}"))?;

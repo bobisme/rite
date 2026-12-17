@@ -69,7 +69,23 @@ function scripted(text: string, tools: any[]) {
     return { tool: "rite_ask", args: { peer: "lee", channel: "other", text: "Which build?" } }
   }
   if (!handle) return { text: "Finished" }
-  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask", "rite_send", "rite_agents", "rite_status"].includes(t.function.name)))
+  const ask = tools.find(t => t.function.name === "rite_ask")
+  assert(!tools.some(t => ["shell", "write", "edit", "rite_send", "rite_agents", "rite_status"].includes(t.function.name)))
+  if (text.includes("introduce yourselves") && text.includes("Incoming from bob:")) {
+    const [me, other] = text.match(/@[\w-]+/g)!.slice(0, 2).map(n => n.slice(1))
+    const first = text.includes(`you are ${me},`)
+    assert.deepEqual(ask.function.parameters.properties.peer.enum, [first ? other : me])
+    assert.deepEqual(ask.function.parameters.properties.channel.enum, ["elsewhere"])
+    return { tool: "rite_handle", args: first ? { action: "reply", text: `Hello @${other}, what are you building?` }
+      : { action: "note", text: "Waiting for greeting" } }
+  }
+  if (text.includes("what are you building?") && !text.includes("Incoming from bob:")) {
+    assert(!ask)
+    assert(!handle.function.parameters.properties.action.enum.includes("resume"))
+    return { tool: "rite_handle", args: text.includes("Building Rite") ? { action: "note", text: "Received" }
+      : { action: "reply", text: "Building Rite" } }
+  }
+  if (!text.includes("delivery probe")) assert(!ask)
   if (text.includes("Pod up: pod-42@ssh.example.org")) {
     calls.push("notified")
     return { tool: "rite_handle", args: { action: "note", text: "Received" } }
@@ -571,6 +587,14 @@ async function deterministic() {
   assert.equal((await notices(lead)).length, 1, "busy lead must skip held and completed messages")
   assert(!free(channel, taken.id), "did not release another responder's claim")
   assert((await status(lead)).contested.includes(taken.id))
+  const intro = rite("bob", "send", "elsewhere", `@${a} @${b} introduce yourselves`)
+  const conversation = () => rite("bob", "history", "elsewhere").messages
+  await eventually(() => conversation().some((p: Post) => p.body === "Building Rite"))
+  const greeting = conversation().find((p: Post) => p.reply_to === intro.id)
+  assert.equal(greeting.agent, a)
+  assert.equal(greeting.body, `Hello @${b}, what are you building?`)
+  assert.equal(conversation().find((p: Post) => p.reply_to === greeting.id).agent, b)
+  assert.deepEqual((await status(lead)).waiting, [])
   await command(lead, "off")
   rite("outside", "claims", "release", claimed)
   log("one lead per broadcast, global explicit mentions including child and multi-target, claims held then released")

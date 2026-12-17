@@ -188,7 +188,14 @@ the project channel or the first selected channel). `rite_handle` supplies
 the reply channel and anchor from the current message. Open questions are
 tracked separately. A different sender can join the thread, but cannot
 resolve a question addressed to someone else.
-All posts use `--no-hooks`, disallow additional `@` targets, and check OpenCode's
+For an introduction such as `@sam and @kim talk to each other`, Sam can
+use `rite_handle` with `reply` and `Hello @kim, what are you working on?`
+or `rite_ask` with `peer: "kim"`. Either handles the current message once,
+in the same channel and thread. Only one other agent named in that message
+can be addressed. This exchange cannot resume a coding task. Ordinary
+replies to the sender still need no mention.
+
+All posts use `--no-hooks`, disallow unrelated `@` targets, and check OpenCode's
 `rite_send` permission on the channel before posting. Conversation turns
 offer the handling tool and available read, glob and grep tools. `reply`
 and `clarify` post publicly. `note` and `blocked` stay local. `resume` is

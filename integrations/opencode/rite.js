@@ -208,13 +208,16 @@ async function observe(state, cursor, post, timeout) {
     }
   }
   targets.delete(state.agent)
-  const peer = !own ? post.agent : direct ? parent.peer : targets.size === 1 ? [...targets][0] : null
+  const peer = !own ? post.agent : targets.size === 1 ? [...targets][0] : direct ? parent.peer : null
   // A third agent may join the conversation, but it cannot speak for the
   // addressee of a question or inherit that pair's decision context.
   const linked = direct && parent.peer === peer
+  // A question prompted by an introduction isn't an authorized task ask.
+  // Keep this branch conversational even if its first question is ours.
+  const conversation = linked ? parent.conversation : own && !!direct && targets.size === 1
   const root = linked ? parent.root : post.id
   const route = { id: post.id, root, channel, peer }
-  const entry = { ...route, own, body: clip(post.body), parent: linked ? parent.id : null,
+  const entry = { ...route, own, conversation, body: clip(post.body), parent: linked ? parent.id : null,
     question: isQuestion(post), ack: labels(post).includes("ack"), answer: labels(post).includes("answer") }
   state.posts.push(entry)
   const wait = state.waits[root]
@@ -228,7 +231,7 @@ async function observe(state, cursor, post, timeout) {
         state.active = null
     }
     const due = (Date.parse(post.ts) || Date.now()) + timeout
-    if (peer && entry.question) {
+    if (peer && entry.question && !conversation) {
       state.waits[root] = { ...route, question: wait?.question ?? entry.body, due, notified: false }
     } else if (direct && wait) {
       // Answering the peer's clarification does not answer our original ask.
@@ -239,7 +242,10 @@ async function observe(state, cursor, post, timeout) {
     }
   } else {
     if (!entry.ack && state.active?.timeout && state.active.root === root) state.active = null
-    state.queue.push({ ...route, timeout: false, broadcast, multiple: mentioned && targets.size > 0 })
+    const multiple = mentioned && targets.size > 0
+    // Compute from the complete message, never a possibly truncated name.
+    const peers = multiple && !entry.ack ? [...audience(entry.body)].filter(t => t !== peer && targets.has(t)) : []
+    state.queue.push({ ...route, timeout: false, broadcast, multiple, peers })
   }
 }
 
@@ -292,6 +298,9 @@ function instructions(s) {
     if (parent) context.push(`${parent.own ? "Your" : "Earlier"} message: ${JSON.stringify(parent.body)}`)
     if (wait) context.push(`Your open question: ${JSON.stringify(wait.question)}`)
     context.push(`Incoming from ${peer}: ${JSON.stringify(post.body)}`)
+    if (item.peers?.length) context.push(
+      `If asked to talk to another participant, use rite_handle reply with one explicit @name in the text, ` +
+      `or rite_ask with that peer in this thread. Allowed peers: ${item.peers.join(", ")}. Otherwise reply without mentions.`)
     if (post.ack) {
       context.push("Acknowledgment only. Use rite_handle note. Keep any question open.")
     } else if (item.broadcast) {
@@ -657,7 +666,10 @@ class Conversation {
           : "Recorded locally. Nothing sent." }
       }
     }
-    if (text.match(mention)) throw new Error("Nothing sent. Omit @mentions; Rite supplies the audience. Retry with corrected text.")
+    const mentions = [...text.matchAll(mention)]
+    const target = mentions[0]?.[1].toLowerCase()
+    if (mentions.length && (outgoing || mentions.length !== 1 || !item.peers?.includes(target)))
+      throw new Error("Nothing sent. Omit @mentions unless addressing one co-mentioned participant. Retry with corrected text.")
     // Only consume the outbound turn once all correctable validation has passed.
     if (outgoing) {
       this.canSend = false
@@ -684,7 +696,7 @@ class Conversation {
       throw error
     }
     s.paused = null
-    s.last = { id: sent.id, channel, peer: outgoing ? input.peer : item.peer, action: notify ? "notify" : ask ? "ask" : question ? "clarify" : "reply" }
+    s.last = { id: sent.id, channel, peer: outgoing ? input.peer : target ?? item.peer, action: notify ? "notify" : ask ? "ask" : question ? "clarify" : "reply" }
     s.active = null
     await this.save()
     if (notify) return { content: `Posted ${sent.id} to #${channel}. No answer requested. Delivery to a reader is not confirmed.` }
@@ -954,15 +966,28 @@ export async function setupRite(ctx, pi = false) {
         async execute(input, { sessionID, signal, agent, messageID, id }) {
           const c = current(sessionID)
           if (!c) throw new Error("No active Rite binding")
-          const channel = kind === "rite_handle" ? c.s.active?.channel
+          // A notice-scoped ask is a disposition of this one item. It must
+          // take the same claim, permission and receipt path as a reply.
+          const item = c.s.active
+          const groupAsk = kind === "rite_ask" && item
+          if (groupAsk && (!item.peers?.includes(input.peer) || !input.text?.trim() ||
+              input.text.match(mention) || (input.channel !== undefined && input.channel !== item.channel)))
+            throw new Error("Ask one co-mentioned peer in this thread without inline mentions")
+          const channel = kind === "rite_handle" || groupAsk ? item?.channel
             : kind === "rite_send" ? input.channel : input.channel ?? c.s.channels[0].channel
           if (!valid(channel)) throw new Error("Specify a public Rite channel without #")
-          if (kind === "rite_ask" && !watched(c.s).includes(channel)) throw new Error("Not a watched Rite channel")
+          if (kind === "rite_ask" && !groupAsk && !watched(c.s).includes(channel)) throw new Error("Not a watched Rite channel")
           if (!pi && (kind !== "rite_handle" || ["reply", "clarify"].includes(input.action))) {
             await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
               action: "rite_send", resources: [channel] })
           }
-          return serial(() => c.tool(input, kind, signal, channel))
+          return serial(() => {
+            if (groupAsk) {
+              if (item !== c.s.active) throw new Error("Rite item changed")
+              return c.tool({ action: "clarify", text: `@${input.peer} ${input.text}` }, "rite_handle", signal, channel)
+            }
+            return c.tool(input, kind, signal, channel)
+          })
         },
       })
     }
@@ -1013,6 +1038,11 @@ export async function setupRite(ctx, pi = false) {
         last.content = [{ type: "text", text: instructions(s) }]
         for (const name of ["read", "glob", "grep"]) if (regular[name]) event.tools[name] = regular[name]
         if (handle) event.tools.rite_handle = { ...handle, input: actionSchema(choices(s)) }
+        if (ask && handle && s.active.peers?.length) {
+          const input = outboundSchema("rite_ask", [s.active.channel])
+          input.properties.peer.enum = s.active.peers
+          event.tools.rite_ask = { ...ask, input, description: "Ask one co-mentioned peer in this thread. Handles the current item." }
+        }
       } else if (!notice && (ask || send || list) && !c.sent) {
         if ((await c.read()).size || s.paused || s.active || s.queue.some(i => !i.retryAt)) return
         const channels = watched(s)

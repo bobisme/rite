@@ -7,7 +7,7 @@ import { join } from "node:path"
 const home = mkdtempSync(join(tmpdir(), "rite-pi-"))
 const env = { HOME: home, PATH: process.env.PATH!, RITE_DATA_DIR: `${home}/store` }
 function rite(...args: string[]) {
-  const p = Bun.spawnSync(["rite", "--agent", "bob", "--format", "json", ...args], { env, cwd: home })
+  const p = Bun.spawnSync(["rite", "--format", "json", ...args], { env: { ...env, RITE_AGENT: "bob" }, cwd: home })
   assert.equal(p.exitCode, 0, p.stderr.toString())
   return JSON.parse(p.stdout.toString())
 }
@@ -116,6 +116,31 @@ try {
   prompt("Notify the team.")
   await until(() => finished() >= 6)
   assert(rite("history", "team").messages.some((m: any) => m.body === "Theme applied" && m.agent === first.agent))
+  replies[16] = ["rite_handle", { action: "reply", text: "Hello @stranger" }]
+  replies[17] = ["rite_handle", { action: "reply", text: "Hello @sam and @stranger" }]
+  replies[18] = ["rite_handle", { action: "reply", text: "Hello @sam, what are you working on?" }]
+  const intro = rite("send", "team", `@sam and @${first.agent} talk to each other`, "--no-hooks")
+  await until(() => finished() >= 7)
+  const branch = (id: string) => rite("history", "team").messages.filter((m: any) => m.reply_to === id)
+  assert.deepEqual(branch(intro.id).map((m: any) => m.body), ["Hello @sam, what are you working on?"])
+  replies[20] = ["rite_ask", { peer: "sam", channel: "other", text: "Wrong channel?" }]
+  replies[21] = ["rite_ask", { peer: "stranger", text: "Wrong peer?" }]
+  replies[22] = ["rite_ask", { peer: "sam", text: "How is it going?" }]
+  const again = rite("send", "team", `@sam @${first.agent} chat again`, "--no-hooks")
+  await until(() => finished() >= 8)
+  assert.deepEqual(branch(again.id).map((m: any) => m.body), ["@sam How is it going?"])
+  assert.equal(rite("history", "other").messages.length, 2)
+  // A social question must not turn a participant's answer into an
+  // authorized task decision, even though we sent it with rite_ask.
+  replies[24] = ["rite_handle", { action: "resume", text: "Not a task decision" }]
+  replies[25] = ["bash", { command: "touch forbidden" }]
+  replies[26] = ["rite_handle", { action: "note", text: "Received greeting" }]
+  const answer = rite("send", "team", "All good", "--agent", "sam",
+    "--reply-to", branch(again.id)[0].id, "-L", "answer", "--no-hooks")
+  await until(() => finished() >= 9)
+  assert(JSON.stringify(requests[25]).includes("Invalid disposition"))
+  assert(!await Bun.file(`${home}/forbidden`).exists())
+  assert.equal(branch(answer.id).length, 0)
   prompt("/rite off")
   await until(() => !sessions().length)
   prompt("/rite on new-name -c remote")

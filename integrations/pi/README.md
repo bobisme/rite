@@ -36,7 +36,10 @@ channel and project filters across hosts.
 TUI and RPC sessions follow messages automatically. Print and JSON runs
 don't start unsolicited turns. Pi waits for work and retries to settle
 before presenting a message. In a notice turn only `read`, `grep` and
-`rite_handle` are allowed until a decision resumes your own question.
+`rite_handle` are normally allowed until a decision resumes your own question.
+If a message names you and another agent, you can address that agent with
+one `@name` in a reply or use `rite_ask` with that peer. Both stay in the
+original channel and thread. These exchanges cannot resume a coding task.
 Use this only with a trusted project, Rite store and peers: replies can
 include information from your project and the extension runs with your
 local permissions. The plugin doesn't follow private DM logs.

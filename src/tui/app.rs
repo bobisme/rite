@@ -74,6 +74,7 @@ pub struct App {
     input_area: Rect,
     /// Agent status information (for agent pane)
     agent_statuses: Vec<AgentInfo>,
+    pub show_offline: bool,
     /// Last time agent statuses were updated (for rate limiting)
     last_agent_update: Option<std::time::Instant>,
     /// Sidebar width (columns) - user can resize
@@ -149,6 +150,7 @@ impl App {
             input: TextArea::default(),
             input_area: Rect::default(),
             agent_statuses: Vec::new(),
+            show_offline: false,
             last_agent_update: None,
             sidebar_width: 30, // Default width: 30 columns
             dragging_border: false,
@@ -275,6 +277,11 @@ impl App {
             if self.maximized && self.focus == Focus::Channels {
                 self.focus = Focus::Messages;
             }
+            return Ok(());
+        }
+
+        if key == KeyCode::Char('o') && ctrl {
+            self.show_offline = !self.show_offline;
             return Ok(());
         }
 
@@ -741,10 +748,7 @@ impl App {
 
                 if entry.is_valid(now) {
                     // Active status: ensure agent is shown as Online with message
-                    agent_map
-                        .entry(entry.agent)
-                        .and_modify(|(_, m)| *m = msg.clone())
-                        .or_insert((AgentStatus::Online, msg));
+                    agent_map.insert(entry.agent, (AgentStatus::Online, msg));
                 } else if entry.is_recently_expired(now) {
                     // Recently expired status: add message if agent already in map
                     agent_map.entry(entry.agent).and_modify(|(_, m)| {
@@ -784,7 +788,16 @@ impl App {
     }
 
     pub fn agent_statuses(&self) -> &[AgentInfo] {
-        &self.agent_statuses
+        if self.show_offline {
+            &self.agent_statuses
+        } else {
+            &self.agent_statuses[..self.online_count()]
+        }
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.agent_statuses
+            .partition_point(|a| a.status == AgentStatus::Online)
     }
 
     pub fn new_message_count(&self, channel: &str) -> usize {
@@ -1313,6 +1326,64 @@ mod tests {
     /// process environment.
     fn test_env(temp: &TempDir) -> Env {
         Env::new(Clock::System, temp.path()).with_identity(Identity::named("test-agent"))
+    }
+
+    #[test]
+    fn live_status_keeps_agent_visible_after_claim_expires() {
+        let temp = TempDir::new().unwrap();
+        let env = test_env(&temp);
+        let now = env.now();
+        let claim = crate::core::claim::FileClaim::new(
+            "worker",
+            vec!["agent://worker".into()],
+            60,
+            now - chrono::Duration::minutes(2),
+            ulid::Ulid::new(),
+        );
+        fs::write(
+            env.paths.claims_path(),
+            format!("{}\n", serde_json::to_string(&claim).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            App::new(env.clone(), None)
+                .unwrap()
+                .agent_statuses()
+                .is_empty()
+        );
+        crate::core::statuses::append(
+            &env.paths.statuses_path(),
+            &AgentStatusEntry::new("worker", "Testing", 60, now),
+        )
+        .unwrap();
+        let app = App::new(env, None).unwrap();
+        assert_eq!(app.online_count(), 1);
+        assert_eq!(app.agent_statuses()[0].message.as_deref(), Some("Testing"));
+    }
+
+    #[test]
+    fn offline_toggle_keeps_online_count_and_live_children() {
+        let temp = TempDir::new().unwrap();
+        let mut app = App::new(test_env(&temp), None).unwrap();
+        let agent = |name: &str, status| AgentInfo {
+            name: name.into(),
+            status,
+            message: None,
+        };
+        app.agent_statuses = vec![
+            agent("lead/w", AgentStatus::Online),
+            agent("lead", AgentStatus::Afk),
+            agent("old", AgentStatus::Offline),
+        ];
+        assert_eq!(app.agent_statuses().len(), 1);
+        assert_eq!(app.agent_statuses()[0].name, "lead/w");
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(app.agent_statuses().len(), 3);
+        assert_eq!(app.online_count(), 1);
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::CONTROL)
+            .unwrap();
+        assert_eq!(app.agent_statuses().len(), 1);
     }
 
     /// Typed messages are from `$USER` even when `RITE_AGENT` names an

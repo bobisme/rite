@@ -327,7 +327,10 @@ fn draw_agents(f: &mut Frame, app: &App, area: Rect) {
 
     let mut tree = Node::new();
     for agent_info in agents {
-        let segments: Vec<&str> = agent_info.name.split('/').collect();
+        // Keep full addresses without adding inactive parent rows.
+        let segments = agent_info
+            .name
+            .splitn(if app.show_offline { usize::MAX } else { 1 }, '/');
         let mut current = &mut tree;
         for seg in segments {
             current = current
@@ -342,7 +345,7 @@ fn draw_agents(f: &mut Frame, app: &App, area: Rect) {
     tree.flatten(0, &mut render_list);
 
     // Render each node as list items
-    let items: Vec<ListItem> = render_list
+    let mut items: Vec<ListItem> = render_list
         .iter()
         .flat_map(|(depth, name, info)| {
             let indent = "  ".repeat(*depth);
@@ -398,11 +401,22 @@ fn draw_agents(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
+    if items.is_empty() {
+        items.push(ListItem::new("No agents online.").style(Style::default().fg(INACTIVE_TITLE)));
+    }
     let list = List::new(items).block(
         Block::default()
             .title(Span::styled(
-                " Agents ",
+                format!(" Agents · {} online ", app.online_count()),
                 Style::default().fg(INACTIVE_TITLE),
+            ))
+            .title_bottom(Span::styled(
+                if app.show_offline {
+                    " ctrl+o hide offline "
+                } else {
+                    " ctrl+o show offline "
+                },
+                Style::default().fg(HELP_KEY),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -1069,6 +1083,10 @@ fn draw_help_overlay(f: &mut Frame) {
         Line::from(vec![
             Span::styled("  Ctrl-F    ", Style::default().fg(HELP_KEY)),
             Span::raw("Toggle maximize channel view"),
+        ]),
+        Line::from(vec![
+            Span::styled("  Ctrl-O    ", Style::default().fg(HELP_KEY)),
+            Span::raw("Show or hide offline agents"),
         ]),
         Line::from(""),
         Line::from(vec![Span::styled(

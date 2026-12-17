@@ -42,6 +42,10 @@ async function eventually(test: () => unknown) {
 }
 
 function scripted(text: string, tools: any[]) {
+  if (text === "Set activity") return { tool: "rite_status", args: { action: "set", message: "Running tests" } }
+  if (text === "Set blocker") return { tool: "rite_status", args: { action: "set", message: "--waiting for review", minutes: 3 } }
+  if (text === "Bad status") return { tool: "rite_status", args: { action: "set", message: "bad\nstatus" } }
+  if (text === "Clear activity") return { tool: "rite_status", args: { action: "clear" } }
   if (text === "Find listeners") return { tool: "rite_agents", args: { channel: "ward-next", project: "ward-next" } }
   if (text === "Notify project") return { tool: "rite_send", args: { channel: "ward-next", text: "Pod up: pod-42@ssh.example.org" } }
   if (text === "Notify peer") return { tool: "rite_send", args: { channel: "ward-next", peer: "operator", text: "FYI: ready?" } }
@@ -64,7 +68,7 @@ function scripted(text: string, tools: any[]) {
     return { tool: "rite_ask", args: { peer: "lee", channel: "other", text: "Which build?" } }
   }
   if (!handle) return { text: "Finished" }
-  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask", "rite_send", "rite_agents"].includes(t.function.name)))
+  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask", "rite_send", "rite_agents", "rite_status"].includes(t.function.name)))
   if (text.includes("Pod up: pod-42@ssh.example.org")) {
     calls.push("notified")
     return { tool: "rite_handle", args: { action: "note", text: "Received" } }
@@ -212,7 +216,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
     { headers: { "Content-Type": "text/event-stream" } })
 }
 const id = Provider.ID.make("fixture")
-const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_send", "rite_agents", "rite_reply"]
+const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_send", "rite_agents", "rite_status", "rite_reply"]
 // The control gets the same task, reading/writing tools and routing, but
 // only a plain notification and a way to reply. No coaching or follow-up.
 const recipients = new Map<string, { sessionID: string; task: string }>()
@@ -592,6 +596,45 @@ async function deterministic() {
   await lifetime(other, b)
   await notifications()
   await terminalReload()
+  await publicStatus()
+}
+
+async function publicStatus() {
+  const first = await create("status lead")
+  const second = await create("status worker", first)
+  const lead = (await status(first)).agent
+  const worker = (await status(second)).agent
+  const active = (name: string) => rite("bob", "statuses", "list").statuses.find(
+    (s: any) => s.agent === name && s.active)
+  const prompt = async (sessionID: string, text: string) => {
+    await host.sessions.prompt({ sessionID, text })
+    await wait(sessionID)
+    return JSON.stringify((await context(sessionID)).slice(-5))
+  }
+  const before = history().length
+  const [a, b] = await Promise.all([prompt(first, "Set activity"), prompt(second, "Set blocker")])
+  assert(a.includes(`Set ${lead}'s public status for 15 minutes`), a.slice(-1000))
+  assert(b.includes(`Set ${worker}'s public status for 3 minutes`), b.slice(-1000))
+  assert.equal(active(lead).message, "Running tests")
+  assert(active(lead).expires_in_secs > 880 && active(lead).expires_in_secs <= 900)
+  assert.equal(active(worker).message, "--waiting for review")
+  assert(active(worker).expires_in_secs <= 180)
+  await prompt(first, "Bad status")
+  assert.equal(active(lead).message, "Running tests")
+  await prompt(first, "Clear activity")
+  assert(!active(lead))
+  assert(active(worker))
+  await prompt(second, "Clear activity")
+  assert(!active(worker))
+  assert.equal(history().length, before)
+  const denied = (await host.sessions.create({
+    title: "no status writes", location: { directory: dir }, model: { id: "test", providerID: id },
+    permissions: [{ action: "rite_status", resource: "*", effect: "deny" }],
+  })).id
+  const blocked = (await status(denied)).agent
+  assert((await prompt(denied, "Set activity")).includes("rite_status"))
+  assert(!active(blocked))
+  log("public status set and clear, separate lead and child TTLs, invalid input and denied permission")
 }
 
 async function terminalReload() {

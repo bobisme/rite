@@ -87,6 +87,8 @@ async function rite(state, ...args) {
       timeout: 15000, maxBuffer: 8 * 1024 * 1024,
     })
     if (args[0] === "sessions" && args[1] === "list" && stderr.trim()) throw new Error()
+    // Rite 0.37 prints a human confirmation even with --format json.
+    if (args[0] === "statuses" && ["set", "clear"].includes(args[1])) return
     return JSON.parse(stdout)
   } catch (error) {
     if (args[0] === "claims" && args[1] === "stake" && error.code === 1) {
@@ -440,6 +442,12 @@ class Conversation {
     // Keep busy work in our own queue until the turn ends. Unlike an already
     // admitted OpenCode input this is cancellable on detach or interrupt.
     if ((session.time.busy ?? 0) > (session.time.idle ?? 0)) return
+    // The session can already be idle while its failure event is queued
+    // behind this pump. Don't promote a racing answer into a failed task.
+    if (session.outcome === "failed" && (s.active || s.resume || Object.keys(s.waits).length)) {
+      s.paused = "OpenCode turn failed. Inspect the session before rebinding."
+      return this.save()
+    }
     if (s.resume) {
       s.paused = `Work interrupted after receiving ${s.last.id}. Inspect the result before rebinding.`
       return this.save()
@@ -505,6 +513,7 @@ class Conversation {
   async idle() {
     const s = this.s
     this.canSend = false
+    this.canSetStatus = false
     this.sent = false
     if (this.stopped || s.paused) return
     if (s.resume) {
@@ -829,6 +838,41 @@ export default {
     })
     await ctx.tool.transform(editor => {
       editor.add({
+        name: "rite_status", options: { codemode: false },
+        description: "Set or clear your own public Rite work status. Use a short activity or blocker, never private details. Clear when done.",
+        input: { type: "object", additionalProperties: false, required: ["action"], properties: {
+          action: { type: "string", enum: ["set", "clear"] },
+          message: { type: "string", description: "Required for set only. One line, up to 32 characters." },
+          minutes: { type: "integer", minimum: 1, maximum: 60, description: "Set only. Defaults to 15 minutes." },
+        } },
+        async execute({ action, message, minutes }, { sessionID, signal, agent, messageID, id }) {
+          const c = current(sessionID)
+          if (!c?.canSetStatus) throw new Error("No active Rite task")
+          const args = ["statuses", action]
+          if (action === "set") {
+            if (typeof message !== "string" || !message.trim() || Array.from(message.trim()).length > 32 ||
+                /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(message))
+              throw new Error("Supply a single line of 1–32 printable characters")
+            if (minutes === undefined) minutes = 15
+            if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error("Supply 1–60 whole minutes")
+            args.push("--ttl", `${minutes}m`, "--", message.trim())
+          } else if (action !== "clear" || message !== undefined || minutes !== undefined) {
+            throw new Error("Use action clear without message or minutes")
+          }
+          const binding = c.s
+          await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
+            action: "rite_status", resources: [binding.agent] })
+          return serial(async () => {
+            if (current(sessionID) !== c || c.s !== binding || !c.canSetStatus || binding.paused ||
+                binding.restartUntil || !await owns(binding) || c.stopped || signal.aborted)
+              throw new Error("No live Rite binding")
+            await rite(binding, ...args)
+            return { content: action === "clear" ? `Cleared ${binding.agent}'s status.`
+              : `Set ${binding.agent}'s public status for ${minutes} minutes.` }
+          })
+        },
+      })
+      editor.add({
         name: "rite_agents", options: { codemode: false },
         description: "List other live OpenCode agents by optional project or public channel. mentionsOnly agents need an exact peer name.",
         input: { type: "object", additionalProperties: false, properties: {
@@ -870,12 +914,14 @@ export default {
       const ask = event.tools.rite_ask
       const send = event.tools.rite_send
       const list = event.tools.rite_agents
+      const status = event.tools.rite_status
+      delete event.tools.rite_status
       delete event.tools.rite_send
       delete event.tools.rite_agents
       delete event.tools.rite_handle
       delete event.tools.rite_ask
       const last = event.messages.findLast(m => m.role === "user")
-      if (c) c.canSend = false
+      if (c) c.canSend = c.canSetStatus = false
       if (last?.metadata?.riteStatus) {
         event.tools = {}
         return
@@ -888,6 +934,12 @@ export default {
       if (!c) return
       if (c.s.paused || c.s.restartUntil || !await owns(c.s)) return
       const s = c.s
+      // Independent of the outbound message budget. Never offer a public
+      // status write to a synthetic conversation or status-report turn.
+      if (!notice && !s.active && status) {
+        c.canSetStatus = true
+        event.tools.rite_status = status
+      }
       if (s.resume && notice === s.resume.notice && last.id === notice) {
         event.tools = regular
         last.content = [{ type: "text", text:
@@ -907,7 +959,7 @@ export default {
         if (list) event.tools.rite_agents = list
         if (ask) event.tools.rite_ask = { ...ask, input: outboundSchema("rite_ask", channels) }
         event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_send for notifications to a project channel without guessing a peer. Use rite_agents to find exact names and rite_ask for questions. ` +
-          `Replies wake this session; continue independent work instead of polling. ${s.task}` })
+          `Replies wake this session; continue independent work instead of polling. Use rite_status to share a short public activity or blocker and clear it when done. ${s.task}` })
       }
     }).catch(report))
     await ctx.session.hook("experimental.idle", ({ sessionID }) => serial(() => current(sessionID)?.idle()).catch(report))

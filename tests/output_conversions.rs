@@ -21,6 +21,7 @@ fn run_with_stdin(project: &TestProject, agent: &str, args: &[&str], input: &str
     let mut child = Command::new(rite_bin())
         .args(args)
         .env("RITE_DATA_DIR", project.data_path())
+        .env("RITE_CACHE_DIR", project.work_dir())
         .env("RITE_AGENT", agent)
         .env_remove("AGENT")
         .current_dir(project.work_dir())
@@ -114,6 +115,13 @@ fn channels_rename_prints_a_small_json_envelope_and_no_new_text() {
     let mut project = TestProject::with_name("channels-rename-json");
     let alice = project.agent("alice");
     alice.send("old", "hello").assert_success();
+    // A headless build must maintain mappings created by a full build.
+    let config = project.work_dir().join("telegram.json");
+    std::fs::write(
+        &config,
+        r#"{"bot_token":"test","owner_user_id":1,"chat_id":2,"channel_topics":{"old":42}}"#,
+    )
+    .unwrap();
 
     let (stdout, code) = run_with_stdin(
         &project,
@@ -122,6 +130,9 @@ fn channels_rename_prints_a_small_json_envelope_and_no_new_text() {
         "rename old new\n",
     );
     assert_eq!(code, 0, "rename failed: {stdout}");
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    assert_eq!(updated["channel_topics"], serde_json::json!({"new":42}));
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(
         json,

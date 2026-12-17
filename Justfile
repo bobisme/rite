@@ -2,7 +2,7 @@ build:
   cargo build --release
 
 test:
-  cargo test
+  cargo test --workspace
 
 install:
   cargo install --locked --path .
@@ -14,5 +14,5 @@ install:
 #   systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 cargo kani
 # An uncapped run once reached 50 GB and was OOM-killed along with the terminal.
 verify:
-  PROPTEST_CASES=${PROPTEST_CASES:-2048} cargo test --release
+  PROPTEST_CASES=${PROPTEST_CASES:-2048} cargo test --workspace --release
   cargo test --release --test session_model -- --ignored session_model

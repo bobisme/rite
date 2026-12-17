@@ -1,0 +1,24 @@
+[package]
+name = "rite-chat-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal interface for rite chat"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+notify.workspace = true
+notify-rust.workspace = true
+ratatui.workspace = true
+rite-chat-core.workspace = true
+tui-textarea.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+rite-chat-core = { workspace = true, features = ["test-support"] }

@@ -1,10 +1,21 @@
-[package]
-name = "rite-chat"
+[workspace]
+members = ["crates/core", "crates/cli", "crates/tui", "crates/telegram"]
+default-members = [".", "crates/core", "crates/cli", "crates/tui", "crates/telegram"]
+resolver = "3"
+
+[workspace.package]
 version = "0.37.1"
 edition = "2024"
-description = "Chat-oriented coordination for AI coding agents: channels, claims and hooks over an append-only log"
 license = "MIT"
 repository = "https://github.com/bobisme/rite"
+
+[package]
+name = "rite-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chat-oriented coordination for AI coding agents: channels, claims and hooks over an append-only log"
 readme = "README.md"
 keywords = ["agents", "ai", "chat", "coordination", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -21,21 +32,36 @@ name = "rite"
 path = "src/main.rs"
 
 [features]
-default = ["otel"]
-otel = [
-    "dep:opentelemetry",
-    "dep:opentelemetry_sdk",
-    "dep:opentelemetry-otlp",
-    "dep:opentelemetry-appender-tracing",
-    "dep:tracing-opentelemetry",
-]
+default = ["otel", "tui", "telegram"]
+otel = ["rite-chat-core/otel"]
+tui = ["rite-chat-cli/tui", "dep:rite-chat-tui"]
+telegram = ["rite-chat-cli/telegram", "dep:rite-chat-telegram"]
 
 [dependencies]
+rite-chat-cli.workspace = true
+rite-chat-core.workspace = true
+rite-chat-tui = { workspace = true, optional = true }
+rite-chat-telegram = { workspace = true, optional = true }
+
+[dev-dependencies]
+chrono.workspace = true
+fs2.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stateright.workspace = true
+tempfile.workspace = true
+ulid.workspace = true
+
+[workspace.dependencies]
+rite-chat-core = { path = "crates/core", version = "=0.37.1" }
+rite-chat-cli = { path = "crates/cli", version = "=0.37.1", default-features = false }
+rite-chat-tui = { path = "crates/tui", version = "=0.37.1" }
+rite-chat-telegram = { path = "crates/telegram", version = "=0.37.1" }
 anyhow = "1.0.100"
 chrono = { version = "0.4.43", features = ["serde"] }
 clap = { version = "4.5.54", features = ["derive", "env"] }
 colored = "3.1.1"
-ctrlc = "3.4.5"
 crossterm = "0.28.1"
 directories = "6.0.0"
 fs2 = "0.4.3"
@@ -48,26 +74,21 @@ tui-textarea = "0.7.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-thiserror = "2.0.18"
 tokio = { version = "1.49.0", features = ["full"] }
-toml = "0.9.11"
 infer = "0.16"
 mime2ext = "0.1"
 sha2 = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-opentelemetry = { version = "0.31", optional = true }
-opentelemetry_sdk = { version = "0.31", optional = true }
-opentelemetry-otlp = { version = "0.31", features = ["http-proto", "reqwest-blocking-client"], optional = true }
-opentelemetry-appender-tracing = { version = "0.31", optional = true }
-tracing-opentelemetry = { version = "0.32", optional = true }
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+opentelemetry-otlp = { version = "0.31", features = ["http-proto", "reqwest-blocking-client"] }
+opentelemetry-appender-tracing = "0.31"
+tracing-opentelemetry = "0.32"
 ulid = { version = "1.2.1", features = ["serde"] }
 libc = "0.2"
 
-[dev-dependencies]
 globset = "0.4.18"
-assert_cmd = "2.1.2"
-predicates = "3.1.3"
 serial_test = "3"
 tempfile = "3.24.0"
 proptest = "1.11.0"

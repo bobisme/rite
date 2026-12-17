@@ -49,7 +49,7 @@ exit code (1 for a command error, 2 for a command line clap rejects):
 stdout stays records only. `toon` is an alias of `text` and gets no
 envelope — as `--format toon`, and as `FORMAT=toon` in the env-var cascade
 (`--json` > `--format` > `FORMAT` > TTY detection).
-Implementation: `src/cli/output.rs`.
+Implementation: `crates/cli/src/cli/output.rs`.
 
 An exception: `doctor`, `doctor --repair` and `wait`'s timeout / bad
 `--reply-to` end in a nonzero exit that is not a caught error — a health
@@ -120,7 +120,7 @@ then retry rather than proceeding as if the path were free.
 A stake is refused when its pattern **overlaps** an active claim (your own
 included): some path or URI is covered by both. `claims check` applies the
 same test, so it predicts the stake exactly; `claims refresh` selects your
-claims with it too. The check is exact (`src/core/claim_pattern.rs`), not a
+claims with it too. The check is exact (`crates/core/src/core/claim_pattern.rs`), not a
 text heuristic.
 
 - **Globs** use globset's default dialect: `*` and `?` **cross `/`**
@@ -486,6 +486,15 @@ Keep messages concise and actionable:
 ---
 
 ## Development Notes
+
+The workspace root ships `rite-chat` (binary `rite` and compatibility
+library). `crates/core` owns the shared APIs and post executor. `crates/tui`
+and `crates/telegram` depend only on core among Rite packages. `crates/cli`
+owns parsing, output and dispatch. Keep new shared operations in core so
+the desktop app and other clients can use them without CLI dependencies.
+For a release, update `[workspace.package]` and all exact internal versions
+in `[workspace.dependencies]` together. Package with `cargo package
+--workspace` and publish core first, then TUI and Telegram, CLI, and root.
 
 - Storage: `~/.local/share/rite/` (override with `RITE_DATA_DIR`)
 - Identity: `RITE_AGENT` env var or `--agent` flag

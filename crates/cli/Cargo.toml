@@ -1,0 +1,33 @@
+[package]
+name = "rite-chat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command parsing, dispatch, and presentation for the rite binary"
+
+[features]
+tui = ["dep:rite-chat-tui"]
+telegram = ["dep:rite-chat-telegram", "dep:tokio"]
+
+[dependencies]
+rite-chat-core.workspace = true
+rite-chat-tui = { workspace = true, optional = true }
+rite-chat-telegram = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+colored.workspace = true
+fs2.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+rite-chat-core = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
+tempfile.workspace = true

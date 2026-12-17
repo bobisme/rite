@@ -1,17 +1,8 @@
-pub mod attachments;
-pub mod cli;
-pub mod core;
-pub mod env;
-pub mod index;
-pub mod storage;
-pub mod sync;
-pub mod telegram;
-pub mod telemetry;
-pub mod tui;
-
-// Re-export commonly used types
-pub use core::{
-    ClaimEvent, FileClaim, Hook, HookCondition, HookFiring, Message, MessageMeta, SystemEvent,
-};
-pub use index::{IndexSyncer, SearchIndex};
-pub use storage::{ProjectState, State};
+//! Compatibility facade for existing `rite` consumers. New library users
+//! can depend directly on `rite-chat-core` without pulling in the CLI.
+pub use rite_chat_cli::cli;
+pub use rite_chat_core::*;
+#[cfg(feature = "telegram")]
+pub use rite_chat_telegram as telegram;
+#[cfg(feature = "tui")]
+pub use rite_chat_tui as tui;

@@ -35,6 +35,27 @@ installs is `rite`. To build the latest `main` instead:
 cargo install --git https://github.com/bobisme/rite
 ```
 
+### Workspace and features
+
+The `rite-chat` package builds the `rite` executable and re-exports the
+existing `rite` library API. For a headless build without the terminal UI,
+Telegram bridge, or OpenTelemetry, run `cargo build -p rite-chat
+--no-default-features`. Add back individual features with `--features
+tui,telegram,otel`. The standard install enables all three.
+
+| Package | Responsibility |
+| --- | --- |
+| `rite-chat-core` | Log types, storage, search, sync, claims, sessions, hooks and posting |
+| `rite-chat-tui` | Terminal interface (`rite ui`) |
+| `rite-chat-telegram` | Telegram client, configuration and bridge |
+| `rite-chat-cli` | Argument parsing, dispatch and output formatting |
+
+For an embedded client, depend on `rite-chat-core` directly. Use
+`rite_chat_core::post::post` for a prepared draft or
+`rite_chat_core::send::run` to resolve a target and attachment specs.
+Both use the same delivery pipeline as the CLI. The core package does not
+depend on any of the interfaces.
+
 ## Quick Start
 
 ```bash

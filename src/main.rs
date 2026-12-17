@@ -671,7 +671,9 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 StatusesCommands::Set { message, ttl } => {
                     cli::statuses::set(env, &message, &ttl, cli.agent.as_deref(), format)
                 }
-                StatusesCommands::Clear => cli::statuses::clear(env, cli.agent.as_deref(), format),
+                StatusesCommands::Clear { if_set_at } => {
+                    cli::statuses::clear(env, cli.agent.as_deref(), format, if_set_at)
+                }
                 StatusesCommands::List => cli::statuses::list(env, format, cli.agent.as_deref()),
                 StatusesCommands::Compact => cli::statuses::compact(env, format),
             }

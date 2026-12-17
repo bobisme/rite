@@ -21,6 +21,7 @@ const until = AbortSignal.timeout(180_000)
 const channel = "handoff"
 let busy = Promise.withResolvers<void>()
 let release = Promise.withResolvers<void>()
+let activityGate: PromiseWithResolvers<void> | undefined
 const calls: string[] = []
 const statuses: any[] = []
 let ignored = false
@@ -42,7 +43,7 @@ async function eventually(test: () => unknown) {
 }
 
 function scripted(text: string, tools: any[]) {
-  if (text === "Set activity") return { tool: "rite_status", args: { action: "set", message: "Running tests" } }
+  if (text === "Set activity") return { tool: "rite_status", args: { message: "Running integration tests against all platforms" } }
   if (text === "Set blocker") return { tool: "rite_status", args: { action: "set", message: "--waiting for review", minutes: 3 } }
   if (text === "Bad status") return { tool: "rite_status", args: { action: "set", message: "bad\nstatus" } }
   if (text === "Clear activity") return { tool: "rite_status", args: { action: "clear" } }
@@ -181,7 +182,11 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 140) return new Response("Too many steps", { status: 400 })
+  if (++steps > 150) return new Response("Too many steps", { status: 400 })
+  if (activityGate && last.role === "tool" && last.content.includes("public status for")) {
+    assert(JSON.stringify(messages).includes("When starting substantial work"))
+    await activityGate.promise
+  }
   let result
   if (!local && (last.content?.includes("fail this turn") ||
       (last.role === "tool" && messages.at(-2)?.tool_calls?.[0]?.function.arguments.includes("Proceed?")))) {
@@ -612,20 +617,36 @@ async function publicStatus() {
     return JSON.stringify((await context(sessionID)).slice(-5))
   }
   const before = history().length
-  const [a, b] = await Promise.all([prompt(first, "Set activity"), prompt(second, "Set blocker")])
-  assert(a.includes(`Set ${lead}'s public status for 15 minutes`), a.slice(-1000))
-  assert(b.includes(`Set ${worker}'s public status for 3 minutes`), b.slice(-1000))
-  assert.equal(active(lead).message, "Running tests")
+  activityGate = Promise.withResolvers<void>()
+  const tasks = Promise.all([prompt(first, "Set activity"), prompt(second, "Set blocker")])
+  await eventually(() => active(lead) && active(worker))
+  assert.equal(active(lead).message, "Running integration tests…")
   assert(active(lead).expires_in_secs > 880 && active(lead).expires_in_secs <= 900)
   assert.equal(active(worker).message, "--waiting for review")
   assert(active(worker).expires_in_secs <= 180)
+  rite(worker, "statuses", "set", "Manual override")
+  activityGate.resolve()
+  const [a, b] = await tasks
+  assert(a.includes(`Set ${lead}'s public status for 15 minutes`), a.slice(-1000))
+  assert(b.includes(`Set ${worker}'s public status for 3 minutes`), b.slice(-1000))
+  await eventually(() => !active(lead))
+  assert.equal(active(worker).message, "Manual override")
+  rite(lead, "statuses", "set", "Manual activity")
   await prompt(first, "Bad status")
-  assert.equal(active(lead).message, "Running tests")
+  assert.equal(active(lead).message, "Manual activity")
   await prompt(first, "Clear activity")
   assert(!active(lead))
   assert(active(worker))
   await prompt(second, "Clear activity")
   assert(!active(worker))
+  activityGate = Promise.withResolvers<void>()
+  const closing = prompt(first, "Set activity")
+  await eventually(() => active(lead))
+  await command(first, "off")
+  assert(!active(lead))
+  activityGate.resolve()
+  await closing
+  activityGate = undefined
   assert.equal(history().length, before)
   const denied = (await host.sessions.create({
     title: "no status writes", location: { directory: dir }, model: { id: "test", providerID: id },
@@ -634,7 +655,7 @@ async function publicStatus() {
   const blocked = (await status(denied)).agent
   assert((await prompt(denied, "Set activity")).includes("rite_status"))
   assert(!active(blocked))
-  log("public status set and clear, separate lead and child TTLs, invalid input and denied permission")
+  log("public status instructions, idle and disconnect cleanup, manual override, separate TTLs and permissions")
 }
 
 async function terminalReload() {
@@ -862,6 +883,7 @@ try {
     until.addEventListener("abort", () => reject(new Error(`Timeout: ${calls.join(", ")}`))))])
   log("PASS", steps, "model requests")
 } finally {
+  activityGate?.resolve()
   release.resolve()
   await host.close()
 }

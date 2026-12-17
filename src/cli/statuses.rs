@@ -54,7 +54,7 @@ pub fn set(
     message: &str,
     ttl: &str,
     agent: Option<&str>,
-    _format: OutputFormat,
+    format: OutputFormat,
 ) -> Result<()> {
     let agent_name = env.require_agent(agent)?;
 
@@ -63,6 +63,13 @@ pub fn set(
     let ttl_secs = parse_ttl(ttl)?;
     let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, env.now());
     statuses::append(&env.paths.statuses_path(), &entry)?;
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::json!({"agent":agent_name,"set_at":entry.ts})
+        );
+        return Ok(());
+    }
 
     println!(
         "{} Status set for {}",
@@ -121,13 +128,32 @@ mod tests {
     }
 }
 
-pub fn clear(env: &Env, agent: Option<&str>, _format: OutputFormat) -> Result<()> {
+pub fn clear(
+    env: &Env,
+    agent: Option<&str>,
+    format: OutputFormat,
+    if_set_at: Option<chrono::DateTime<Utc>>,
+) -> Result<()> {
     let agent_name = env.require_agent(agent)?;
 
     let entry = AgentStatusEntry::clear(&agent_name, env.now());
-    statuses::append(&env.paths.statuses_path(), &entry)?;
-
-    println!("{} Status cleared", "Success:".green());
+    let path = env.paths.statuses_path();
+    let cleared = if let Some(ts) = if_set_at {
+        statuses::clear_if_current(&path, &entry, ts)?
+    } else {
+        statuses::append(&path, &entry)?;
+        true
+    };
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::json!({"agent":agent_name,"cleared":cleared})
+        );
+    } else if cleared {
+        println!("{} Status cleared", "Success:".green());
+    } else {
+        println!("No matching status to clear");
+    }
 
     Ok(())
 }

@@ -251,6 +251,23 @@ pub fn append(path: &Path, entry: &AgentStatusEntry) -> Result<()> {
     Ok(())
 }
 
+/// Check the latest entry and append under one lock so cleanup cannot
+/// overwrite a newer update between a separate list and clear.
+pub fn clear_if_current(path: &Path, entry: &AgentStatusEntry, ts: DateTime<Utc>) -> Result<bool> {
+    let cleared = crate::storage::jsonl::append_if_reporting(path, entry, |records, issues| {
+        issues.is_empty()
+            && records
+                .iter()
+                .rev()
+                .find(|r| r.agent == entry.agent)
+                .is_some_and(|r| r.active && r.ts == ts)
+    })?;
+    if cleared {
+        maybe_rotate(path, entry.ts);
+    }
+    Ok(cleared)
+}
+
 /// Rotate once `path` has outgrown [`rotate_bytes`], if the fence is free
 /// right now. Best effort, like claims: a rotation that does not happen
 /// now happens on a later append.

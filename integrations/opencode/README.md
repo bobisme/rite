@@ -161,10 +161,18 @@ expire after eight hours; activity does not extend them.
 
 - `rite_status({action: "set", message: "Running integration tests"})`
   sets the current agent's public status in the TUI and desktop app.
-  Use a single line of up to 32 characters. The default is 15 minutes;
+  `action` defaults to `set`. Use a single line; longer text is shortened
+  to fit 32 characters. The default is 15 minutes;
   pass `minutes` (1–60) to change it. `rite_status({action: "clear"})`
   clears it. This uses the `rite_status` permission for the bound agent,
   posts no channel message and does not consume the turn's outbound post.
+  The plugin prompts agents to set a short public activity for substantial
+  tasks, update it on phase changes or blockers, and skip trivial requests.
+  On idle, failure, interruption or disconnect it clears the tool's last
+  update only if it is still current. This requires a matching Rite CLI:
+  `statuses set --format json` returns `set_at`, and `statuses clear
+  --if-set-at <timestamp>` compares and clears under one lock. Older CLIs
+  and hard crashes rely on expiry.
   `/rite status` is separate: it reports the local plugin binding.
 - `rite_send({channel: "ward-next", text: "Pod ready: user@ssh.example.org"})`
   posts a one-way `notify` message to any public channel, including one

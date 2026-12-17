@@ -87,8 +87,9 @@ async function rite(state, ...args) {
       timeout: 15000, maxBuffer: 8 * 1024 * 1024,
     })
     if (args[0] === "sessions" && args[1] === "list" && stderr.trim()) throw new Error()
-    // Rite 0.37 prints a human confirmation even with --format json.
-    if (args[0] === "statuses" && ["set", "clear"].includes(args[1])) return
+    // Older binaries only print a confirmation. Leave those writes to
+    // expire rather than risk clearing someone else's update.
+    if (args[0] === "statuses" && !stdout.trimStart().startsWith("{")) return
     return JSON.parse(stdout)
   } catch (error) {
     if (args[0] === "claims" && args[1] === "stake" && error.code === 1) {
@@ -510,11 +511,22 @@ class Conversation {
     this.submitted = item.notice
   }
 
+  async clearActivity() {
+    if (!this.statusAt) return
+    const stamp = this.statusAt
+    this.statusAt = undefined
+    // Cleanup must never prevent delivery or detachment. TTL covers a
+    // crashed server or an unavailable CLI.
+    await rite(this.s, "statuses", "clear", "--if-set-at", stamp)
+      .catch(error => console.warn("[rite]", error.message))
+  }
+
   async idle() {
     const s = this.s
     this.canSend = false
     this.canSetStatus = false
     this.sent = false
+    await this.clearActivity()
     if (this.stopped || s.paused) return
     if (s.resume) {
       s.resume = null
@@ -537,6 +549,7 @@ class Conversation {
 
   async stop() {
     this.stopped = true
+    await this.clearActivity()
     try {
       await this.release(false)
       await this.ctx.storage.remove(this.key)
@@ -549,6 +562,7 @@ class Conversation {
   // authority. An explicit stop, replacement or uncertain turn stays off.
   async sleep() {
     const s = this.s
+    await this.clearActivity()
     if (!s.tuiSeen || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
       return this.stop()
     await this.release(false)
@@ -570,6 +584,7 @@ class Conversation {
     const session = await this.ctx.session.get({ sessionID: s.sessionID })
     if (s.restartUntil || (session.time.busy ?? 0) > (session.time.idle ?? 0) || !await owns(s))
       throw new Error("Restart requires an idle, attached session")
+    await this.clearActivity()
     // Shorten occupancy too: even if this location never loads again the
     // old session cannot hold its identity for the normal eight hours.
     const until = Date.now() + 120_000
@@ -839,20 +854,25 @@ export default {
     await ctx.tool.transform(editor => {
       editor.add({
         name: "rite_status", options: { codemode: false },
-        description: "Set or clear your own public Rite work status. Use a short activity or blocker, never private details. Clear when done.",
-        input: { type: "object", additionalProperties: false, required: ["action"], properties: {
-          action: { type: "string", enum: ["set", "clear"] },
-          message: { type: "string", description: "Required for set only. One line, up to 32 characters." },
+        description: "Set your own public Rite status when starting substantial work. Update on activity changes or blockers. Clear when done. Skip trivial tasks and keep private details out.",
+        input: { type: "object", additionalProperties: false, properties: {
+          action: { type: "string", enum: ["set", "clear"], description: "Defaults to set." },
+          message: { type: "string", description: "Required for set only. Use 2–4 words, no paths. Shortened to 32 characters." },
           minutes: { type: "integer", minimum: 1, maximum: 60, description: "Set only. Defaults to 15 minutes." },
         } },
-        async execute({ action, message, minutes }, { sessionID, signal, agent, messageID, id }) {
+        async execute({ action = "set", message, minutes }, { sessionID, signal, agent, messageID, id }) {
           const c = current(sessionID)
           if (!c?.canSetStatus) throw new Error("No active Rite task")
           const args = ["statuses", action]
           if (action === "set") {
-            if (typeof message !== "string" || !message.trim() || Array.from(message.trim()).length > 32 ||
+            if (typeof message !== "string" || !message.trim() ||
                 /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(message))
-              throw new Error("Supply a single line of 1–32 printable characters")
+              throw new Error("Supply a single line of printable characters")
+            const chars = Array.from(message.trim())
+            if (chars.length > 32) {
+              const prefix = chars.slice(0, 31).join("")
+              message = (prefix.replace(/\s+\S*$/u, "") || prefix) + "…"
+            }
             if (minutes === undefined) minutes = 15
             if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error("Supply 1–60 whole minutes")
             args.push("--ttl", `${minutes}m`, "--", message.trim())
@@ -866,7 +886,10 @@ export default {
             if (current(sessionID) !== c || c.s !== binding || !c.canSetStatus || binding.paused ||
                 binding.restartUntil || !await owns(binding) || c.stopped || signal.aborted)
               throw new Error("No live Rite binding")
-            await rite(binding, ...args)
+            if (action === "clear" && c.statusAt) args.push("--if-set-at", c.statusAt)
+            const result = await rite(binding, ...args)
+            c.statusAt = action === "set" ? result?.set_at : undefined
+            if (result?.cleared === false) return { content: "Status changed; left it untouched." }
             return { content: action === "clear" ? `Cleared ${binding.agent}'s status.`
               : `Set ${binding.agent}'s public status for ${minutes} minutes.` }
           })
@@ -939,6 +962,10 @@ export default {
       if (!notice && !s.active && status) {
         c.canSetStatus = true
         event.tools.rite_status = status
+        event.system.push({ type: "text", text:
+          'When starting substantial work (coding, investigation, multi-step tasks), your first tool call must be rite_status, e.g. {"action":"set","message":"Investigating test failures"}. ' +
+          'Use 2–4 words, at most 32 characters. No paths or private details. Update when your activity changes or you are blocked. ' +
+          'Call rite_status with {"action":"clear"} when finished. Skip quick questions and trivial tasks.' })
       }
       if (s.resume && notice === s.resume.notice && last.id === notice) {
         event.tools = regular
@@ -959,7 +986,7 @@ export default {
         if (list) event.tools.rite_agents = list
         if (ask) event.tools.rite_ask = { ...ask, input: outboundSchema("rite_ask", channels) }
         event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_send for notifications to a project channel without guessing a peer. Use rite_agents to find exact names and rite_ask for questions. ` +
-          `Replies wake this session; continue independent work instead of polling. Use rite_status to share a short public activity or blocker and clear it when done. ${s.task}` })
+          `Replies wake this session; continue independent work instead of polling. ${s.task}` })
       }
     }).catch(report))
     await ctx.session.hook("experimental.idle", ({ sessionID }) => serial(() => current(sessionID)?.idle()).catch(report))
@@ -982,6 +1009,7 @@ export default {
         const interrupted = type === "session.execution.interrupted"
         if (type === "session.execution.failed" || (interrupted && !c.s.active && !c.s.resume)) {
           await serial(async () => {
+            await c.clearActivity()
             if (c.stopped || c.s.sleeping || c.s.paused) return
             // A send can have completed before the pump observes our post.
             // Fold through the current end before deciding there is no wait.

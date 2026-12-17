@@ -952,7 +952,11 @@ pub enum StatusesCommands {
     },
 
     /// Clear your status
-    Clear,
+    Clear {
+        /// Only clear the update stamped with this exact `statuses set --format json` timestamp
+        #[arg(long)]
+        if_set_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
 
     /// List all agent statuses
     List,

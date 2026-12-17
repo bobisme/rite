@@ -5,6 +5,12 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `rite watch --all` now waits on an empty store and follows new channels
+  from their first message, including the first claim or DM. Watch starts
+  listening before replaying history and rejects `--all` with `--channel`.
+
 ### Added
 
 - **rite builds and runs on Windows.** The Unix-only calls now sit behind one

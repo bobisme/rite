@@ -10,7 +10,7 @@ use crate::core::channel::resolve_channel;
 use crate::core::follow::ChannelFollower;
 use crate::core::message::Message;
 use crate::env::Env;
-use crate::storage::watch::{debounce_events, filter_channel_events, watch_directory};
+use crate::storage::watch::{debounce_events_checked, filter_channel_events, watch_directory};
 
 /// Stream new messages in real-time.
 ///
@@ -28,7 +28,9 @@ pub fn run(
 ) -> Result<()> {
     let channels = env.paths.channels_dir();
 
-    if !channels.exists() {
+    if watch_all && !channels.exists() {
+        env.paths.ensure_data_dir()?;
+    } else if !channels.exists() {
         if format != OutputFormat::Json {
             println!("No channels yet. Send a message first!");
         }
@@ -52,8 +54,12 @@ pub fn run(
         })
         .transpose()?;
 
-    // Determine which channels to watch
-    let watching: Vec<String> = if let Some(ch) = channel {
+    // Register before listing or replaying: stdout can block during replay.
+    // Events already covered by the initial read are harmless because the
+    // follower resumes from that same read.
+    let (_watcher, rx) =
+        watch_directory(&channels).with_context(|| "Failed to set up file watcher")?;
+    let watching = if let Some(ch) = channel {
         vec![ch]
     } else if watch_all {
         list_channels(&channels)?
@@ -62,24 +68,12 @@ pub fn run(
         vec!["general".to_string()]
     };
 
-    if watching.is_empty() {
-        if format != OutputFormat::Json {
-            println!("No channels to watch.");
-        }
-        return Ok(());
-    }
-
     if format != OutputFormat::Json {
         // Print header
-        if watching.len() == 1 {
-            println!("{}", format!("Watching #{}", watching[0]).cyan().bold());
+        if watch_all {
+            println!("{}", "Watching all channels".cyan().bold());
         } else {
-            println!(
-                "{}",
-                format!("Watching {} channels", watching.len())
-                    .cyan()
-                    .bold()
-            );
+            println!("{}", format!("Watching #{}", watching[0]).cyan().bold());
         }
     }
 
@@ -91,7 +85,7 @@ pub fn run(
         let (follower, live) = ChannelFollower::at_end(&env.paths.channel_path(ch))
             .with_context(|| format!("Failed to read #{ch}"))?;
         for msg in &live[live.len().saturating_sub(10)..] {
-            print_message(msg, watching.len() > 1, format)?;
+            print_message(msg, watch_all, format)?;
         }
         followers.insert(ch.clone(), follower);
     }
@@ -103,28 +97,27 @@ pub fn run(
         );
     }
 
-    // Set up file watcher
-    let (_watcher, rx) =
-        watch_directory(&channels).with_context(|| "Failed to set up file watcher")?;
-
     // Main watch loop
     loop {
-        let changed = debounce_events(&rx, Duration::from_millis(100));
+        let changed = debounce_events_checked(&rx, Duration::from_millis(100))?;
         let channel_changes = filter_channel_events(changed);
 
         for ch in channel_changes {
-            // Only process channels we're watching
-            if !watching.contains(&ch) {
+            // Only process channels we're watching. With --all that includes
+            // a channel created after the watch started: its follower starts
+            // at offset 0, so its first message is not missed.
+            if !watch_all && !followers.contains_key(&ch) {
                 continue;
             }
 
-            let path = env.paths.channel_path(&ch);
+            // The event name is a file stem, not a user-supplied target.
+            let path = channels.join(format!("{ch}.jsonl"));
             let follower = followers.entry(ch.clone()).or_default();
 
             match follower.poll(&path) {
                 Ok(polled) => {
                     for msg in &polled.messages {
-                        print_message(msg, watching.len() > 1, format)?;
+                        print_message(msg, watch_all, format)?;
                     }
                 }
                 Err(e) => {

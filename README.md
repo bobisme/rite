@@ -404,12 +404,17 @@ rite statuses clear
 Stream new messages in real-time without polling.
 
 ```bash
-# Watch all channels
+# Watch existing and future channels, even if the store is empty
 rite watch --all
 
 # Watch a specific channel
 rite watch --channel general
 ```
+
+`rite watch` defaults to `#general`. Choose either `--channel` or `--all`.
+Watch replays up to ten recent messages per existing channel, then streams
+new messages. With `--all`, a newly created channel is read from its first
+message. Use `--format json` for one message per line without headers.
 
 ### Keeping a conversation going in OpenCode
 

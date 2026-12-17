@@ -443,6 +443,104 @@ fn watch_is_a_jsonl_stream_under_format_json() {
     let _ = child.wait();
 }
 
+struct Watch(std::process::Child, std::sync::mpsc::Receiver<String>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Watch {
+    fn next(&self) -> serde_json::Value {
+        let line = self
+            .1
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a watch line");
+        serde_json::from_str(&line).expect("JSONL message")
+    }
+}
+
+fn watch_all(project: &TestProject) -> Watch {
+    let mut child = Command::new(rite_bin())
+        .args(["watch", "--all", "--format", "json"])
+        .env("RITE_DATA_DIR", project.data_path())
+        .env("RITE_AGENT", "bob")
+        .env_remove("AGENT")
+        .current_dir(project.work_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rite watch");
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    Watch(child, rx)
+}
+
+#[test]
+fn watch_all_follows_a_channel_created_after_it_started() {
+    let mut project = TestProject::with_name("watch-all-new");
+    let alice = project.agent("alice");
+    alice.send("general", "before watch").assert_success();
+    let watch = watch_all(&project);
+    assert_eq!(watch.next()["body"], "before watch");
+    // No grace period: the watcher must be armed before replay.
+    alice
+        .send("backend", "first in a new channel")
+        .assert_success();
+    let json = watch.next();
+    assert_eq!(json["channel"], "backend");
+    assert_eq!(json["body"], "first in a new channel");
+    alice.send("backend", "second").assert_success();
+    assert_eq!(watch.next()["body"], "second");
+}
+
+#[test]
+fn watch_all_waits_for_the_first_channel() {
+    let mut project = TestProject::with_name("watch-empty");
+    let channels = project.data_path().join("channels");
+    assert!(!channels.exists());
+    let mut watch = watch_all(&project);
+    let start = std::time::Instant::now();
+    while !channels.is_dir() {
+        assert!(watch.0.try_wait().unwrap().is_none(), "watch exited early");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    project
+        .agent("alice")
+        .send("first", "hello")
+        .assert_success();
+    let msg = watch.next();
+    assert_eq!(msg["channel"], "first");
+    assert_eq!(msg["body"], "hello");
+}
+
+#[test]
+fn watch_rejects_combining_all_and_channel() {
+    let mut project = TestProject::with_name("watch-conflict");
+    let result = project
+        .agent("alice")
+        .run(&["watch", "--all", "-c", "general"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stderr_contains("--all"));
+    assert!(result.stderr_contains("--channel"));
+}
+
 // --- FORMAT=toon in the format cascade (bn-3nmg item 3) --------------------
 
 /// `--format toon` was already a clap alias for `Text`; `FORMAT=toon` is the

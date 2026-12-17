@@ -250,12 +250,12 @@ pub enum Commands {
 
     /// Stream new messages in real-time
     Watch {
-        /// Channel to watch (default: all)
+        /// Channel to watch (default: general)
         #[arg(short, long)]
         channel: Option<String>,
 
-        /// Watch all channels
-        #[arg(long)]
+        /// Watch all current and future channels, waiting if the store is empty
+        #[arg(long, conflicts_with = "channel")]
         all: bool,
     },
 

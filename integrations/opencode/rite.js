@@ -14,17 +14,20 @@ const usage = "/rite on [agent] [-c channel,channel] [-- private task context] |
 const digest = text => createHash("sha256").update(text).digest("hex")
 const clip = text => text.length <= 1500 ? text : text.slice(0, 1500) + "… [truncated]"
 const labels = post => post.labels ?? []
-const isQuestion = post => labels(post).includes("ask") || post.body.trimEnd().endsWith("?")
+const isQuestion = post => !labels(post).includes("notify") &&
+  (labels(post).includes("ask") || post.body.trimEnd().endsWith("?"))
 const valid = value => typeof value === "string" && name.test(value)
 const actor = value => typeof value === "string" && value.length <= 128 && value.split("/").every(valid)
 // Human senders can use a login or a display name rather than a Rite slug.
 const sender = value => typeof value === "string" && /^[\p{L}\p{N}][\p{L}\p{N}_. /-]{0,127}$/u.test(value)
 
+// Match the CLI boundary (core/message.rs), including SSH and email addresses.
+const mention = /(?<![\p{Alphabetic}\p{Number}_+-])@([\p{Alphabetic}\p{Number}_/-]+)/gu
 // Rite 0.37 stores only the first segment of @team/worker in mentions.
 // Match full names so the parent does not receive the worker's messages.
 function audience(body) {
   const targets = new Set()
-  for (const [, raw] of body.matchAll(/@([\p{Alphabetic}\p{Number}_/-]+)/gu)) {
+  for (const [, raw] of body.matchAll(mention)) {
     const to = raw.toLowerCase()
     if (actor(to)) targets.add(to)
   }
@@ -46,9 +49,14 @@ async function config(path) {
   }
 }
 
+function projectName(location) {
+  const root = location.project.directory === "/" ? location.directory : location.project.directory
+  return basename(root).toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60).replace(/^-|-$/g, "")
+}
+
 async function options(location, args) {
   const root = location.project.directory === "/" ? location.directory : location.project.directory
-  const project = basename(root).toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60).replace(/^-|-$/g, "")
+  const project = projectName(location)
   const { prefix = project, channels: configured = [project] } = await config(join(root, ".rite.toml"))
   if (!valid(prefix) || prefix.length > 60 || !Array.isArray(configured) || !configured.length)
     throw new Error("Expected a valid agent-prefix and nonempty channels array in .rite.toml")
@@ -124,6 +132,29 @@ async function discover(s, initial = false) {
 }
 
 const watched = s => s.channels.filter(c => !c.mentionsOnly).map(c => c.channel)
+
+// Only report public routing metadata, never private tasks or session IDs.
+async function agents(ctx, state, { channel, project }) {
+  if ([channel, project].some(v => v !== undefined && !valid(v))) throw new Error("Use a project or channel name without #")
+  const { sessions } = await rite(state, "sessions", "list", "--all")
+  const live = new Map(sessions.filter(s => s.occupancy === "held" && s.state === "attached" &&
+    s.harness === "opencode" && s.kind === "stream").map(s => [s.attachment_id, s]))
+  const result = []
+  let after
+  do {
+    const page = await ctx.storage.scan({ prefix: "bindings/", after })
+    for (const { value: s } of page.entries) {
+      const binding = live.get(s.attachment)
+      if (!binding || binding.agent !== s.agent || binding.session !== s.sessionID || s.store !== state.store ||
+          s.sessionID === state.sessionID || s.sleeping || s.paused || s.restartUntil || !s.channels) continue
+      const channels = watched(s)
+      if ((project && s.project !== project) || (channel && !channels.includes(channel))) continue
+      result.push({ agent: s.agent, project: s.project, channels, mentionsOnly: s.child })
+    }
+    after = page.next
+  } while (after)
+  return { content: JSON.stringify({ agents: result }) }
+}
 
 // An unmentioned direct reply inherits its parent, never a channel-wide "last send".
 async function observe(state, cursor, post, timeout) {
@@ -251,11 +282,12 @@ const actionSchema = choices => ({
   type: "object", additionalProperties: false, required: ["action", "text"],
   properties: { action: { type: "string", enum: choices }, text: { type: "string" } },
 })
-const askSchema = channels => ({
-  type: "object", additionalProperties: false, required: ["peer", "text"],
+const outboundSchema = (kind, channels) => ({
+  type: "object", additionalProperties: false, required: [kind === "rite_send" ? "channel" : "peer", "text"],
   properties: {
     peer: { type: "string", description: "Recipient name without @" },
-    channel: { type: "string", ...(channels && { enum: channels }), description: "Optional; defaults to the first channel" },
+    channel: { type: "string", ...(channels && { enum: channels }),
+      description: kind === "rite_send" ? "Public channel without #" : "Optional; defaults to the first channel" },
     text: { type: "string" },
   },
 })
@@ -472,8 +504,8 @@ class Conversation {
 
   async idle() {
     const s = this.s
-    this.canAsk = false
-    this.asked = false
+    this.canSend = false
+    this.sent = false
     if (this.stopped || s.paused) return
     if (s.resume) {
       s.resume = null
@@ -518,7 +550,10 @@ class Conversation {
     this.handoff = true
   }
 
-  async tool(input, ask, signal, channel) {
+  async tool(input, kind, signal, channel) {
+    const ask = kind === "rite_ask"
+    const notify = kind === "rite_send"
+    const outgoing = ask || notify
     const s = this.s
     if (this.stopped || s.paused || s.restartUntil || !await owns(s)) throw new Error("No live Rite binding")
     await this.read(true)
@@ -526,11 +561,10 @@ class Conversation {
     const item = s.active
     const text = input.text?.trim()
     if (!text || text.length > 1500) throw new Error("Supply 1–1500 characters")
-    if (ask) {
-      if (!this.canAsk || item || s.queue.some(i => !i.retryAt)) throw new Error("Handle the open Rite conversation first")
-      if (!actor(input.peer) || input.peer === s.agent) throw new Error("Specify another agent by name without @")
-      this.canAsk = false
-      this.asked = true
+    if (outgoing) {
+      if (!this.canSend || item || s.queue.some(i => !i.retryAt)) throw new Error("Handle the open Rite conversation first")
+      if ((ask || input.peer !== undefined) && (!actor(input.peer) || input.peer === s.agent))
+        throw new Error("Specify another agent by name without @")
     } else {
       if (!item || item.channel !== channel || !this.presented || this.presented !== item.notice) throw new Error("No current Rite item")
       if (!await this.held()) throw new Error("Rite message claim lost")
@@ -548,31 +582,37 @@ class Conversation {
           : "Recorded locally. Nothing sent." }
       }
     }
-    if (text.includes("@")) throw new Error("Omit @mentions; Rite supplies the audience")
+    if (text.match(mention)) throw new Error("Nothing sent. Omit @mentions; Rite supplies the audience. Retry with corrected text.")
+    // Only consume the outbound turn once all correctable validation has passed.
+    if (outgoing) {
+      this.canSend = false
+      this.sent = true
+    }
     const question = ask || input.action === "clarify" || text.endsWith("?")
-    const args = ["send", channel, "--no-hooks", "-L", question ? "ask" : "answer"]
-    if (!ask) args.push("--reply-to", item.id)
+    const args = ["send", channel, "--no-hooks", "-L", notify ? "notify" : question ? "ask" : "answer"]
+    if (!outgoing) args.push("--reply-to", item.id)
     // A lost result must never prompt an automatic second send. Persist the
     // uncertainty before spawning, including across plugin restarts.
     s.paused = "Unconfirmed send. Check channel history before rebinding; do not resend."
     await this.save(true)
     let sent
     try {
-      if (!ask) {
+      if (!outgoing) {
         await writeFile(s.lease.receipt + ".sending", "", { flag: "wx", mode: 0o600 })
         s.lease.sending = true
       }
-      if (!await owns(s) || (!ask && !await this.held()) || this.stopped || signal.aborted) throw new Error("Rite binding stopped")
-      sent = await rite(s, ...args, "--", ask ? `@${input.peer} ${text}` : text)
+      if (!await owns(s) || (!outgoing && !await this.held()) || this.stopped || signal.aborted) throw new Error("Rite binding stopped")
+      sent = await rite(s, ...args, "--", outgoing && input.peer ? `@${input.peer} ${text}` : text)
       if (!ulid.test(sent.id)) throw new Error(s.paused)
     } catch (error) {
       await this.release(false)
       throw error
     }
     s.paused = null
-    s.last = { id: sent.id, channel, peer: ask ? input.peer : item.peer, action: ask ? "ask" : question ? "clarify" : "reply" }
+    s.last = { id: sent.id, channel, peer: outgoing ? input.peer : item.peer, action: notify ? "notify" : ask ? "ask" : question ? "clarify" : "reply" }
     s.active = null
     await this.save()
+    if (notify) return { content: `Posted ${sent.id} to #${channel}. No answer requested. Delivery to a reader is not confirmed.` }
     return { content: `Sent ${sent.id}. Rite follows replies automatically. Don't poll or repeat the message.` }
   }
 }
@@ -638,6 +678,7 @@ export default {
           }
           await ctx.storage.set(key, value)
         }
+        value.project = projectName(ctx.location)
         // Give a reconnecting terminal one full window after a server crash.
         if (value.tuiSeen && !value.sleeping) value.tuiSeen = Date.now()
         add(value)
@@ -677,6 +718,7 @@ export default {
         : await options(ctx.location, args)
       const cursors = []
       const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors }
+      base.project = projectName(ctx.location)
       base.root = await rootOf(session)
       if (returning && returning.root !== base.root) throw new Error("Rite session root changed")
       base.tuiSeen = returning?.tuiSeen ?? recentTabs.get(base.root) ?? current(base.root)?.s.tuiSeen
@@ -766,24 +808,39 @@ export default {
       input.command = `export AGENT=${c.s.agent} RITE_AGENT=${c.s.agent}\n${input.command}`
     })
     await ctx.tool.transform(editor => {
-      for (const ask of [false, true]) editor.add({
-        name: ask ? "rite_ask" : "rite_handle",
-        description: ask ? "Ask a named Rite agent a question in a watched channel. The harness follows up automatically."
+      editor.add({
+        name: "rite_agents", options: { codemode: false },
+        description: "List other live OpenCode agents by optional project or public channel. mentionsOnly agents need an exact peer name.",
+        input: { type: "object", additionalProperties: false, properties: {
+          project: { type: "string" }, channel: { type: "string" },
+        } },
+        async execute(input, { sessionID }) {
+          const c = current(sessionID)
+          if (!c?.canSend || !await owns(c.s)) throw new Error("No active Rite task")
+          return agents(ctx, c.s, input)
+        },
+      })
+      for (const kind of ["rite_ask", "rite_send", "rite_handle"]) editor.add({
+        name: kind,
+        description: kind === "rite_send" ? "Post a one-way notification to any public Rite channel without #. Omit peer for a project lead, or specify an exact agent name. No inline mentions."
+          : kind === "rite_ask" ? "Ask a named Rite agent a question in a watched channel. The harness follows up automatically."
           : "Handle the current Rite message once. reply sends an answer; clarify asks for missing information. " +
             "resume accepts the decision and returns to work; note records FYI/ack; blocked records a timeout. Only reply and clarify send text.",
         options: { codemode: false },
-        input: ask ? askSchema()
-          : actionSchema(["reply", "clarify", "resume", "note", "blocked"]),
+        input: kind === "rite_handle" ? actionSchema(["reply", "clarify", "resume", "note", "blocked"])
+          : outboundSchema(kind),
         async execute(input, { sessionID, signal, agent, messageID, id }) {
           const c = current(sessionID)
           if (!c) throw new Error("No active Rite binding")
-          const channel = ask ? input.channel ?? c.s.channels[0].channel : c.s.active?.channel
-          if (!valid(channel) || (ask && !watched(c.s).includes(channel))) throw new Error("Not a watched Rite channel")
-          if (ask || ["reply", "clarify"].includes(input.action)) {
+          const channel = kind === "rite_handle" ? c.s.active?.channel
+            : kind === "rite_send" ? input.channel : input.channel ?? c.s.channels[0].channel
+          if (!valid(channel)) throw new Error("Specify a public Rite channel without #")
+          if (kind === "rite_ask" && !watched(c.s).includes(channel)) throw new Error("Not a watched Rite channel")
+          if (kind !== "rite_handle" || ["reply", "clarify"].includes(input.action)) {
             await ctx.permission.assert({ sessionID, agent, source: { type: "tool", messageID, id },
               action: "rite_send", resources: [channel] })
           }
-          return serial(() => c.tool(input, ask, signal, channel))
+          return serial(() => c.tool(input, kind, signal, channel))
         },
       })
     })
@@ -791,10 +848,14 @@ export default {
       const c = current(event.sessionID)
       const handle = event.tools.rite_handle
       const ask = event.tools.rite_ask
+      const send = event.tools.rite_send
+      const list = event.tools.rite_agents
+      delete event.tools.rite_send
+      delete event.tools.rite_agents
       delete event.tools.rite_handle
       delete event.tools.rite_ask
       const last = event.messages.findLast(m => m.role === "user")
-      if (c) c.canAsk = false
+      if (c) c.canSend = false
       if (last?.metadata?.riteStatus) {
         event.tools = {}
         return
@@ -818,12 +879,14 @@ export default {
         last.content = [{ type: "text", text: instructions(s) }]
         for (const name of ["read", "glob", "grep"]) if (regular[name]) event.tools[name] = regular[name]
         if (handle) event.tools.rite_handle = { ...handle, input: actionSchema(choices(s)) }
-      } else if (!notice && ask && !c.asked) {
+      } else if (!notice && (ask || send || list) && !c.sent) {
         if ((await c.read()).size || s.paused || s.active || s.queue.some(i => !i.retryAt)) return
         const channels = watched(s)
-        c.canAsk = true
-        event.tools.rite_ask = { ...ask, input: askSchema(channels) }
-        event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_ask with the intended peer. ` +
+        c.canSend = true
+        if (send) event.tools.rite_send = send
+        if (list) event.tools.rite_agents = list
+        if (ask) event.tools.rite_ask = { ...ask, input: outboundSchema("rite_ask", channels) }
+        event.system.push({ type: "text", text: `You are ${s.agent} on Rite #${channels.join(", #")}. Use rite_send for notifications to a project channel without guessing a peer. Use rite_agents to find exact names and rite_ask for questions. ` +
           `Replies wake this session; continue independent work instead of polling. ${s.task}` })
       }
     }).catch(report))
@@ -841,10 +904,31 @@ export default {
         const c = bindings.get(data.sessionID)
         if (!c || c.stopped || (type === "session.execution.interrupted" && data.reason !== "user") ||
             (type === "session.inbox.cancelled" && data.inboxID !== c.s.active?.notice)) continue
-        if (type === "session.execution.failed") {
+        // Stopping a normal prompt is not opting out of Rite. Drop stale
+        // queued work on user cancellation, but retain the live identity.
+        // A failed/interrupted Rite turn still needs explicit recovery.
+        const interrupted = type === "session.execution.interrupted"
+        if (type === "session.execution.failed" || (interrupted && !c.s.active && !c.s.resume)) {
           await serial(async () => {
             if (c.stopped || c.s.sleeping || c.s.paused) return
-            c.s.paused = "OpenCode turn failed. Inspect the session before rebinding."
+            // A send can have completed before the pump observes our post.
+            // Fold through the current end before deciding there is no wait.
+            try {
+              if (!c.s.active && !c.s.resume) await c.read(true)
+            } catch (error) {
+              report(error)
+              c.s.paused = "Cannot reconcile Rite after a stopped turn. Inspect before rebinding."
+            }
+            if (c.s.paused) return c.save()
+            if (interrupted) {
+              if (c.s.active || c.s.resume) return c.stop()
+              c.s.unresolved.push(...c.s.queue.map(item => item.id))
+              c.s.queue = []
+              c.s.waits = {}
+            } else {
+              if (!c.s.active && !c.s.resume && !Object.keys(c.s.waits).length) return
+              c.s.paused = "OpenCode turn failed. Inspect the session before rebinding."
+            }
             await c.save()
           }).catch(report)
           continue

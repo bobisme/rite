@@ -1284,9 +1284,15 @@ mod legacy_differential {
                 c.expires_at > now || c.expires_at <= now - chrono::Duration::seconds(1)
             }));
             let new = claim_presence(&ClaimSet::fold(&log), now);
-            // Compare the old algorithm on the same visible identities,
-            // preserving the original log order and independent legacy fold.
+            // The legacy fold didn't need owners. For display, an ownerless
+            // update inherits the last named owner of this id in log order.
+            let mut owners = HashMap::new();
             let projected = log.into_iter().map(|mut c| {
+                if let Some(owner) = &c.owner {
+                    owners.insert(c.id, owner.clone());
+                } else {
+                    c.owner = owners.get(&c.id).cloned();
+                }
                 c.agent = display_agent(&c).to_owned();
                 c
             }).collect();

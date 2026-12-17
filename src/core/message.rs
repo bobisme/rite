@@ -640,21 +640,18 @@ pub fn filter_deleted(messages: Vec<Message>) -> Vec<Message> {
 /// Extract @mentions from message body.
 fn extract_mentions(body: &str) -> Vec<String> {
     let mut mentions = Vec::new();
-    let mut chars = body.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '@' {
-            let mut name = String::new();
-            while let Some(&next) = chars.peek() {
-                if next.is_alphanumeric() || next == '_' || next == '-' {
-                    name.push(chars.next().unwrap());
-                } else {
-                    break;
-                }
-            }
-            if !name.is_empty() {
-                mentions.push(name);
-            }
+    for (index, _) in body.match_indices('@') {
+        // Keep in sync with OpenCode's audience parser. An embedded @ in
+        // an email or SSH destination must not notify the hostname.
+        if body[..index].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '+')) {
+            continue;
+        }
+        let name: String = body[index + 1..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        if !name.is_empty() {
+            mentions.push(name);
         }
     }
 
@@ -915,7 +912,10 @@ mod tests {
         );
         assert_eq!(extract_mentions("No mentions here"), Vec::<String>::new());
         assert_eq!(extract_mentions("@SingleMention"), vec!["SingleMention"]);
-        assert_eq!(extract_mentions("Email test@example.com"), vec!["example"]);
+        assert_eq!(
+            extract_mentions("Email test+dev@example.com, ssh pod-42@ssh.example.org (@sam),@kim"),
+            vec!["sam", "kim"]
+        );
         // Test hyphenated agent names (kebab-case)
         assert_eq!(
             extract_mentions("Hey @iron-bear and @swift-falcon"),

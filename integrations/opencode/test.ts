@@ -42,6 +42,11 @@ async function eventually(test: () => unknown) {
 }
 
 function scripted(text: string, tools: any[]) {
+  if (text === "Find listeners") return { tool: "rite_agents", args: { channel: "ward-next", project: "ward-next" } }
+  if (text === "Notify project") return { tool: "rite_send", args: { channel: "ward-next", text: "Pod up: pod-42@ssh.example.org" } }
+  if (text === "Notify peer") return { tool: "rite_send", args: { channel: "ward-next", peer: "operator", text: "FYI: ready?" } }
+  if (text === "Retry ask") return { tool: "rite_ask", args: { peer: "operator", text: "Check @someone?" } }
+  if (text === "Ask then fail") return { tool: "rite_ask", args: { peer: "operator", text: "Proceed?" } }
   if (text === "Check identity") return { tool: "shell", args: { command: 'echo "$AGENT:$RITE_AGENT:$(rite whoami --format text)"' } }
   const handle = tools.find(t => t.function.name === "rite_handle")
   if (text.startsWith("Report this local Rite status")) {
@@ -59,7 +64,11 @@ function scripted(text: string, tools: any[]) {
     return { tool: "rite_ask", args: { peer: "lee", channel: "other", text: "Which build?" } }
   }
   if (!handle) return { text: "Finished" }
-  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask"].includes(t.function.name)))
+  assert(!tools.some(t => ["shell", "write", "edit", "rite_ask", "rite_send", "rite_agents"].includes(t.function.name)))
+  if (text.includes("Pod up: pod-42@ssh.example.org")) {
+    calls.push("notified")
+    return { tool: "rite_handle", args: { action: "note", text: "Received" } }
+  }
   if (text.includes("delivery probe")) {
     const [, agent, ch] = text.match(/you are ([\w-]+), talking to bob in #([\w-]+)/)!
     const msg = rite("bob", "history", ch).messages.findLast((p: Post) => p.agent === "bob" && text.includes(p.body))
@@ -168,9 +177,10 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 105) return new Response("Too many steps", { status: 400 })
+  if (++steps > 125) return new Response("Too many steps", { status: 400 })
   let result
-  if (!local && last.content?.includes("fail this turn")) {
+  if (!local && (last.content?.includes("fail this turn") ||
+      (last.role === "tool" && messages.at(-2)?.tool_calls?.[0]?.function.arguments.includes("Proceed?")))) {
     calls.push("failed")
     return new Response("Fixture model failed", { status: 400 })
   } else if (last.content === "busy") {
@@ -184,6 +194,9 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
       console.error(error)
       return new Response("Invalid local model response", { status: 400 })
     }
+  } else if (last.role === "tool" && last.content.includes("Omit @mentions")) {
+    assert(tools.some((t: any) => t.function.name === "rite_ask"))
+    result = { tool: "rite_ask", args: { peer: "operator", text: "Check ops+dev@example.org?" } }
   } else {
     result = last.role === "tool" ? { text: "Finished" } : scripted(last.content, tools)
   }
@@ -199,7 +212,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
     { headers: { "Content-Type": "text/event-stream" } })
 }
 const id = Provider.ID.make("fixture")
-const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_reply"]
+const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_send", "rite_agents", "rite_reply"]
 // The control gets the same task, reading/writing tools and routing, but
 // only a plain notification and a way to reply. No coaching or follow-up.
 const recipients = new Map<string, { sessionID: string; task: string }>()
@@ -257,8 +270,8 @@ const open = () => OpenCode.create({
   } }],
 })
 let host = await open()
-const create = async (title: string, parentID?: string) => (await host.sessions.create({
-  title, parentID, location: { directory: dir }, model: { id: "test", providerID: id },
+const create = async (title: string, parentID?: string, directory = dir) => (await host.sessions.create({
+  title, parentID, location: { directory }, model: { id: "test", providerID: id },
   permissions: [{ action: "*", resource: "*", effect: "allow" }],
 })).id
 const command = (sessionID: string, text: string) => host.sessions.command({ sessionID, name: "rite", text })
@@ -472,6 +485,13 @@ async function deterministic() {
     }
     release.resolve()
     await wait(sessionID)
+    if (agent === "cancel") {
+      await Bun.sleep(1300)
+      assert.equal(rite(agent, "sessions", "list").sessions[0].attachment_id, attachment)
+      assert.equal((await notices(sessionID)).length, 0)
+      await command(sessionID, "off")
+      continue
+    }
     await eventually(() => !rite(agent, "sessions", "list").sessions.length)
     assert.equal((await notices(sessionID)).length, 0)
   }
@@ -570,6 +590,72 @@ async function deterministic() {
   log("contested broadcasts survive a lost winner; uncertain send requires inspection")
 
   await lifetime(other, b)
+  await notifications()
+}
+
+async function notifications() {
+  const destination = `${scratch}/ward-next`
+  await Bun.write(`${destination}/.rite.toml`, 'agent-prefix = "different"')
+  const receiver = await create("receiver", undefined, destination)
+  const listener = (await status(receiver)).agent
+  const source = await create("sender")
+  const { agent: sender, channels } = await status(source)
+  const prompt = async (text: string) => {
+    await host.sessions.prompt({ sessionID: source, text })
+    await wait(source)
+    return JSON.stringify((await context(source)).slice(-5))
+  }
+  const found = await prompt("Find listeners")
+  assert(found.includes(listener), found.slice(-1200))
+  assert(!found.includes(receiver))
+  const receipt = await prompt("Notify project")
+  const posts = rite("bob", "history", "ward-next").messages
+  assert.equal(posts.length, 1, receipt.slice(-1200))
+  assert.equal(posts[0].agent, sender)
+  assert.equal(posts[0].body, "Pod up: pod-42@ssh.example.org")
+  assert.deepEqual(posts[0].mentions ?? [], [])
+  assert(receipt.includes(posts[0].id))
+  await eventually(() => calls.includes("notified"))
+  await prompt("Notify peer")
+  const direct = rite("bob", "history", "ward-next").messages.at(-1)
+  assert.equal(direct.body, "@operator FYI: ready?")
+  assert.deepEqual(direct.mentions, ["operator"])
+  assert.deepEqual(direct.labels, ["notify"])
+  assert.deepEqual((await status(source)).waiting, [])
+  const retry = await prompt("Retry ask")
+  const asks = rite("bob", "history", channels[0]).messages.filter((p: Post) => p.agent === sender)
+  assert.equal(asks.length, 1, retry.slice(-1400))
+  assert.equal(asks[0].body, "@operator Check ops+dev@example.org?")
+  await command(source, "off")
+  await command(receiver, "off")
+  const denied = (await host.sessions.create({
+    title: "denied", location: { directory: dir }, model: { id: "test", providerID: id },
+    permissions: [{ action: "rite_send", resource: "ward-next", effect: "deny" }],
+  })).id
+  await host.sessions.prompt({ sessionID: denied, text: "Notify project" })
+  await wait(denied)
+  assert(JSON.stringify(await context(denied)).includes("rite_send"))
+  assert.equal(rite("bob", "history", "ward-next").messages.length, 2)
+  await command(denied, "off")
+  for (const observed of [false, true]) {
+    const id = await create("failed ask")
+    const { agent, channels } = await status(id)
+    if (observed) {
+      rite(agent, "send", channels[0], "@operator Proceed?", "-L", "ask")
+      await Bun.sleep(1300)
+      assert.equal((await status(id)).waiting.length, 1)
+    }
+    await host.sessions.prompt({ sessionID: id, text: observed ? "fail this turn" : "Ask then fail" })
+    await wait(id)
+    await eventually(async () => (await host.sessions.get({ sessionID: id })).outcome === "failed")
+    const ask = rite("bob", "history", channels[0]).messages.findLast((p: Post) => p.agent === agent)
+    rite("operator", "send", channels[0], `@${agent} yes`, "--reply-to", ask.id)
+    await Bun.sleep(1300)
+    assert.match((await status(id)).paused, /failed/)
+    assert.equal((await notices(id)).length, 0)
+    await command(id, "off")
+  }
+  log("cross-project discovery, notification with SSH address, same-turn corrected ask")
 }
 
 async function lifetime(other: string, headless: string) {

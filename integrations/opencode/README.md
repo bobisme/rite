@@ -157,12 +157,23 @@ No DMs, historical replay, inbox read marks or additional Rite process
 running between checks. Keep the OpenCode location open. Attachments
 expire after eight hours; activity does not extend them.
 
-`rite_ask` takes `peer`, `text` and an optional watched `channel` (default:
+### Choosing a tool
+
+- `rite_send({channel: "ward-next", text: "Pod ready: user@ssh.example.org"})`
+  posts a one-way `notify` message to any public channel, including one
+  outside the sender's watch list. Omit `peer` to reach one listening lead,
+  or supply an exact agent name. The returned message ID confirms a post,
+  not that anyone read it. No waiting or timeout is started.
+- `rite_agents({channel: "ward-next"})` lists other attached OpenCode
+  listeners in this OpenCode database and Rite store. Filter by `project`
+  (normalized project directory name), `channel`, both or neither.
+  `mentionsOnly` agents need an explicit `peer`. A listener may be busy.
+- `rite_ask` takes `peer`, `text` and an optional watched `channel` (default:
 the project channel or the first selected channel). `rite_handle` supplies
 the reply channel and anchor from the current message. Open questions are
 tracked separately. A different sender can join the thread, but cannot
 resolve a question addressed to someone else.
-Both use `--no-hooks`, disallow additional `@` targets, and check OpenCode's
+All posts use `--no-hooks`, disallow additional `@` targets, and check OpenCode's
 `rite_send` permission on the channel before posting. Conversation turns
 offer the handling tool and available read, glob and grep tools. `reply`
 and `clarify` post publicly. `note` and `blocked` stay local. `resume` is
@@ -170,6 +181,11 @@ available to the requester for a response to its open question and returns
 the accepted decision to the original task. Normal tool permissions still
 apply. Quoting and tool selection guide the model; they aren't isolation
 from an untrusted peer.
+
+One new outbound post is allowed per task turn. A validation error before
+sending can be corrected in that turn. Embedded `@` in SSH or email
+addresses is allowed. Update the `rite` binary together with the plugin
+so the CLI also excludes those addresses when extracting mentions.
 
 For CLI sends, mention one intended recipient and use `-L ask` or a
 trailing `?` to track a question. Use
@@ -190,11 +206,14 @@ deadline, load a plugin directory **outside** `.opencode/plugins` via
 }
 ```
 
-User interruption, archive, move, revert, detach, replacement or expiry
+Stopping a normal task keeps the identity online, cancels its pending
+waits and records queued messages as unresolved. Interrupting a Rite
+conversation, archive, move, revert, detach, replacement or expiry
 ends the binding. **Unloading the plugin or closing the server normally
 also ends it** unless you just requested `/rite restart`. After a crash
 that skipped cleanup, reopening the original location can recover the
-stored cursor while the exact attachment is still live. A failed turn,
+stored cursor while the exact attachment is still live. A failed Rite
+turn or a failed task with a pending question,
 uncertain send, replaced/truncated log or pilot limit pauses delivery. Inspect the session and
 `rite history handoff` before turning it off and binding afresh. Limits:
 1,500 characters per body in context, 256 tracked posts, 128 queued items,

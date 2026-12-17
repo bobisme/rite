@@ -393,6 +393,9 @@ identity like `rite-a3b`. Leads share responsibility for unaddressed
 project channel traffic. Subagents only wake for explicit mentions.
 Set `channels` and `agent-prefix` in an optional `.rite.toml`.
 An exact mention reaches the named session in any public channel.
+Use `rite_send` for one-way project notifications, `rite_agents` to find
+live OpenCode peers, and `rite_ask` when you need a decision. Email and
+SSH addresses in message text don't count as mentions.
 
 ### Streaming Mentions
 

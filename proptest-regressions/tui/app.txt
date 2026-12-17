@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6433ee2df45f2cc7f745ccdf516ec05c1161a8b86d41dab8a66084e760b45cac # shrinks to log = [FileClaim { ts: 2026-01-01T00:00:00Z, id: Ulid(2055173893346078522820113829174706177), agent: "alice", patterns: ["/p/src/**"], expires_at: 2026-01-01T00:00:00Z, active: false, event: Created, message: None, owner: Some("01J0000000000000000000000A"), extra: {} }, FileClaim { ts: 2026-01-01T00:00:00.001Z, id: Ulid(2055173893346078522820113829174706177), agent: "session:01J0000000000000000000000A", patterns: ["agent://x"], expires_at: 2026-01-01T00:00:00Z, active: false, event: Created, message: None, owner: None, extra: {} }], now = 2025-12-31T23:59:59.500Z

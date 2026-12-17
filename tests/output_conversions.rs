@@ -432,6 +432,61 @@ fn watch_is_a_jsonl_stream_under_format_json() {
     let _ = child.wait();
 }
 
+/// `watch --all` follows channels created after it started: the first message
+/// of a new channel (a first claim creates `#claims`, a first DM its channel)
+/// is streamed like any other.
+#[test]
+fn watch_all_follows_a_channel_created_after_it_started() {
+    let mut project = TestProject::with_name("watch-all-new");
+    let alice = project.agent("alice");
+    alice.send("general", "before watch").assert_success();
+
+    let mut child = Command::new(rite_bin())
+        .args(["watch", "--all", "--format", "json"])
+        .env("RITE_DATA_DIR", project.data_path())
+        .env("RITE_AGENT", "bob")
+        .env_remove("AGENT")
+        .current_dir(project.work_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rite watch");
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || {
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a watch line")
+    };
+
+    // The replayed backlog, then the watcher is armed.
+    assert!(next().contains("before watch"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    alice
+        .send("backend", "first in a new channel")
+        .assert_success();
+    let line = next();
+    let json: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(json["channel"], "backend", "{line}");
+    assert_eq!(json["body"], "first in a new channel");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // --- FORMAT=toon in the format cascade (bn-3nmg item 3) --------------------
 
 /// `--format toon` was already a clap alias for `Text`; `FORMAT=toon` is the

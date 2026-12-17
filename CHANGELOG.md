@@ -5,6 +5,13 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `rite watch --all` follows channels created after it started. It used to
+  watch only the channels that existed when it began, so the first claim (which
+  creates `#claims`), a first DM or any new channel never reached the stream.
+  A new channel is read from its start, so its first message is included.
+
 ## [0.37.1] - 2026-12-15
 
 Security release: dependency updates for every open `cargo audit` advisory,

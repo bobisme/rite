@@ -53,7 +53,7 @@ pub fn run(
         .transpose()?;
 
     // Determine which channels to watch
-    let watching: Vec<String> = if let Some(ch) = channel {
+    let mut watching: Vec<String> = if let Some(ch) = channel {
         vec![ch]
     } else if watch_all {
         list_channels(&channels)?
@@ -113,9 +113,14 @@ pub fn run(
         let channel_changes = filter_channel_events(changed);
 
         for ch in channel_changes {
-            // Only process channels we're watching
+            // Only process channels we're watching. With --all that includes
+            // a channel created after the watch started: its follower starts
+            // at offset 0, so its first message is not missed.
             if !watching.contains(&ch) {
-                continue;
+                if !watch_all {
+                    continue;
+                }
+                watching.push(ch.clone());
             }
 
             let path = env.paths.channel_path(&ch);

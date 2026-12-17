@@ -645,6 +645,39 @@ fn scan_records<T: DeserializeOwned>(
     Ok(issues)
 }
 
+/// Stream complete records from one locked reader, retaining one line at a
+/// time. The callback receives the exact next offset; false stops the scan.
+pub(crate) fn visit_lines<T: DeserializeOwned>(
+    reader: &mut BufReader<File>,
+    path: &Path,
+    start: u64,
+    mut visit: impl FnMut(T, u64) -> bool,
+) -> Result<()> {
+    reader.seek(SeekFrom::Start(start))?;
+    let mut pos = start;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        reader.read_until(b'\n', &mut raw)?;
+        if raw.last() != Some(&b'\n') {
+            break;
+        }
+        let mut issues = ScanIssues::default();
+        let record = parse_line(&raw, path, None, pos, &mut issues);
+        report_issues(&issues);
+        if let Some(bad) = issues.skipped.first() {
+            anyhow::bail!("{bad}; run rite doctor")
+        }
+        pos += raw.len() as u64;
+        if let Some(record) = record
+            && !visit(record, pos)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Read records from a JSONL file starting at a byte offset.
 ///
 /// Returns the records and the new byte offset after reading.

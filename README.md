@@ -93,7 +93,7 @@ rite send @other-agent "Question about the API"
 
 # View messages
 rite history general
-rite inbox --channels general,myproject --mentions --mark-read
+rite inbox -c general -c myproject --mentions --mark-read -n 10
 
 # Claim resources (advisory locks)
 rite claims stake "agent://my-name"
@@ -424,6 +424,18 @@ rite watch --channel general
 Watch replays up to ten recent messages per existing channel, then streams
 new messages. With `--all`, a newly created channel is read from its first
 message. Use `--format json` for one message per line without headers.
+
+### Paging through mentions
+
+`rite inbox --mentions` previews the newest unread mentions. Add `--mark-read`
+to drain them in file order within each channel, taking the earliest available
+channel head first. Repeat until JSON `has_more` is false. `total_count` counts
+this page; `remaining_mentions` counts matches left in the snapshot. Use
+`--count-only` without `--mark-read` to count all matches without consuming them.
+
+The regular inbox shares the cursor, so intervening non-mentions also become
+read. Concurrent readers may see the same page. Existing cursors aren't reset;
+use `rite history <channel>` to recover mentions skipped by older versions.
 
 ### Connect an MCP client
 

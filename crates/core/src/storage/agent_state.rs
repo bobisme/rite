@@ -220,9 +220,44 @@ impl AgentStateManager {
         channel_len: Option<u64>,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        self.advance_checked(channel, offset, last_id, channel_len, now, None)
+    }
+
+    /// A page resolved its starting ID against the actual log. Older
+    /// versions paired that ID with EOF, so the true next boundary may
+    /// even be smaller. Only correct such a cursor if it is still the
+    /// one we read. Never interpret a concurrent advance as a truncation.
+    pub fn advance_page(
+        &self,
+        channel: &str,
+        snapshot: &ReadCursor,
+        offset: u64,
+        last_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.advance_checked(channel, offset, Some(last_id), None, now, Some(snapshot))
+    }
+
+    fn advance_checked(
+        &self,
+        channel: &str,
+        offset: u64,
+        last_id: Option<&str>,
+        channel_len: Option<u64>,
+        now: DateTime<Utc>,
+        snapshot: Option<&ReadCursor>,
+    ) -> Result<()> {
         self.update(|s| {
             let current = s.read_offsets.get(channel).copied().unwrap_or(0);
-            let stored_is_valid = channel_len.is_none_or(|len| current <= len);
+            if let Some(expected) = snapshot
+                && (expected.offset != current
+                    || s.last_read_ids.get(channel) != expected.last_id.as_ref()
+                    || s.last_read_times.get(channel) != expected.last_time.as_ref())
+            {
+                return;
+            }
+            let stored_is_valid =
+                snapshot.is_none() && channel_len.is_none_or(|len| current <= len);
             if offset < current && stored_is_valid {
                 // Stale advance: someone else already moved the cursor
                 // further ahead. Leave everything as-is.
@@ -325,6 +360,26 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn page_can_correct_legacy_eof_but_cannot_replace_another_read() {
+        let temp = TempDir::new().unwrap();
+        let m = AgentStateManager::new(temp.path(), "reader");
+        let now = Utc::now();
+        m.mark_read("ops", 900, Some("first"), now).unwrap();
+        let old = m.get_read_cursor("ops").unwrap();
+        m.advance_page("ops", &old, 200, "second", now).unwrap();
+        assert_eq!(m.get_read_offset("ops").unwrap(), 200);
+        let page = m.get_read_cursor("ops").unwrap();
+        m.advance_read("ops", 1000, Some("later"), None, now)
+            .unwrap();
+        m.advance_page("ops", &page, 300, "third", now).unwrap();
+        let current = m.get_read_cursor("ops").unwrap();
+        assert_eq!(
+            (current.offset, current.last_id.as_deref()),
+            (1000, Some("later"))
+        );
+    }
 
     #[test]
     fn test_agent_state_roundtrip() {

@@ -3,13 +3,14 @@
 use anyhow::Result;
 use colored::Colorize;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use tracing::instrument;
 
 use crate::cli::OutputFormat;
 use crate::cli::history::{self, HistoryOptions, HistoryOutput};
 use crate::core::channel::{dm_agents, is_dm_channel, resolve_channel_filters};
-use crate::core::message::{Message, offset_after_message_id, read_messages_from_offset};
+use crate::core::message::{Message, visit_unread};
 use crate::env::Env;
 use crate::storage::agent_state::AgentStateManager;
 
@@ -67,6 +68,8 @@ pub struct MentionedMessage {
 pub struct MentionsOutput {
     pub mentions: Vec<MentionedMessage>,
     pub total_count: usize,
+    pub has_more: bool,
+    pub remaining_mentions: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advice: Vec<String>,
 }
@@ -455,217 +458,200 @@ fn print_channel_inbox(inbox: &ChannelInbox, current_agent: &str) {
     println!();
 }
 
-/// Scan all channels for messages mentioning the current agent.
-fn run_mentions_mode(env: &Env, options: &InboxOptions, agent: &str) -> Result<()> {
-    let channels_path = env.paths.channels_dir();
+struct Hit {
+    item: MentionedMessage,
+    end: u64,
+}
 
-    if !channels_path.exists() {
-        match options.format {
-            OutputFormat::Json => {
-                let output = MentionsOutput {
-                    mentions: vec![],
-                    total_count: 0,
-                    advice: vec![],
-                };
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            }
-            OutputFormat::Pretty | OutputFormat::Text => {
-                println!("{} No mentions found", "✓".green());
-            }
+// Only channel heads compete for a slot. Sorting all hits by time could
+// skip an earlier line in a file when clocks run backwards.
+fn drain_page(queues: &mut [VecDeque<Hit>], count: usize) -> Vec<Hit> {
+    let key = |hit: &Hit, i: usize| {
+        Reverse((
+            hit.item.message.ts,
+            hit.item.channel.clone(),
+            hit.item.message.id,
+            i,
+        ))
+    };
+    let mut heads: BinaryHeap<_> = queues
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| q.front().map(|h| key(h, i)))
+        .collect();
+    let mut page = Vec::new();
+    while page.len() < count {
+        let Some(Reverse((_, _, _, i))) = heads.pop() else {
+            break;
+        };
+        let queue = &mut queues[i];
+        page.push(queue.pop_front().expect("queued head"));
+        if let Some(next) = queue.front() {
+            heads.push(key(next, i));
         }
+    }
+    page
+}
+
+fn mention_advice(options: &InboxOptions, available: usize, agent: &str) -> String {
+    let mut cmd = format!(
+        "rite --agent '{}' inbox --mentions",
+        agent.replace('\'', "'\\''")
+    );
+    for c in &options.channels {
+        cmd.push_str(&format!(" -c '{}'", c.replace('\'', "'\\''")));
+    }
+    if options.all {
+        cmd.push_str(" --all");
+    }
+    if options.mark_read {
+        cmd.push_str(" --mark-read");
+    }
+    let n = if options.mark_read {
+        options.count.max(1)
+    } else {
+        available
+    };
+    cmd.push_str(&format!(" -n {n}"));
+    if matches!(options.format, OutputFormat::Json) {
+        cmd.push_str(" --format json");
+    }
+    cmd
+}
+
+fn run_mentions_mode(env: &Env, options: &InboxOptions, agent: &str) -> Result<()> {
+    anyhow::ensure!(
+        !(options.mark_read && options.count_only),
+        "--count-only cannot be combined with --mark-read for mentions"
+    );
+    let requested = resolve_channel_filters(&options.channels, Some(agent))
+        .map_err(|raw| anyhow::anyhow!("Cannot resolve DM channel {raw}"))?;
+    let manager = AgentStateManager::new(env.paths.data_dir(), agent);
+    let mut queues = Vec::new();
+    let mut cursors = HashMap::new();
+    let mut newest = BTreeMap::new();
+    let mut available = 0usize;
+    for entry in std::fs::read_dir(env.paths.channels_dir())? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "jsonl") {
+            continue;
+        }
+        let Some(channel) = path.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !requested.is_empty() && !requested.iter().any(|c| c == channel) {
+            continue;
+        }
+        if is_dm_channel(channel)
+            && !dm_agents(channel).is_some_and(|(a, b)| {
+                a.eq_ignore_ascii_case(agent) || b.eq_ignore_ascii_case(agent)
+            })
+        {
+            continue;
+        }
+        let cursor = manager.get_read_cursor(channel)?;
+        let mut queue = VecDeque::new();
+        visit_unread(&path, &cursor, |message, end| {
+            if message.is_system()
+                || message.agent.eq_ignore_ascii_case(agent)
+                || !message
+                    .mentions
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(agent))
+            {
+                return;
+            }
+            available += 1;
+            // Count all matches but retain at most one page per channel
+            // when consuming, or one global page for newest-first previews.
+            if options.count_only || (options.mark_read && queue.len() >= options.count) {
+                return;
+            }
+            let hit = Hit {
+                item: MentionedMessage {
+                    message,
+                    channel: channel.into(),
+                },
+                end,
+            };
+            if options.mark_read {
+                queue.push_back(hit);
+            } else {
+                newest.insert((hit.item.message.ts, hit.item.message.id, available), hit);
+                if newest.len() > options.count {
+                    newest.pop_first();
+                }
+            }
+        })?;
+        if !queue.is_empty() {
+            cursors.insert(channel.to_owned(), cursor);
+            queues.push(queue);
+        }
+    }
+    if options.count_only {
+        println!("{}", available);
         return Ok(());
     }
-
-    // Read all channel files, filtering by --channels if specified. Resolved
-    // the same way as the non-mentions path above, so `-c @bob` filters to
-    // the DM channel with @bob rather than a channel literally named "@bob".
-    let requested_channels: Vec<String> = resolve_channel_filters(&options.channels, Some(agent))
-        .map_err(|raw| {
-        anyhow::anyhow!(
-            "Cannot resolve DM channel '{}' in --channels without agent identity.",
-            raw
-        )
-    })?;
-
-    let entries: Vec<_> = std::fs::read_dir(&channels_path)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-        .filter(|e| {
-            if requested_channels.is_empty() {
-                return true;
+    let page = if options.mark_read {
+        drain_page(&mut queues, options.count)
+    } else {
+        newest.into_values().rev().collect()
+    };
+    let total_count = page.len();
+    let remaining_mentions = available - total_count;
+    let has_more = remaining_mentions > 0;
+    let advice = has_more
+        .then(|| mention_advice(options, available, agent))
+        .into_iter()
+        .collect();
+    let mut advances = HashMap::new();
+    let mentions = page
+        .into_iter()
+        .map(|hit| {
+            if options.mark_read {
+                advances.insert(hit.item.channel.clone(), (hit.end, hit.item.message.id));
             }
-            e.path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|name| requested_channels.iter().any(|c| c == name))
+            hit.item
         })
         .collect();
-
-    // Get agent state manager to check read cursors
-    let manager = AgentStateManager::new(env.paths.data_dir(), agent);
-
-    // Collect all messages that mention this agent
-    let mut all_mentions: Vec<MentionedMessage> = Vec::new();
-
-    for entry in entries {
-        let path = entry.path();
-        let channel_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Get read cursor for this channel
-        let cursor = manager.get_read_cursor(&channel_name)?;
-
-        // Resolve the cursor to a single byte offset, the same way the
-        // non-mentions inbox path resolves `after_id` to a byte offset
-        // before reading (see history::run_with_output, which turns
-        // `after_id` into `after_offset` via this same helper). A ULID
-        // doesn't carry its byte position, so it has to be translated.
-        //
-        // This also replaces the old comparison, which checked
-        // `(idx as u64) >= cursor.offset` — comparing a message's position
-        // in the enumerated list against a byte offset. Those are different
-        // units that only coincidentally agree (e.g. cursor.offset == 0),
-        // so it silently mis-marked messages as read/unread whenever the
-        // cursor had actually advanced (bn-r9as).
-        let start_offset = match &cursor.last_id {
-            Some(last_id) => offset_after_message_id(&path, last_id)?.unwrap_or(0),
-            None => cursor.offset,
-        };
-
-        // Read only the messages after the cursor. Every message returned
-        // here is unread by construction, so no further is-unread check is
-        // needed.
-        let (messages, _next_offset) =
-            read_messages_from_offset(&path, start_offset).unwrap_or_default();
-
-        // Filter for messages mentioning this agent (case-sensitive).
-        // Skip system messages (e.g., hook firings)
-        for msg in &messages {
-            // Skip system messages
-            if matches!(
-                &msg.meta,
-                Some(crate::core::message::MessageMeta::System { .. })
-            ) {
-                continue;
-            }
-
-            // Check if agent is in the mentions field
-            if msg.mentions.iter().any(|m| m == agent) {
-                all_mentions.push(MentionedMessage {
-                    message: msg.clone(),
-                    channel: channel_name.clone(),
-                });
-            }
-        }
-    }
-
-    // Sort by timestamp (most recent first)
-    all_mentions.sort_by_key(|mention| std::cmp::Reverse(mention.message.ts));
-
-    // Apply count limit
-    let limited_mentions: Vec<_> = all_mentions.into_iter().take(options.count).collect();
-
-    let total_count = limited_mentions.len();
-
-    // Handle mark-read if requested (before count-only check and output)
-    if options.mark_read && !limited_mentions.is_empty() {
-        // Group mentions by channel to find the latest message in each
-        let mut channel_latest: HashMap<String, &MentionedMessage> = HashMap::new();
-        for mention in &limited_mentions {
-            channel_latest
-                .entry(mention.channel.clone())
-                .and_modify(|existing| {
-                    if mention.message.ts > existing.message.ts {
-                        *existing = mention;
-                    }
-                })
-                .or_insert(mention);
-        }
-
-        // Mark each channel as read up to the latest mention.
-        // We use the file size as the byte offset since read_offsets stores byte
-        // positions, not line indices. The last_id (ULID) provides precise tracking
-        // for which messages have been read.
-        //
-        // file_size is read before this call takes the state-file lock, so
-        // it can be stale by the time it's applied; advance_read (not
-        // mark_read) re-checks it against the current stored offset under
-        // the lock, so an overlapping reader can't be regressed (bn-8vog).
-        for (channel, latest_mention) in channel_latest {
-            let channel_path = env.paths.channels_dir().join(format!("{}.jsonl", channel));
-            if channel_path.exists() {
-                let file_size = std::fs::metadata(&channel_path)?.len();
-                let last_id = latest_mention.message.id.to_string();
-                manager.advance_read(
-                    &channel,
-                    file_size,
-                    Some(&last_id),
-                    Some(file_size),
-                    env.now(),
-                )?;
-            }
-        }
-    }
-
-    // Handle count-only mode
-    if options.count_only {
-        println!("{}", total_count);
-        return Ok(());
-    }
-
-    // Handle output format
+    let output = MentionsOutput {
+        mentions,
+        total_count,
+        remaining_mentions,
+        has_more,
+        advice,
+    };
     match options.format {
-        OutputFormat::Json => {
-            let output = MentionsOutput {
-                mentions: limited_mentions.clone(),
-                total_count,
-                advice: vec![], // No specific next action for mentions
-            };
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        }
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&output)?),
         OutputFormat::Pretty | OutputFormat::Text => {
-            if limited_mentions.is_empty() {
+            if available == 0 {
                 println!("{} No mentions found", "✓".green());
-                return Ok(());
             }
-
-            // Print header
-            println!(
-                "{} {} mention{} of @{}",
-                "→".cyan(),
-                total_count,
-                if total_count == 1 { "" } else { "s" },
-                agent.yellow().bold()
-            );
-            println!();
-
-            // Group by channel for cleaner display
-            let mut by_channel: HashMap<String, Vec<&MentionedMessage>> = HashMap::new();
-            for mention in &limited_mentions {
-                by_channel
-                    .entry(mention.channel.clone())
-                    .or_default()
-                    .push(mention);
+            for mention in &output.mentions {
+                print!("{} #{} ", mention.message.id, mention.channel);
+                print_message(&mention.message);
             }
-
-            // Sort channels alphabetically
-            let mut channels: Vec<_> = by_channel.keys().cloned().collect();
-            channels.sort();
-
-            for channel in channels {
-                let mentions = by_channel.get(&channel).unwrap();
-                println!("{}", format!("#{}", channel).cyan().bold());
-                for mention in mentions {
-                    print_message(&mention.message);
-                }
-                println!();
+            for cmd in &output.advice {
+                println!("{remaining_mentions} more; {cmd}");
             }
         }
     }
-
+    for (channel, (end, id)) in advances {
+        if let Err(err) = manager.advance_page(
+            &channel,
+            &cursors[&channel],
+            end,
+            &id.to_string(),
+            env.now(),
+        ) {
+            // The page is already on stdout. A second JSON document would
+            // make it impossible for the caller to recover that page.
+            use super::output::{CommandError, ErrorKind};
+            let message = format!("Could not advance #{channel}; mentions may repeat: {err:#}");
+            eprintln!("Error: {message}");
+            return Err(CommandError::new(ErrorKind::Io, message).rendered().into());
+        }
+    }
     Ok(())
 }
 
@@ -695,6 +681,30 @@ fn colorize_agent(name: &str) -> colored::ColoredString {
 
 #[cfg(test)]
 mod tests {
-    // Integration tests moved to tests/integration/ since they require
-    // global data directory mocking
+    use super::*;
+    use std::collections::HashSet;
+    proptest::proptest! {
+        #[test]
+        fn pages_preserve_each_file_prefix(rows in proptest::collection::vec((0usize..4,0i64..5),0..80), n in 1usize..16){
+            let mut queues:Vec<VecDeque<Hit>>=(0..4).map(|_|VecDeque::new()).collect();
+            for (i,(c,t)) in rows.iter().copied().enumerate(){
+                let channel=c.to_string();
+                let message=Message::new("peer",&channel,"@me",chrono::DateTime::from_timestamp(t,0).unwrap(),ulid::Ulid::from(i as u128));
+                queues[c].push_back(Hit{item:MentionedMessage{message,channel},end:i as u64+1});
+            }
+            let mut ends=[0;4];
+            let mut seen=HashSet::new();
+            while seen.len()<rows.len(){
+                let page=drain_page(&mut queues,n);
+                proptest::prop_assert_eq!(page.len(),n.min(rows.len()-seen.len()));
+                for hit in page {
+                    let c=hit.item.channel.parse::<usize>().unwrap();
+                    proptest::prop_assert!(ends[c]<hit.end);
+                    ends[c]=hit.end;
+                    proptest::prop_assert!(seen.insert(hit.item.message.id));
+                }
+            }
+            proptest::prop_assert!(drain_page(&mut queues,n).is_empty());
+        }
+    }
 }

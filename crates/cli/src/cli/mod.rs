@@ -363,11 +363,11 @@ pub enum Commands {
         #[arg(long)]
         mark_read: bool,
 
-        /// Check all channels for @mentions of current agent
+        /// Preview newest mentions; --mark-read drains in file order per channel, advancing the shared cursor through each displayed page
         #[arg(long)]
         mentions: bool,
 
-        /// Only show the count of unread messages (no message content)
+        /// Only count unread messages. For --mentions counts all matches and conflicts with --mark-read
         #[arg(long)]
         count_only: bool,
 

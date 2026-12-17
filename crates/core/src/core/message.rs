@@ -557,6 +557,91 @@ pub fn read_messages_from_offset_limited(
     Ok((filter_deleted(all), new_offset))
 }
 
+/// Locate the line ending at `end` without reading the consumed prefix.
+/// A saved offset can be stale after sync or a legacy EOF-based read.
+fn line_start_before(
+    reader: &mut std::io::BufReader<std::fs::File>,
+    end: u64,
+) -> anyhow::Result<Option<u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if end == 0 || end > reader.get_ref().metadata()?.len() {
+        return Ok(None);
+    }
+    let mut buf = [0; 8192];
+    let mut pos = end;
+    while pos > 0 {
+        let start = pos.saturating_sub(buf.len() as u64);
+        let n = (pos - start) as usize;
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut buf[..n])?;
+        if pos == end && buf[n - 1] != b'\n' {
+            return Ok(None);
+        }
+        let limit = if pos == end { n - 1 } else { n };
+        if let Some(i) = buf[..limit].iter().rposition(|b| *b == b'\n') {
+            return Ok(Some(start + i as u64 + 1));
+        }
+        pos = start;
+    }
+    Ok(Some(0))
+}
+
+/// Visit unread, live messages in file order under one shared lock. Verify
+/// the saved anchor locally; scan for its ID only on a stale boundary.
+/// The first pass over the suffix collects deletion IDs, so even a late
+/// tombstone can suppress an early candidate without buffering its body.
+pub fn visit_unread(
+    path: &Path,
+    cursor: &crate::storage::agent_state::ReadCursor,
+    mut visit: impl FnMut(Message, u64),
+) -> anyhow::Result<()> {
+    use crate::storage::jsonl::visit_lines;
+    use std::collections::HashSet;
+    let _fence = crate::storage::fence::shared_for(path)?;
+    let file = std::fs::File::open(path)?;
+    fs2::FileExt::lock_shared(&file)?;
+    let mut reader = std::io::BufReader::new(file);
+    let start = if let Some(id) = &cursor.last_id {
+        let mut found = None;
+        if let Some(line) = line_start_before(&mut reader, cursor.offset)? {
+            visit_lines(&mut reader, path, line, |m: Message, end| {
+                if end == cursor.offset && m.id.to_string() == *id {
+                    found = Some(end)
+                }
+                false
+            })?;
+        }
+        if found.is_none() {
+            visit_lines(&mut reader, path, 0, |m: Message, end| {
+                if m.id.to_string() == *id {
+                    found = Some(end);
+                    false
+                } else {
+                    true
+                }
+            })?;
+        }
+        found.unwrap_or(0)
+    } else if cursor.offset <= reader.get_ref().metadata()?.len() {
+        cursor.offset
+    } else {
+        0
+    };
+    let mut deleted = HashSet::new();
+    visit_lines(&mut reader, path, start, |m: Message, _| {
+        if let Some(id) = m.tombstone_target_id() {
+            deleted.insert(id);
+        }
+        true
+    })?;
+    visit_lines(&mut reader, path, start, |m: Message, end| {
+        if !m.is_tombstone() && !deleted.contains(&m.id) {
+            visit(m, end);
+        }
+        true
+    })
+}
+
 /// Byte offset immediately after the message with the given `id`.
 ///
 /// Uses the same cursor semantics as [`read_messages_from_offset`], so the

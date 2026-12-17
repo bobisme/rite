@@ -5,6 +5,207 @@
 
 mod common;
 use common::TestProject;
+use rite::storage::AgentStateManager;
+
+#[test]
+fn verified_cursor_skips_consumed_prefix_and_relocates_moved_anchor() {
+    use rite::core::message::Message;
+    use std::io::{Seek, SeekFrom, Write};
+    let mut p = TestProject::new();
+    let reader = p.agent("reader");
+    let manager = AgentStateManager::new(p.data_path(), "reader");
+    let dir = p.data_path().join("channels");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ops.jsonl");
+    let now = chrono::Utc::now();
+    let anchor = Message::new("peer", "ops", "x".repeat(17000), now, ulid::Ulid::new());
+    let next = Message::new("peer", "ops", "@reader first", now, ulid::Ulid::new());
+    let last = Message::new("peer", "ops", "@reader last", now, ulid::Ulid::new());
+    // The sparse, invalid line must never be parsed when the anchor matches.
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
+    writeln!(file, "\n{}", serde_json::to_string(&anchor).unwrap()).unwrap();
+    let end = file.stream_position().unwrap();
+    writeln!(file, "{}", serde_json::to_string(&next).unwrap()).unwrap();
+    drop(file);
+    manager
+        .mark_read("ops", end, Some(&anchor.id.to_string()), now)
+        .unwrap();
+    let args = [
+        "inbox",
+        "--mentions",
+        "--mark-read",
+        "-n",
+        "1",
+        "--format",
+        "text",
+    ];
+    let page = reader.run(&args);
+    page.assert_success();
+    page.assert_stdout_contains(&next.id.to_string());
+    page.assert_stdout_contains("#ops");
+    // Simulate sync moving the anchor without changing its identity.
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&next).unwrap(),
+            serde_json::to_string(&last).unwrap()
+        ),
+    )
+    .unwrap();
+    let page = reader.run(&args);
+    page.assert_success();
+    page.assert_stdout_contains(&last.id.to_string());
+    assert_eq!(
+        manager.get_read_offset("ops").unwrap(),
+        path.metadata().unwrap().len()
+    );
+}
+
+#[test]
+fn mention_pages_acknowledge_only_displayed_lines() {
+    let mut p = TestProject::new();
+    let peer = p.agent("peer");
+    let reader = p.agent("reader");
+    let manager = AgentStateManager::new(p.data_path(), "reader");
+    let path = p.data_path().join("channels/ops.jsonl");
+    peer.send("ops", "@reader first 🦀").assert_success();
+    let boundary = path.metadata().unwrap().len();
+    peer.send("ops", "noise").assert_success();
+    reader.send("ops", "@reader myself").assert_success();
+    peer.send("ops", "@reader second").assert_success();
+    peer.send("ops", "@reader third").assert_success();
+    peer.send("@other", "@reader hidden").assert_success();
+    let count = reader.run(&["inbox", "--mentions", "--count-only", "-n", "1"]);
+    assert_eq!(count.stdout_str().trim(), "3");
+    reader
+        .run(&["inbox", "--mentions", "--count-only", "--mark-read"])
+        .assert_failure();
+    let preview = reader.run(&["inbox", "--mentions", "-n", "1", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["mentions"][0]["message"]["body"], "@reader third");
+    assert_eq!(manager.get_read_offset("ops").unwrap(), 0);
+    let page = || {
+        let out = reader.run(&[
+            "inbox",
+            "--mentions",
+            "--mark-read",
+            "-c",
+            "ops",
+            "-n",
+            "1",
+            "--format",
+            "json",
+        ]);
+        out.assert_success();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    for (body, left) in [
+        ("@reader first 🦀", 2),
+        ("@reader second", 1),
+        ("@reader third", 0),
+    ] {
+        let r = page();
+        assert_eq!(r["mentions"][0]["message"]["body"], body);
+        assert_eq!(r["remaining_mentions"], left);
+        assert_eq!(r["has_more"], left > 0);
+        let cursor = manager.get_read_cursor("ops").unwrap();
+        assert_eq!(
+            cursor.last_id.as_deref(),
+            r["mentions"][0]["message"]["id"].as_str()
+        );
+        if left == 2 {
+            assert_eq!(cursor.offset, boundary);
+            assert!(
+                r["advice"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("-c 'ops' --mark-read -n 1")
+            );
+        }
+    }
+    assert_eq!(page()["remaining_mentions"], 0);
+    assert_eq!(page()["total_count"], 0);
+}
+
+#[test]
+fn skewed_mentions_merge_only_visible_heads_and_preserve_appends() {
+    use rite::core::message::{Message, MessageMeta, SystemEvent};
+    let mut p = TestProject::new();
+    let reader = p.agent("reader");
+    let dir = p.data_path().join("channels");
+    std::fs::create_dir_all(&dir).unwrap();
+    let append = |c: &str, i: u128, t: i64, meta: Option<MessageMeta>| {
+        let mut m = Message::new(
+            "peer",
+            c,
+            "@reader",
+            chrono::DateTime::from_timestamp(t, 0).unwrap(),
+            ulid::Ulid::from(i),
+        );
+        m.meta = meta;
+        rite::storage::jsonl::append_record(&dir.join(format!("{c}.jsonl")), &m).unwrap();
+    };
+    append("z", 1, 3, None);
+    append("a", 2, 3, None);
+    append("a", 3, 1, None);
+    append("a", 4, 0, None);
+    append(
+        "a",
+        5,
+        0,
+        Some(MessageMeta::Deleted {
+            target_id: ulid::Ulid::from(4u128),
+            deleted_by: "peer".into(),
+            deleted_at: chrono::Utc::now(),
+        }),
+    );
+    append(
+        "a",
+        6,
+        0,
+        Some(MessageMeta::System {
+            event: SystemEvent::AgentRegistered,
+        }),
+    );
+    let page = || {
+        let out = reader.run(&[
+            "inbox",
+            "--mentions",
+            "--mark-read",
+            "-n",
+            "2",
+            "--format",
+            "json",
+        ]);
+        out.assert_success();
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        r["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                m["message"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<ulid::Ulid>()
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page(), [2, 3]);
+    assert_eq!(
+        AgentStateManager::new(p.data_path(), "reader")
+            .get_read_offset("z")
+            .unwrap(),
+        0
+    );
+    append("z", 7, 0, None);
+    assert_eq!(page(), [1, 7]);
+    assert!(page().is_empty());
+}
 
 // NOTE: test_inbox_shows_registration_message was removed - with the stateless
 // agent model, there are no automatic "joined" messages when agents first appear.

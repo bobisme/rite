@@ -49,7 +49,10 @@
 //! | `{a,b}` | either alternative; empty alternatives are dropped |
 //! | `\c` | the literal `c` |
 //!
-//! Matching is bytewise, as globset's is, and case-sensitive. Class members
+//! Matching is bytewise, as globset's is, and case-sensitive, except between
+//! two Windows paths (see [`windows_path`]), which name the same file on a
+//! case-insensitive volume whatever their case and are compared case-folded.
+//! Class members
 //! must be ASCII: globset gives a non-ASCII class member a byte-level meaning
 //! nobody intends, so this module rejects it instead.
 //!
@@ -132,8 +135,31 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// Whether `pattern` is a Windows file path: a drive (`C:/...`), and on
+/// Windows also a UNC share (`//server/share/...`). Two of them compare
+/// case-insensitively, as the files they name do; URIs and Unix paths keep
+/// comparing case-sensitively. A drive path counts on every platform, so a
+/// claim synced from a Windows machine overlaps the same way everywhere.
+pub fn windows_path(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    drive || (cfg!(windows) && pattern.starts_with("//"))
+}
+
+/// `a` and `b` as they are compared: case-folded when both are Windows paths.
+fn folded<'a>(a: &'a str, b: &'a str) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    if windows_path(a) && windows_path(b) {
+        (Cow::Owned(a.to_lowercase()), Cow::Owned(b.to_lowercase()))
+    } else {
+        (Cow::Borrowed(a), Cow::Borrowed(b))
+    }
+}
+
 /// Whether `path` is in the claimed set of `pattern`.
 pub fn matches(pattern: &str, path: &str) -> bool {
+    let (pattern, path) = folded(pattern, path);
+    let (pattern, path) = (pattern.as_ref(), path.as_ref());
     match compare(pattern, path) {
         Compare::Disjoint => false,
         Compare::Exact => pattern == path,
@@ -146,6 +172,8 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 
 /// Whether the claimed sets of `a` and `b` share a string. Symmetric.
 pub fn overlap(a: &str, b: &str) -> bool {
+    let (a, b) = folded(a, b);
+    let (a, b) = (a.as_ref(), b.as_ref());
     match compare(a, b) {
         Compare::Disjoint => false,
         Compare::Exact => a == b,
@@ -577,6 +605,23 @@ fn intersect(a: &Nfa, b: &Nfa) -> bool {
 mod tests {
     use super::*;
     use globset::{Glob, GlobBuilder, GlobSetBuilder};
+
+    #[test]
+    fn windows_paths_overlap_whatever_their_case() {
+        assert!(overlap("C:/repo/NewFile.rs", "C:/repo/newfile.rs"));
+        assert!(overlap("c:/repo/src/*.rs", "C:/Repo/SRC/new.RS"));
+        assert!(overlap("C:/Repo/**", "c:/repo/a/b"));
+        assert!(matches("C:/repo/src/", "c:/REPO/src/x.rs"));
+        assert!(!overlap("C:/repo/a.rs", "C:/repo/b.rs"));
+    }
+
+    #[test]
+    fn unix_paths_and_uris_stay_case_sensitive() {
+        assert!(!overlap("/repo/NewFile.rs", "/repo/newfile.rs"));
+        assert!(!overlap("bead://proj/BD-1", "bead://proj/bd-1"));
+        assert!(!overlap("agent://Swift", "agent://swift"));
+        assert!(!overlap("C:/repo/a.rs", "/repo/a.rs"));
+    }
     use proptest::prelude::*;
     use std::sync::OnceLock;
 

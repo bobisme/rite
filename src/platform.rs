@@ -143,23 +143,37 @@ pub struct ProcessGroup {
 
 /// Spawn `command` as the leader of a new [`ProcessGroup`].
 ///
-/// On Windows the child is put in its job just after it starts: a process
-/// it starts in that first instant is outside the job.
+/// On Windows the child is created suspended, put in its job, and only then
+/// resumed, so it runs no instruction outside the job and nothing it starts
+/// can escape it. If any step fails the child is killed and the error
+/// returned.
 pub fn spawn_group(command: &mut Command) -> io::Result<(Child, ProcessGroup)> {
-    let child = new_process_group(command).spawn()?;
     #[cfg(unix)]
-    let group = ProcessGroup { pid: child.id() };
+    {
+        let child = new_process_group(command).spawn()?;
+        let group = ProcessGroup { pid: child.id() };
+        Ok((child, group))
+    }
     #[cfg(windows)]
-    let group = match windows::Job::containing(&child) {
-        Ok(job) => ProcessGroup { job },
-        Err(e) => {
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = command
+            .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()?;
+        let started =
+            windows::Job::containing(&child).and_then(|job| windows::resume(&child).map(|()| job));
+        match started {
+            Ok(job) => Ok((child, ProcessGroup { job })),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
         }
-    };
-    Ok((child, group))
+    }
 }
 
 impl ProcessGroup {
@@ -215,10 +229,14 @@ pub fn claim_path(path: &Path) -> String {
 
 /// Where `program` runs from, resolved the way the platform's shell would.
 ///
-/// A name with a path separator is taken as written. A bare name is looked
-/// up on `PATH`; on Windows each `PATHEXT` extension is tried too, so a
-/// command installed as `claude.cmd` or `codex.cmd` (as npm installs them)
-/// is found by the bare name a hook or adapter names it by.
+/// A name with a path separator is taken as written; a bare name is looked
+/// up on `PATH`, directory by directory.
+///
+/// On Windows a name without a `PATHEXT` extension is tried with each
+/// `PATHEXT` extension in order, and never as it is: npm installs `codex`
+/// (a POSIX shell script) beside `codex.cmd` and `codex.ps1`, and only the
+/// `.cmd` runs there. A name that already ends in a `PATHEXT` extension
+/// (`codex.cmd`, `rite.exe`) is used as written.
 pub fn resolve_program(program: &str) -> Option<std::path::PathBuf> {
     let extensions: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
@@ -230,9 +248,17 @@ pub fn resolve_program(program: &str) -> Option<std::path::PathBuf> {
     } else {
         Vec::new()
     };
+    let explicit = Path::new(program)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            extensions
+                .iter()
+                .any(|x| x.trim_start_matches('.').eq_ignore_ascii_case(e))
+        });
     let found = |candidate: &Path| -> Option<std::path::PathBuf> {
-        if candidate.is_file() {
-            return Some(candidate.to_path_buf());
+        if !cfg!(windows) || explicit {
+            return candidate.is_file().then(|| candidate.to_path_buf());
         }
         extensions.iter().find_map(|ext| {
             let mut with_ext = candidate.as_os_str().to_os_string();
@@ -380,6 +406,59 @@ mod windows {
         }
     }
 
+    /// Resume a child created with `CREATE_SUSPENDED`. A suspended new
+    /// process has exactly one thread, its primary one; `std` keeps that
+    /// thread's handle private, so it is found by a thread snapshot.
+    pub fn resume(child: &Child) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+
+        let pid = child.id();
+        // SAFETY: a snapshot of every thread on the system; the handle is
+        // closed below on every path.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0;
+        // SAFETY: `entry` is sized as the calls require; the snapshot is valid.
+        let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        let mut failure = None;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: opening a thread of our own child for resuming.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if thread.is_null() {
+                    failure = Some(io::Error::last_os_error());
+                } else {
+                    // SAFETY: a valid thread handle, closed right after.
+                    if unsafe { ResumeThread(thread) } == u32::MAX {
+                        failure = Some(io::Error::last_os_error());
+                    } else {
+                        resumed += 1;
+                    }
+                    unsafe { CloseHandle(thread) };
+                }
+            }
+            more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snapshot) };
+        match (resumed, failure) {
+            (0, Some(e)) => Err(e),
+            (0, None) => Err(io::Error::other(format!(
+                "no thread of process {pid} to resume"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     pub fn handle_identity(file: &File) -> io::Result<(u64, u64)> {
         // SAFETY: a valid handle owned by `file`, and a zeroed out-struct of
         // the type the call fills.
@@ -446,6 +525,9 @@ mod tests {
             "@echo off\r\nexit /b 7\r\n",
         )
         .unwrap();
+        // npm's cmd-shim writes all three; only the `.cmd` runs on Windows.
+        std::fs::write(dir.path().join("agent-shim"), "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::write(dir.path().join("agent-shim.ps1"), "exit 5\r\n").unwrap();
         let shim = dir.path().join("agent-shim");
         let resolved = resolve_program(shim.to_str().unwrap()).unwrap();
         // PATHEXT spells extensions in capitals; the file system ignores case.
@@ -458,6 +540,17 @@ mod tests {
         );
         let status = command(shim.to_str().unwrap()).status().unwrap();
         assert_eq!(status.code(), Some(7));
+
+        // An explicit extension is used as written.
+        let explicit = dir.path().join("agent-shim.cmd");
+        assert_eq!(
+            resolve_program(explicit.to_str().unwrap()),
+            Some(explicit.clone())
+        );
+        // An extensionless file alone is not a Windows command.
+        std::fs::remove_file(&explicit).unwrap();
+        std::fs::remove_file(dir.path().join("agent-shim.ps1")).unwrap();
+        assert_eq!(resolve_program(shim.to_str().unwrap()), None);
     }
 
     #[test]
@@ -505,5 +598,27 @@ mod tests {
         let started = std::time::Instant::now();
         child.wait().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// A launcher that starts a worker at once and exits: the worker was in
+    /// the group from its first instruction, so killing the group after the
+    /// launcher is gone still ends it.
+    #[test]
+    fn a_worker_started_at_once_by_an_exited_launcher_is_killed() {
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("late.txt");
+        let script = if cfg!(windows) {
+            format!(
+                "start \"\" /B cmd /C \"ping -n 3 127.0.0.1 >NUL & echo late> {}\"",
+                marker.display()
+            )
+        } else {
+            format!("(sleep 2; echo late > '{}') & exit 0", marker.display())
+        };
+        let (mut child, group) = spawn_group(&mut shell(&script)).unwrap();
+        child.wait().unwrap();
+        group.kill().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!marker.exists(), "the worker outlived its group");
     }
 }

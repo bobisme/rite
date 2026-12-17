@@ -982,3 +982,28 @@ fn test_invalid_pattern_json_envelope() {
     assert_eq!(json["error"]["kind"], "invalid_pattern");
     assert!(project.active_claims().is_empty());
 }
+
+/// Windows volumes are case-insensitive: a future file staked as `NewFile.rs`
+/// and a stake on `newfile.rs` name the same file, and so do a glob and a
+/// future path that differ in case. Neither exists, so neither is
+/// canonicalized; the overlap itself has to fold case.
+#[cfg(windows)]
+#[test]
+fn windows_case_aliases_of_a_future_file_conflict() {
+    let mut project = TestProject::with_name("windows-case");
+    let alpha = project.agent("Alpha");
+    let beta = project.agent("Beta");
+
+    alpha.claim(&["NewFile.rs"]).assert_success();
+    beta.claim(&["newfile.rs"]).assert_failure();
+    beta.run(&["claims", "check", "NEWFILE.RS"])
+        .assert_failure();
+
+    alpha.claim(&["src/*.rs"]).assert_success();
+    beta.claim(&["SRC/Later.RS"]).assert_failure();
+    beta.run(&["claims", "check", "Src/later.rs"])
+        .assert_failure();
+
+    // Different files still do not collide.
+    beta.claim(&["other.rs"]).assert_success();
+}

@@ -15,10 +15,14 @@ All notable changes to this project are documented here. This project adheres to
     times through a handle, since a directory listing can lag behind a file
     being written.
   - A push adapter, a channel reply, and the processes either one starts run
-    in a job object, so a timeout ends the whole tree, including descendants
-    of a leader that already exited.
+    in a job object. The child is created suspended and resumed only once it
+    is in the job, so a timeout ends the whole tree, including a worker the
+    leader started at once and descendants of a leader that already exited.
   - Hook and adapter commands resolve through `PATHEXT`, so `claude`, `codex`
-    and other npm-installed `.cmd` shims run by their bare name, and hooks
+    and other npm-installed `.cmd` shims run by their bare name. A bare name
+    is tried with each `PATHEXT` extension and never as it is, so npm's
+    extensionless POSIX script beside `codex.cmd` is not picked; a name that
+    already has a `PATHEXT` extension is used as written. Hooks
     start without a console window when rite runs from a desktop app. A
     cleared adapter environment keeps what Windows needs to start a program
     (`SystemRoot`, `PATHEXT`, ...).
@@ -26,7 +30,10 @@ All notable changes to this project are documented here. This project adheres to
     dropped, `\` becomes `/` and the drive letter is upper-cased, so
     `src\api\**` typed in one terminal and an agent's canonical path name the
     same claim. On Windows `\` in a typed pattern is a separator, not a glob
-    escape.
+    escape. Two Windows paths (a drive path anywhere, a UNC share on Windows)
+    overlap case-insensitively, as the files they name do, so
+    `NewFile.rs` and `newfile.rs`, or `src/*.rs` and `SRC/Later.RS`, conflict
+    before either file exists. URIs and Unix paths stay case-sensitive.
   - The `rite` binary gets an 8 MiB main-thread stack on Windows (1 MiB is
     the default there), which parsing the command line needs in a debug build.
   - Mode bits are not checked or set on Windows, where access is the

@@ -254,18 +254,28 @@ pub fn append(path: &Path, entry: &AgentStatusEntry) -> Result<()> {
 /// Check the latest entry and append under one lock so cleanup cannot
 /// overwrite a newer update between a separate list and clear.
 pub fn clear_if_current(path: &Path, entry: &AgentStatusEntry, ts: DateTime<Utc>) -> Result<bool> {
-    let cleared = crate::storage::jsonl::append_if_reporting(path, entry, |records, issues| {
+    append_if_current(path, entry, Some(ts))
+}
+
+/// Compare and append under the log lock. None requires no live status;
+/// Some requires the caller's exact update, even when it has since expired.
+pub fn append_if_current(
+    path: &Path,
+    entry: &AgentStatusEntry,
+    expected: Option<DateTime<Utc>>,
+) -> Result<bool> {
+    let written = crate::storage::jsonl::append_if_reporting(path, entry, |records, issues| {
+        let latest = records.iter().rev().find(|r| r.agent == entry.agent);
         issues.is_empty()
-            && records
-                .iter()
-                .rev()
-                .find(|r| r.agent == entry.agent)
-                .is_some_and(|r| r.active && r.ts == ts)
+            && match expected {
+                Some(ts) => latest.is_some_and(|r| r.active && r.ts == ts),
+                None => latest.is_none_or(|r| !r.active || r.expires_at <= entry.ts),
+            }
     })?;
-    if cleared {
+    if written {
         maybe_rotate(path, entry.ts);
     }
-    Ok(cleared)
+    Ok(written)
 }
 
 /// Rotate once `path` has outgrown [`rotate_bytes`], if the fence is free
@@ -342,6 +352,21 @@ mod tests {
             expires_at: ts,
             active: false,
         }
+    }
+
+    #[test]
+    fn fallback_never_replaces_a_manual_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statuses.jsonl");
+        let first = set("lead/sub", 1, 20);
+        assert!(append_if_current(&path, &first, None).unwrap());
+        let next = set("lead/sub", 2, 20);
+        assert!(!append_if_current(&path, &next, None).unwrap());
+        assert!(append_if_current(&path, &next, Some(first.ts)).unwrap());
+        append(&path, &set("lead/sub", 3, 20)).unwrap();
+        assert!(!append_if_current(&path, &set("lead/sub", 4, 20), Some(next.ts)).unwrap());
+        assert!(!clear_if_current(&path, &clear("lead/sub", 5), next.ts).unwrap());
+        assert!(append_if_current(&path, &set("lead/sub", 23, 20), None).unwrap());
     }
 
     /// A record as any host writes it: set with a TTL of up to three days,

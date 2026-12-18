@@ -227,11 +227,8 @@ fn draw_channels(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// Format a DM channel name as "Agent1↔Agent2"
 fn format_dm_channel(channel: &str) -> String {
-    if let Some(agents) = channel.strip_prefix("_dm_") {
-        let parts: Vec<&str> = agents.splitn(2, '_').collect();
-        if parts.len() == 2 {
-            return format!("{}↔{}", parts[0], parts[1]);
-        }
+    if let Some((a, b)) = rite_chat_core::core::channel::dm_agents(channel) {
+        return format!("{a}↔{b}");
     }
     channel.to_string()
 }

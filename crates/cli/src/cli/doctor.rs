@@ -250,7 +250,7 @@ fn check_data_dir(env: &Env, report: &mut DoctorReport) {
 fn check_agent_identity(env: &Env, report: &mut DoctorReport) {
     match env.resolve_agent(None) {
         Some(ref agent) => {
-            if is_valid_name(agent) {
+            if agent.len() <= 128 && agent.split('/').all(is_valid_name) {
                 report.add(Check {
                     name: "agent_identity".to_string(),
                     status: CheckStatus::Pass,

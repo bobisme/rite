@@ -18,12 +18,14 @@ otel = [
 
 [dependencies]
 anyhow.workspace = true
+base-x = "0.3"
 chrono.workspace = true
 directories.workspace = true
 fs2.workspace = true
 infer.workspace = true
 mime2ext.workspace = true
 notify.workspace = true
+percent-encoding = "2"
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

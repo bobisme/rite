@@ -202,6 +202,24 @@ fn follow_withholds_dms_with_no_dms() {
     assert_eq!(records[0]["route"], "mention");
 }
 
+#[test]
+fn nested_dm_reaches_only_the_exact_child() {
+    let mut project = TestProject::new();
+    let alice = project.agent("alice");
+    let child = spawn_follow(
+        &project.data_path,
+        &project.work_dir,
+        "lead/sub-abc",
+        &["--count", "1", "--timeout", "10"],
+    );
+    settle();
+    alice.send("@leadsub-abc", "flat").assert_success();
+    alice.send("@lead/sub-abc", "nested").assert_success();
+    let records = collect(child);
+    assert_eq!(body(&records[0]), "nested");
+    assert_eq!(records[0]["route"], "dm");
+}
+
 /// By default a DM to a participant arrives tagged `dm`, with a `reply_target`
 /// addressed back to the sender — no flag required.
 #[test]

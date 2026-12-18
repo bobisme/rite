@@ -56,13 +56,37 @@ pub fn set(
     agent: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
+    set_conditional(env, message, ttl, agent, format, false, None)
+}
+
+pub fn set_conditional(
+    env: &Env,
+    message: &str,
+    ttl: &str,
+    agent: Option<&str>,
+    format: OutputFormat,
+    if_unset: bool,
+    if_set_at: Option<chrono::DateTime<Utc>>,
+) -> Result<()> {
     let agent_name = env.require_agent(agent)?;
 
     let message = truncate_status_message(message);
 
     let ttl_secs = parse_ttl(ttl)?;
     let entry = AgentStatusEntry::new(&agent_name, &message, ttl_secs, env.now());
-    statuses::append(&env.paths.statuses_path(), &entry)?;
+    let path = env.paths.statuses_path();
+    if if_unset || if_set_at.is_some() {
+        if !statuses::append_if_current(&path, &entry, if_set_at)? {
+            if matches!(format, OutputFormat::Json) {
+                println!("{}", serde_json::json!({"agent":agent_name,"set_at":null}));
+            } else {
+                println!("Status unchanged for {agent_name}");
+            }
+            return Ok(());
+        }
+    } else {
+        statuses::append(&path, &entry)?;
+    }
     if matches!(format, OutputFormat::Json) {
         println!(
             "{}",

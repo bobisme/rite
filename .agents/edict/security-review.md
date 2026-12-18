@@ -59,7 +59,7 @@ vessel spawn --name "$session" \
   --env "AGENT=$reviewer" \
   --env "RITE_AGENT=$reviewer" \
   --env "EDICT_PROJECT=$EDICT_PROJECT" \
-  -- codex --model gpt-daybreak-blue-latest \
+  -- codex --model gpt-6-sol -c daybreak=true \
     --sandbox workspace-write --ask-for-approval never
 
 # A first-use directory trust dialog consumes ordinary input. Clear it before

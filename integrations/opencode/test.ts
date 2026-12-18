@@ -91,7 +91,7 @@ function scripted(text: string, tools: any[]) {
     return { tool: "rite_handle", args: { action: "note", text: "Received" } }
   }
   if (text.includes("delivery probe")) {
-    const [, agent, ch] = text.match(/you are ([\w-]+), talking to bob in #([\w-]+)/)!
+    const [, agent, ch] = text.match(/you are ([\w/-]+), talking to bob in #([\w-]+)/)!
     const msg = rite("bob", "history", ch).messages.findLast((p: Post) => p.agent === "bob" && text.includes(p.body))
     const path = `message://${ch}/${msg.id}`
     assert(rite(agent, "claims", "list", "--mine").claims.some((c: any) => c.patterns.includes(path)))
@@ -575,6 +575,8 @@ async function deterministic() {
   const b = (await status(other)).agent
   const child = await status(worker)
   assert.equal(child.mentionsOnly, true)
+  assert(child.agent.startsWith(`${a}/sub-`))
+  assert(rite("bob", "claims", "list").claims.some((c: any) => c.patterns.includes(`agent://${child.agent}`)))
   const deliveries = () => calls.filter(x => x.startsWith("delivery:"))
   const free = (ch: string, id: string) => !rite("bob", "claims", "list").claims.some(
     (c: any) => c.patterns.includes(`message://${ch}/${id}`))
@@ -591,6 +593,7 @@ async function deterministic() {
   release.resolve()
   await wait(lead)
   const external = rite("bob", "send", "new-channel", `@${child.agent} delivery probe, answer this`)
+  assert.deepEqual(rite("bob", "history", "new-channel").messages.find((m: Post) => m.id === external.id).mentions, [child.agent])
   await eventually(() => rite("bob", "history", "new-channel").messages.some(
     (p: Post) => p.agent === child.agent && p.reply_to === external.id) && free("new-channel", external.id))
   const both = rite("bob", "send", "elsewhere", `@${a} @${b} delivery probe`)
@@ -702,6 +705,25 @@ async function publicStatus() {
   const blocked = (await status(denied)).agent
   assert((await prompt(denied, "Set activity")).includes("rite_status"))
   assert(!active(blocked))
+  const ask = (await host.sessions.create({
+    title: "ask before status", location: { directory: dir }, model: { id: "test", providerID: id },
+    permissions: [{ action: "rite_status", resource: "*", effect: "ask" }],
+  })).id
+  const askName = (await status(ask)).agent
+  const auto = await create("automatic activity")
+  const autoName = (await status(auto)).agent
+  busy = Promise.withResolvers<void>()
+  release = Promise.withResolvers<void>()
+  const running = [auto, denied, ask, second].map(id => prompt(id, "busy"))
+  await busy.promise
+  await eventually(() => active(autoName) && active(worker))
+  assert.equal(active(autoName).message, "Working")
+  assert(!active(blocked) && !active(askName))
+  rite(worker, "statuses", "set", "Manual override")
+  release.resolve()
+  await Promise.all(running)
+  await eventually(() => !active(autoName))
+  assert.equal(active(worker).message, "Manual override")
   log("public status instructions, idle and disconnect cleanup, manual override, separate TTLs and permissions")
 }
 
@@ -897,6 +919,7 @@ async function lifetime(other: string, headless: string) {
   const kid = await create("child", parent)
   const agent = (await status(root)).agent
   const sub = (await status(kid)).agent
+  assert(sub.startsWith(`${agent}/sub-`), "nested worker must use the root lead")
   for (const id of [root, kid, other]) {
     legacy.add(id)
     await command(id, "restart")

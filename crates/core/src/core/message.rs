@@ -733,7 +733,7 @@ fn extract_mentions(body: &str) -> Vec<String> {
         }
         let name: String = body[index + 1..]
             .chars()
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
             .collect();
         if !name.is_empty() {
             mentions.push(name);
@@ -991,6 +991,10 @@ mod tests {
 
     #[test]
     fn test_extract_mentions() {
+        assert_eq!(
+            extract_mentions("@lead/sub-abc hello"),
+            vec!["lead/sub-abc"]
+        );
         assert_eq!(
             extract_mentions("Hello @Alice and @Bob"),
             vec!["Alice", "Bob"]

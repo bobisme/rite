@@ -964,6 +964,14 @@ pub enum StatusesCommands {
         /// How long the status lasts (e.g., "1h", "30m", "8h"; default: 1h)
         #[arg(short, long, default_value = "1h")]
         ttl: String,
+
+        /// Write only when there is no active status for this agent
+        #[arg(long, conflicts_with = "if_set_at")]
+        if_unset: bool,
+
+        /// Replace only the update with this exact `statuses set` timestamp
+        #[arg(long)]
+        if_set_at: Option<chrono::DateTime<chrono::Utc>>,
     },
 
     /// Clear your status

@@ -23,7 +23,7 @@ const sender = value => typeof value === "string" && /^[\p{L}\p{N}][\p{L}\p{N}_.
 
 // Match the CLI boundary (core/message.rs), including SSH and email addresses.
 const mention = /(?<![\p{Alphabetic}\p{Number}_+-])@([\p{Alphabetic}\p{Number}_/-]+)/gu
-// Rite 0.37 stores only the first segment of @team/worker in mentions.
+// Older Rite versions store only the first segment of @team/worker in mentions.
 // Match full names so the parent does not receive the worker's messages.
 function audience(body) {
   const targets = new Set()
@@ -145,6 +145,19 @@ function completedChild(session) {
 function pending(s) {
   return s.active || s.resume || s.paused || s.restartUntil || s.lease ||
     s.queue.length || s.unresolved.length || Object.keys(s.waits).length
+}
+
+// Never derive public text from arguments, paths, prompts or plugin names.
+function activityLabel(tool) {
+  switch (tool) {
+    case "read": case "glob": case "grep": return "Reading code"
+    case "patch": case "edit": case "write": return "Editing files"
+    case "shell": return "Running commands"
+    case "websearch": case "webfetch": return "Researching"
+    case "subagent": return "Coordinating subagents"
+    case "question": return "Waiting for input"
+    default: return "Working"
+  }
 }
 
 // Local routing hints never establish liveness. Key by attachment so a
@@ -599,6 +612,7 @@ class Conversation {
   }
 
   async clearActivity() {
+    this.activity = undefined
     if (!this.statusAt) return
     const stamp = this.statusAt
     this.statusAt = undefined
@@ -865,10 +879,14 @@ export async function setupRite(ctx, pi = false) {
         ? { agent: returning.agent, channels: watched(returning), task: returning.task }
         : await options(ctx.location, args)
       const cursors = []
-      const base = { sessionID, agent: agent ?? generate(stem), task, store, child: !!session.parentID, channels: cursors,
+      const root = await rootOf(session)
+      const lead = !pi && !agent && session.parentID && current(root)
+      const prefix = lead && actor(lead.s.agent) && lead.s.agent.length <= 120 && await owns(lead.s)
+        ? `${lead.s.agent}/sub` : stem
+      const base = { sessionID, agent: agent ?? generate(prefix), task, store, child: !!session.parentID, channels: cursors,
         harness: pi ? "pi" : "opencode" }
       base.project = projectName(ctx.location)
-      base.root = await rootOf(session)
+      base.root = root
       if (returning && returning.root !== base.root) throw new Error("Rite session root changed")
       base.tuiSeen = returning?.tuiSeen ?? recentTabs.get(base.root) ?? current(base.root)?.s.tuiSeen
       for (const channel of channels) {
@@ -889,7 +907,7 @@ export async function setupRite(ctx, pi = false) {
           if (agent || attempt >= 4) throw error
           const { sessions } = await rite(base, "sessions", "list", "--name", base.agent)
           if (!sessions.some(s => s.session !== sessionID && s.occupancy === "held")) throw error
-          base.agent = generate(stem)
+          base.agent = generate(prefix)
         }
       }
       if (cancel.signal.aborted || (returning && bindings.get(sessionID)?.stopped)) {
@@ -977,11 +995,47 @@ export async function setupRite(ctx, pi = false) {
         return command(input)
       }),
     }))
+    // Automatic updates may use an allow rule, never prompt or override
+    // a denial. Interactive rite_status requests retain their usual policy.
+    if (!pi) await ctx.permission.hook("evaluate", event => {
+      if (event.action === "rite_status" && event.metadata?.riteAutomatic && event.effect === "ask")
+        event.effect = "deny"
+    })
+    function updateActivity(c) {
+      const a = c.activity, s = c.s, now = Date.now()
+      if (!a || !c.canSetStatus || s.paused || s.active || s.resume || s.restartUntil ||
+          now < a.next || a.writing || (a.label === a.sent && now < a.refresh)) return
+      a.writing = true
+      // Permission checks must never block the location's serial queue.
+      ctx.permission.assert({ sessionID: s.sessionID, agent: a.agent, action: "rite_status",
+        resources: [s.agent], metadata: { riteAutomatic: true } }).then(() => serial(async () => {
+        if (current(s.sessionID) !== c || c.activity !== a || !c.canSetStatus ||
+            s.paused || s.active || s.resume || s.restartUntil || cancel.signal.aborted) return
+        const session = await liveSession(s.sessionID)
+        if ((session.time.busy ?? 0) <= (session.time.idle ?? 0) || !await owns(s) || c.stopped) return
+        const guard = c.statusAt ? ["--if-set-at", c.statusAt] : ["--if-unset"]
+        const label = a.label
+        const result = await rite(s, "statuses", "set", "--ttl", "2m", ...guard, "--", label)
+        if (!result?.set_at) {
+          // A manual update won. Leave it alone for the rest of this turn.
+          a.next = Infinity
+          return
+        }
+        c.statusAt = result.set_at
+        a.sent = label
+        a.next = Date.now() + 15_000
+        a.refresh = Date.now() + 90_000
+      }), () => { a.next = Infinity }).catch(error => {
+        a.next = Date.now() + 90_000
+        report(error)
+      }).finally(() => { a.writing = false })
+    }
     // shell.create.before has no session ID in OpenCode 2.5.1. Use the
     // session-scoped tool hook, never process.env shared by sibling sessions.
     if (!pi) await ctx.tool.hook("execute.before", async ({ tool, sessionID, input }) => {
-      if (tool !== "shell" || typeof input?.command !== "string") return
       const c = current(sessionID)
+      if (c?.canSetStatus && c.activity && !tool.startsWith("rite_")) c.activity.label = activityLabel(tool)
+      if (tool !== "shell" || typeof input?.command !== "string") return
       if (!c || !actor(c.s.agent) || !await owns(c.s).catch(() => false) || c.stopped) return
       input.command = `export AGENT=${c.s.agent} RITE_AGENT=${c.s.agent}\n${input.command}`
     })
@@ -1023,6 +1077,8 @@ export async function setupRite(ctx, pi = false) {
             if (action === "clear" && c.statusAt) args.push("--if-set-at", c.statusAt)
             const result = await rite(binding, ...args)
             c.statusAt = action === "set" ? result?.set_at : undefined
+            if (!pi) c.activity = { agent, label: "Working",
+              next: action === "clear" ? Infinity : Date.now() + minutes * 60_000 }
             if (result?.cleared === false) return { content: "Status changed; left it untouched." }
             return { content: action === "clear" ? `Cleared ${binding.agent}'s status.`
               : `Set ${binding.agent}'s public status for ${minutes} minutes.` }
@@ -1112,6 +1168,7 @@ export async function setupRite(ctx, pi = false) {
       // status write to a synthetic conversation or status-report turn.
       if (!notice && !s.active && status) {
         c.canSetStatus = true
+        if (!pi) c.activity ??= { agent: event.agent, label: "Working", next: Date.now() + 5_000 }
         event.tools.rite_status = status
         event.system.push({ type: "text", text:
           'When starting substantial work (coding, investigation, multi-step tasks), your first tool call must be rite_status, e.g. {"action":"set","message":"Investigating test failures"}. ' +
@@ -1220,6 +1277,7 @@ export async function setupRite(ctx, pi = false) {
             return c.sleep()
           }
           await c.tick()
+          if (!c.stopped && c.s === s) updateActivity(c)
           // Drain incoming work first. A parent's heartbeat establishes
           // terminal presence, but only the child can extend its idle grace.
           if (s.child && !c.stopped && c.s === s && !pending(s) &&

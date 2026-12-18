@@ -686,9 +686,20 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
         Commands::Statuses { command } => {
             use cli::StatusesCommands;
             match command {
-                StatusesCommands::Set { message, ttl } => {
-                    cli::statuses::set(env, &message, &ttl, cli.agent.as_deref(), format)
-                }
+                StatusesCommands::Set {
+                    message,
+                    ttl,
+                    if_unset,
+                    if_set_at,
+                } => cli::statuses::set_conditional(
+                    env,
+                    &message,
+                    &ttl,
+                    cli.agent.as_deref(),
+                    format,
+                    if_unset,
+                    if_set_at,
+                ),
                 StatusesCommands::Clear { if_set_at } => {
                     cli::statuses::clear(env, cli.agent.as_deref(), format, if_set_at)
                 }

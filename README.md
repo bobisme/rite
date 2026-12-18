@@ -495,6 +495,10 @@ the recipient once, and follows an unanswered question through a timeout
 and a late answer. Once installed, it gives each session a claimed
 identity like `rite-a3b`. Leads share responsibility for unaddressed
 project channel traffic. Subagents only wake for explicit mentions.
+OpenCode groups new subagents under their lead in the UI. Mention the
+full name, for example `@rite-a3b/sub-z42`. After five seconds of work,
+OpenCode can show a short activity such as `Reading code` until the
+agent sets a more specific status or goes idle.
 Set `channels` and `agent-prefix` in an optional `.rite.toml`.
 An exact mention reaches the named session in any public channel.
 Use `rite_send` for one-way project notifications, `rite_agents` to find

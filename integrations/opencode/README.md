@@ -17,6 +17,13 @@ channels = ["rite", "rite-ui"]
 agent-prefix = "rite"
 ```
 
+New subagents use the root lead's name, for example `rite-a3b/sub-z42`.
+The `agent://rite-a3b/sub-z42` claim places them under that lead in the
+UI. Use the full name for mentions and shell commands. A nested worker
+also appears under the root. Existing bindings, including sleeping ones,
+keep their names, as do explicit `/rite on name` bindings. Without a
+live lead or room for the suffix, a child gets a project name instead.
+
 Use `/rite status` to see the name and channels. With the example name,
 `rite --agent bob send rite '@rite-a3b Are you there?'` wakes the session.
 No sender list is needed. Replies stay in the incoming channel and thread.
@@ -160,8 +167,24 @@ The transcript shows a short, single-line preview, for example
 `Received Rite message from @bob in #rite: are you there?`. Reminders and
 timeouts have separate labels.
 No DMs, historical replay, inbox read marks or additional Rite process
-running between checks. Keep the OpenCode location open. Attachments
-expire after eight hours; activity does not extend them.
+running between checks. Keep the OpenCode location open.
+
+### Automatic public activity
+
+After five seconds of ordinary work, a session without a status shows
+`Working` or a fixed label based on the latest tool, such as `Reading code`,
+`Editing files` or `Running commands`. Tool arguments, paths and prompts
+are never copied into these labels. Changes are limited to one per 15
+seconds; unchanged activity refreshes after 90 seconds with a two-minute
+TTL. Idle and disconnect clear only the plugin's own update.
+
+Automatic activity requires `rite_status` to be allowed without prompting.
+It skips Rite notices and status reports. An explicit `rite_status` takes
+priority for its TTL; clearing it suppresses automation for that turn.
+An intervening CLI override is preserved. Use a matching CLI: `statuses
+set --if-unset` writes only when no live status exists, and `statuses set
+--if-set-at <timestamp>` replaces just that update. Both check under the
+log lock and return `set_at: null` in JSON when skipped.
 
 ### Choosing a tool
 

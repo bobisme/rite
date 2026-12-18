@@ -80,7 +80,11 @@ pub fn resolve_target(sender: &str, target: &str) -> Result<String> {
         if other.is_empty() {
             bail!("Invalid DM target: {}", target);
         }
-        return Ok(dm_channel_name(sender, other));
+        let dm = dm_channel_name(sender, other);
+        if dm.len() > 249 {
+            bail!("DM participant names exceed the channel filename limit");
+        }
+        return Ok(dm);
     }
 
     if !is_valid_channel_name(target) {

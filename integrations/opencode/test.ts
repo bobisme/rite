@@ -932,6 +932,19 @@ async function lifetime(other: string, headless: string) {
   await Bun.sleep(31_000)
   await heartbeat({ sessionID: openRoot })
   assert(held(openName) && !held(doneName) && held(waiter))
+  const resumeShell = async (sessionID: string) => {
+    await host.sessions.synthetic({ sessionID, delivery: "queue", resume: true,
+      metadata: { source: "shell", state: "completed" }, text: "Check identity" })
+    await wait(sessionID)
+  }
+  send("bob", `@${doneName} delivery probe while asleep`)
+  await resumeShell(done)
+  assert(held(doneName), "background completion failed to reclaim the sleeping child")
+  assert(JSON.stringify(await context(done)).includes(`${doneName}:${doneName}:${doneName}`))
+  assert.equal((await notices(done)).length, 0)
+  await command(done, "off")
+  await resumeShell(done)
+  assert(!held(doneName), "background completion overrode explicit off")
   assert.equal((await status(waiting)).waiting.length, 1)
   assert(held(queuedName) && (await status(queued)).contested.includes(msg.id))
   rite("outside", "claims", "release", contested)

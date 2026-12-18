@@ -954,18 +954,22 @@ export async function setupRite(ctx, pi = false) {
       if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
-    if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(async () => {
-      // Location eviction can precede the first heartbeat (especially for
-      // children). Only a clean, conditional detach leaves sleeping settings.
-      // A started marker alone is ambiguous: it also survives /rite off.
+    // Only a clean, conditional detach leaves sleeping settings. A started
+    // marker alone is ambiguous: it also survives /rite off.
+    async function wake(sessionID, continuation = false) {
       const c = bindings.get(sessionID)
-      if (c?.s.sleeping && !c.stopped && !cancel.signal.aborted) {
-        const s = c.s
-        // Keep a previously terminal-bound session subject to tab expiry,
-        // even if its prompt beats the first reconnecting heartbeat.
-        return attach(sessionID, [], { ...s, tuiSeen: recentTabs.get(s.root) ?? s.tuiSeen })
+      if (!c?.s.sleeping || c.stopped || cancel.signal.aborted) return false
+      const s = c.s
+      if (continuation) {
+        if (s.root === sessionID) return false
+        const session = await liveSession(sessionID)
+        if (!session.parentID || (session.time.busy ?? 0) <= (session.time.idle ?? 0)) return false
       }
-      return start(sessionID)
+      await attach(sessionID, [], { ...s, tuiSeen: recentTabs.get(s.root) ?? s.tuiSeen })
+      return true
+    }
+    if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(async () => {
+      if (!await wake(sessionID)) await start(sessionID)
     }).catch(report))
     if (!pi) await ctx.command.transform(editor => editor.add({
       name: "rite", description: usage, execute: input => serial(async () => {
@@ -1075,7 +1079,7 @@ export async function setupRite(ctx, pi = false) {
       })
     }
     const prepare = event => serial(async () => {
-      const c = current(event.sessionID)
+      let c = current(event.sessionID)
       const handle = event.tools.rite_handle
       const ask = event.tools.rite_ask
       const send = event.tools.rite_send
@@ -1097,6 +1101,10 @@ export async function setupRite(ctx, pi = false) {
       const notice = last?.metadata?.riteNotice
       const regular = event.tools
       if (notice) event.tools = {}
+      // Background results resume the child without a prompt hook. Bind
+      // before exposing Rite tools and before the first shell command.
+      if (!pi && !c && last && !notice && await wake(event.sessionID, true))
+        c = current(event.sessionID)
       if (!c) return
       if (c.s.paused || c.s.restartUntil || !await owns(c.s)) return
       const s = c.s

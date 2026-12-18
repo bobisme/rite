@@ -137,6 +137,16 @@ async function discover(s, initial = false) {
 
 const watched = s => s.channels.filter(c => !c.mentionsOnly).map(c => c.channel)
 
+function completedChild(session) {
+  const { idle, busy } = session.time
+  return session.parentID && idle && idle >= (busy ?? 0) && Date.now() - idle >= 60_000
+}
+
+function pending(s) {
+  return s.active || s.resume || s.paused || s.restartUntil || s.lease ||
+    s.queue.length || s.unresolved.length || Object.keys(s.waits).length
+}
+
 // Local routing hints never establish liveness. Key by attachment so a
 // stale close can't remove another process's route for the same name.
 const routes = store => join(store, "local", "agent-routes")
@@ -638,7 +648,7 @@ class Conversation {
 
   // A fresh tab heartbeat or prompt can reclaim the name, never old conversation
   // authority. An explicit stop, replacement or uncertain turn stays off.
-  async sleep() {
+  async sleep(completed = false) {
     const s = this.s
     await this.clearActivity()
     if (s.harness === "pi" || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
@@ -653,7 +663,7 @@ class Conversation {
       return this.ctx.storage.remove(this.key)
     }
     const { sessionID, root, agent, store, attachment, task, tuiSeen } = s
-    this.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true,
+    this.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true, completed,
       channels: watched(s).map(channel => ({ channel })) }
     await this.ctx.storage.set(this.key, this.s)
   }
@@ -908,11 +918,22 @@ export async function setupRite(ctx, pi = false) {
         recentTabs.set(sessionID, now)
         for (const c of bindings.values()) {
           const s = c.s
-          if (c.stopped || c.handoff || s.root !== sessionID) continue
+          if (c.stopped || c.handoff || s.root !== sessionID || s.completed) continue
           const first = !s.tuiSeen
           s.tuiSeen = now
           if (first && !c.renewAt) c.checkAt = 0
           if (s.sleeping) {
+            // Older sleeping records don't carry a completion flag. Check
+            // once before reclaiming them on behalf of an open parent.
+            if (s.sessionID !== s.root) {
+              const child = await ctx.session.get({ sessionID: s.sessionID }).catch(report)
+              if (!child) continue
+              if (completedChild(child)) {
+                s.completed = true
+                await ctx.storage.set(c.key, s).catch(report)
+                continue
+              }
+            }
             await attach(s.sessionID, [], s).catch(report)
           } else if (first) await ctx.storage.set(c.key, s)
         }
@@ -1190,7 +1211,14 @@ export async function setupRite(ctx, pi = false) {
               return c.stop()
             return c.sleep()
           }
-          return c.tick()
+          await c.tick()
+          // Drain incoming work first. A parent's heartbeat establishes
+          // terminal presence, but only the child can extend its idle grace.
+          if (s.child && !c.stopped && c.s === s && !pending(s) &&
+              completedChild(await ctx.session.get({ sessionID: id }))) {
+            if ((await c.read(true)).size || pending(s) || c.stopped) return
+            if (completedChild(await ctx.session.get({ sessionID: id }))) await c.sleep(true)
+          }
         }).catch(report)
       }
       if (!cancel.signal.aborted) timer = setTimeout(pump, 1000)

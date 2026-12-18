@@ -31,8 +31,12 @@ The TUI reports open root tabs (including background tabs) and the current
 session to the server every 15 seconds. `/rite status` shows `tuiSeen`, the
 last heartbeat. After 60 seconds without a heartbeat from **any** terminal
 viewing that session, Rite stops picking up messages and releases the name
-once idle. Children follow their root's heartbeat and finish their own busy
-turns. The server renews the eight-hour lease hourly while the terminal is
+once idle. Subagents also go offline 60 seconds after their own turn ends,
+even if the parent tab stays open. Pending Rite work (including questions
+and queued messages) keeps them online while the tab is open. A fresh
+OpenCode prompt reclaims the name if available; parent heartbeats alone
+cannot wake a completed child. Mentions sent while offline are skipped.
+The server renews the eight-hour lease hourly while the terminal is
 connected. A session never seen by the TUI keeps the headless behavior.
 
 Reopening a sleeping tab tries to reclaim the same name and channels

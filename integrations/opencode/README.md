@@ -32,7 +32,8 @@ session to the server every 15 seconds. `/rite status` shows `tuiSeen`, the
 last heartbeat. After 60 seconds without a heartbeat from **any** terminal
 viewing that session, Rite stops picking up messages and releases the name
 once idle. Children follow their root's heartbeat and finish their own busy
-turns. A session never seen by the TUI keeps the headless behavior.
+turns. The server renews the eight-hour lease hourly while the terminal is
+connected. A session never seen by the TUI keeps the headless behavior.
 
 Reopening a sleeping tab tries to reclaim the same name and channels
 without taking over another session. This is a fresh attachment: old
@@ -232,9 +233,11 @@ Stopping or undoing a normal task keeps the identity online, cancels its pending
 waits and records queued messages as unresolved. Undo also forgets old reply
 links. Delivery waits until the undo preview is committed or cleared.
 Interrupting or undoing an active Rite conversation, archive, move, detach, replacement or expiry
-ends the binding. On a normal shutdown or plugin reload, terminal sessions
-release their names and save settings for a fresh attachment when the tab
-reports again. Headless sessions stay off. Use `/rite off` before removing
+ends the binding. On a clean location unload, shutdown or plugin reload,
+sessions release their names and save settings for a fresh attachment when
+the tab reports again or a new prompt arrives. This also covers sessions
+unloaded before their first heartbeat. Loading the server alone does not
+reconnect them. Use `/rite off` before removing
 the plugin to forget a terminal binding, or `/rite restart` before shutdown
 to preserve a conversation rather than start fresh. After a crash
 that skipped cleanup, reopening the original location can recover the

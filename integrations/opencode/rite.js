@@ -333,7 +333,7 @@ const outboundSchema = (kind, channels) => ({
 // No shared inbox cursor. Persist a whole page and its continuation together.
 // Bound the pilot so churn cannot evict a parent or turn into an endless loop.
 class Conversation {
-  constructor(ctx, state, key, timeout) {
+  constructor(ctx, state, key, timeout, recovered = false) {
     this.ctx = ctx
     this.s = state
     this.key = key
@@ -341,6 +341,8 @@ class Conversation {
     this.submitted = null
     this.presented = null
     this.checkAt = 0
+    // Only new attachments have a full lease. A crash can leave seconds.
+    this.renewAt = recovered ? 0 : Date.now() + 3_600_000
   }
 
   // The URI is visible to all Rite clients. A receipt also covers a slower
@@ -450,6 +452,23 @@ class Conversation {
     return behind
   }
 
+  async renewTerminal() {
+    await rite(this.s, "sessions", "renew", "--attachment", this.s.attachment, "--ttl", "8h")
+    this.renewAt = Date.now() + 3_600_000
+  }
+
+  async recoverLease() {
+    // Require a live lease at startup. Once verified, retry against the
+    // same attachment ID: sessions renew arbitrates a lapse during the
+    // first call under the claims lock and refuses a successor's claim.
+    if (!await owns(this.s)) return
+    try {
+      await this.renewTerminal()
+    } catch {
+      await this.renewTerminal()
+    }
+  }
+
   async tick() {
     const s = this.s
     if (this.stopped) return
@@ -458,12 +477,32 @@ class Conversation {
       if (this.handoff) return
       // Only a new instance may consume an explicit, one-shot handoff.
       if (!await owns(s)) return this.stop()
-      await rite(s, "sessions", "renew", "--attachment", s.attachment, "--ttl", "8h")
+      await this.renewTerminal()
       s.restartUntil = null
       await this.save()
     }
     if (Date.now() >= this.checkAt) {
-      if (!await owns(s)) return this.stop()
+      if (!await owns(s)) {
+        // A replacement location may scan while the previous plugin is
+        // still closing. Never erase its completed conditional handoff.
+        const saved = await this.ctx.storage.get(this.key)
+        if (saved?.sleeping && saved.attachment === s.attachment &&
+            saved.sessionID === s.sessionID && saved.agent === s.agent &&
+            saved.root === s.root && saved.store === s.store) {
+          this.s = saved
+          return
+        }
+        if (saved && saved.attachment !== s.attachment) {
+          this.stopped = true
+          return
+        }
+        return this.stop()
+      }
+      // Keep a connected terminal online past the initial eight-hour lease.
+      // Only initiate renewal for a verified live binding.
+      if (s.tuiSeen && Date.now() - s.tuiSeen < 60_000 && Date.now() >= this.renewAt) {
+        await this.renewTerminal()
+      }
       this.checkAt = Date.now() + 30_000
     }
     if (s.paused) return
@@ -597,12 +636,12 @@ class Conversation {
     }
   }
 
-  // A fresh tab heartbeat can reclaim the name, never old conversation
+  // A fresh tab heartbeat or prompt can reclaim the name, never old conversation
   // authority. An explicit stop, replacement or uncertain turn stays off.
   async sleep() {
     const s = this.s
     await this.clearActivity()
-    if (!s.tuiSeen || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
+    if (s.harness === "pi" || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
       return this.stop()
     await advertise(s, false)
     await this.release(false)
@@ -706,11 +745,16 @@ class Conversation {
 
 export default { id: "rite", setup: ctx => setupRite(ctx) }
 
+// A location can be booted again before OpenCode awaits its previous
+// cleanup. Share only the in-flight shutdown promise across module reloads.
+const closing = globalThis[Symbol.for("rite.opencode.closing")] ??= new Map()
+
 export async function setupRite(ctx, pi = false) {
     const store = process.env.RITE_DATA_DIR || (process.platform === "win32"
       ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "rite", "data")
       : join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "rite"))
     const prefix = `bindings/${digest(JSON.stringify([ctx.location.directory, ctx.location.workspaceID, store]))}/`
+    if (!pi && closing.has(prefix)) await closing.get(prefix)
     const bindings = new Map()
     // A tab may report before session.created or a manual /rite on.
     const recentTabs = new Map()
@@ -729,7 +773,8 @@ export async function setupRite(ctx, pi = false) {
     }
     const timeout = Number(ctx.options.timeoutSeconds ?? 300)
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400) throw new Error("Invalid Rite timeoutSeconds")
-    const add = s => bindings.set(s.sessionID, new Conversation(ctx, s, prefix + s.sessionID, timeout * 1000))
+    const add = (s, recovered = false) => bindings.set(s.sessionID,
+      new Conversation(ctx, s, prefix + s.sessionID, timeout * 1000, recovered))
     async function liveSession(sessionID) {
       const session = await ctx.session.get({ sessionID })
       if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory ||
@@ -748,6 +793,7 @@ export async function setupRite(ctx, pi = false) {
     let after
     do {
       const page = await ctx.storage.scan({ prefix, after })
+      const recoveries = []
       for (const { key, value } of page.entries) {
         if (value.store !== store || key !== prefix + value.sessionID) continue
         // Do not widen an older, explicitly single-peer opt-in on upgrade.
@@ -770,8 +816,11 @@ export async function setupRite(ctx, pi = false) {
         value.project = projectName(ctx.location)
         // Give a reconnecting terminal one full window after a server crash.
         if (value.tuiSeen && !value.sleeping) value.tuiSeen = Date.now()
-        add(value)
+        add(value, true)
+        if (!pi && value.tuiSeen && !value.sleeping && !value.restartUntil)
+          recoveries.push(bindings.get(value.sessionID).recoverLease().catch(report))
       }
+      await Promise.all(recoveries)
       after = page.next
     } while (after)
 
@@ -862,6 +911,7 @@ export async function setupRite(ctx, pi = false) {
           if (c.stopped || c.handoff || s.root !== sessionID) continue
           const first = !s.tuiSeen
           s.tuiSeen = now
+          if (first && !c.renewAt) c.checkAt = 0
           if (s.sleeping) {
             await attach(s.sessionID, [], s).catch(report)
           } else if (first) await ctx.storage.set(c.key, s)
@@ -883,7 +933,19 @@ export async function setupRite(ctx, pi = false) {
       if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
-    if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(() => start(sessionID)).catch(report))
+    if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(async () => {
+      // Location eviction can precede the first heartbeat (especially for
+      // children). Only a clean, conditional detach leaves sleeping settings.
+      // A started marker alone is ambiguous: it also survives /rite off.
+      const c = bindings.get(sessionID)
+      if (c?.s.sleeping && !c.stopped && !cancel.signal.aborted) {
+        const s = c.s
+        // Keep a previously terminal-bound session subject to tab expiry,
+        // even if its prompt beats the first reconnecting heartbeat.
+        return attach(sessionID, [], { ...s, tuiSeen: recentTabs.get(s.root) ?? s.tuiSeen })
+      }
+      return start(sessionID)
+    }).catch(report))
     if (!pi) await ctx.command.transform(editor => editor.add({
       name: "rite", description: usage, execute: input => serial(async () => {
         await start(input.sessionID, ["", "status"].includes(input.prompt.text.trim()))
@@ -1144,7 +1206,7 @@ export async function setupRite(ctx, pi = false) {
       }
       await tail
       // Plugin reload and graceful shutdown share this callback. Release
-      // occupancy now; only a returning TUI can activate sleeping settings.
+      // occupancy now; a returning TUI or fresh prompt can activate settings.
       for (const c of bindings.values()) {
         if (!live.has(c) || c.s.sleeping || (c.handoff && c.s.restartUntil > Date.now())) continue
         await c.sleep().catch(async error => {
@@ -1153,6 +1215,14 @@ export async function setupRite(ctx, pi = false) {
         })
       }
     }
-    if (!pi) return close
+    if (!pi) return async () => {
+      const pending = close()
+      closing.set(prefix, pending)
+      try {
+        await pending
+      } finally {
+        if (closing.get(prefix) === pending) closing.delete(prefix)
+      }
+    }
     return { close, start, command, current, serial, prepare, registerTools, owns }
 }

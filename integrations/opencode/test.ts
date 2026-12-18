@@ -198,7 +198,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 150) return new Response("Too many steps", { status: 400 })
+  if (++steps > 180) return new Response("Too many steps", { status: 400 })
   if (activityGate && last.role === "tool" && last.content.includes("public status for")) {
     assert(JSON.stringify(messages).includes("When starting substantial work"))
     await activityGate.promise
@@ -277,12 +277,27 @@ const model = Plugin.define({ id: "fixture", async setup(ctx) {
 const { presence } = await import(new URL("./rpc.js", `file://${process.env.RITE_PLUGIN}`).href)
 let heartbeat: (input: { sessionID: string }) => Promise<boolean>
 const legacy = new Set<string>()
+let overlap: any
 const open = () => OpenCode.create({
   database: { path: `${scratch}/host.sqlite` }, fetch: provider,
   models: { snapshot: false, fetch: false }, config: { project: false, claude: false },
   plugins: baseline ? [model] : [model, { ...plugin, setup: (ctx: any) => {
     if (ctx.location.directory === dir) heartbeat = ctx.rpc(presence).heartbeat
-    const storage = { ...ctx.storage, set: (key: string, value: any) => {
+    const storage = { ...ctx.storage, scan: async (input: any) => {
+      const page = await ctx.storage.scan(input)
+      if (input.prefix.startsWith("bindings/") && input.prefix !== "bindings/") {
+        const crash = page.entries.find((e: any) => e.value.agent === "crash-test")
+        // Set the deadline at the scan boundary, independent of host boot time.
+        if (crash) rite("crash-test", "sessions", "renew", "--attachment", crash.value.attachment, "--ttl", "1s")
+      }
+      // An evicted instance finished saving while its successor was scanning.
+      return { ...page, entries: page.entries.map((entry: any) =>
+        overlap && entry.value.sleeping && entry.value.attachment === overlap.attachment
+          ? { ...entry, value: structuredClone(overlap) } : entry) }
+    }, set: (key: string, value: any) => {
+      // Simulate a crash: the wrapper below also skips the CLI detach.
+      if (["crash-test", "crash-replaced"].includes(value.agent) && value.sleeping) return
+      if (value.agent === "reload-test" && !value.sleeping) overlap = structuredClone(value)
       if (value.restartUntil && legacy.delete(value.sessionID)) {
         // Simulate the binding written by the pre-heartbeat plugin.
         const { root, tuiSeen, ...old } = value
@@ -702,6 +717,20 @@ async function terminalReload() {
   const held = (name: string) => rite("bob", "sessions", "list", "--name", name).sessions[0]?.attachment_id
   const old = held("reload-test")
   assert(old)
+  const quiet = await create("unloaded before first heartbeat")
+  const quietName = (await status(quiet)).agent
+  const quietOld = held(quietName)
+  assert(quietOld)
+  const crash = await create("crash near lease expiry")
+  await command(crash, "off")
+  await command(crash, "on crash-test")
+  await heartbeat({ sessionID: crash })
+  const live = held("crash-test")
+  const replaced = await create("successor during crash renewal")
+  await command(replaced, "off")
+  await command(replaced, "on crash-replaced")
+  await heartbeat({ sessionID: replaced })
+  const previous = held("crash-replaced")
   const stale = await create("replaced during shutdown")
   const retiring = (await status(stale)).agent
   await heartbeat({ sessionID: stale })
@@ -710,6 +739,18 @@ async function terminalReload() {
   const binary = Bun.which("rite")!
   const wrapper = `${scratch}/bin/rite`
   await Bun.write(wrapper, `#!/bin/sh
+if [ "$5 $6 $7 $8 $9 \${10}" = "sessions renew --attachment ${live} --ttl 8h" ] && mkdir "${scratch}/first-renew" 2>/dev/null; then
+  sleep 1.2
+  exit 1
+fi
+if [ "$5 $6 $7 $8" = "sessions renew --attachment ${previous}" ] && mkdir "${scratch}/replace" 2>/dev/null; then
+  "$REAL_RITE" --agent crash-replaced sessions attach --harness opencode --kind stream --session ses_winner --replace "$8" >/dev/null
+  exit 1
+fi
+if [ "$5 $6 $7" = "sessions detach --attachment" ] && { [ "$8" = "${live}" ] || [ "$8" = "${previous}" ]; }; then
+  echo "{\\"detached\\":\\"$8\\",\\"released_claim\\":true}"
+  exit 0
+fi
 if [ "$5 $6 $7 $8" = "sessions detach --attachment ${held(retiring)}" ]; then
   "$REAL_RITE" --agent ${retiring} sessions attach --harness opencode --kind stream --session ses_new --replace "$8" >/dev/null || exit 1
 fi
@@ -720,20 +761,44 @@ exec "$REAL_RITE" "$@"
   process.env.PATH = `${scratch}/bin:${prior}`
   try {
     await restart()
+    // command.list can return before the location plugin finishes setup.
+    assert.equal((await status(crash)).agent, "crash-test")
   } finally {
     process.env.PATH = prior
     delete process.env.REAL_RITE
   }
+  assert(Bun.spawnSync(["test", "-d", scratch + "/first-renew"]).success)
+  assert(rite("bob", "claims", "list").claims.some(
+    (c: any) => c.patterns.includes("agent://crash-test") && c.expires_in_secs > 28000))
+  assert.equal(held("crash-test"), live)
+  await command(crash, "off")
   await Bun.sleep(1500)
+  await heartbeat({ sessionID: replaced })
+  assert.equal(rite("crash-replaced", "sessions", "list").sessions[0]?.session, "ses_winner")
+  rite("crash-replaced", "sessions", "detach", "--session", "ses_winner")
+  await heartbeat({ sessionID: replaced })
+  assert(!held("crash-replaced"))
   assert.equal(rite(retiring, "sessions", "list").sessions[0]?.session, "ses_new")
   await heartbeat({ sessionID: stale })
   rite(retiring, "sessions", "detach", "--session", "ses_new")
   await heartbeat({ sessionID: stale })
   assert(!held(retiring), "superseded binding must never reclaim the successor's identity")
   assert(!held("reload-test"), "server startup alone must not reclaim a terminal binding")
+  overlap = undefined
   send("bob", "@reload-test delivery probe while unloaded")
   await heartbeat({ sessionID: off })
   assert(!held(optedOut))
+  assert(!held(quietName))
+  send("bob", `@${quietName} delivery probe while unloaded`)
+  for (const sessionID of [off, quiet]) {
+    await host.sessions.prompt({ sessionID, text: "Check identity" })
+    await wait(sessionID)
+  }
+  assert(!held(optedOut))
+  assert(held(quietName) && held(quietName) !== quietOld)
+  assert(JSON.stringify(await context(quiet)).includes(`${quietName}:${quietName}:${quietName}`))
+  assert.equal((await notices(quiet)).length, 0)
+  await command(quiet, "off")
   await heartbeat({ sessionID: id })
   assert(held("reload-test") && held("reload-test") !== old)
   assert((await status(id)).channels.includes("remote"))
@@ -742,6 +807,21 @@ exec "$REAL_RITE" "$@"
   const sent = rite("bob", "history", "ward-next").messages.at(-1)
   assert.equal(sent.agent, "reload-test")
   assert.equal((await notices(id)).length, 0)
+  // Advance the plugin's clock only. The real CLI's expiry should move
+  // forward on the same attachment, without waiting an hour in this test.
+  const expiry = () => rite("bob", "claims", "list").claims.find(
+    (c: any) => c.patterns.includes("agent://reload-test"))?.expires_at
+  const initial = expiry()
+  const attachment = held("reload-test")
+  const now = Date.now
+  try {
+    Date.now = () => now() + 3_601_000
+    await heartbeat({ sessionID: id })
+    await eventually(() => expiry() > initial)
+    assert.equal(held("reload-test"), attachment)
+  } finally {
+    Date.now = now
+  }
   await command(id, "off")
   log("terminal heartbeat reclaimed identity and rite_send after clean server reload; explicit off stayed off")
 }

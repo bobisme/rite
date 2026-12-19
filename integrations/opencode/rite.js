@@ -102,12 +102,13 @@ async function rite(state, ...args) {
   }
 }
 
-async function owns(state) {
+async function occupancy(state) {
   const { sessions } = await rite(state, "sessions", "list", "--name", state.agent)
-  return sessions.some(s => s.agent === state.agent && s.session === state.sessionID &&
+  return sessions.find(s => s.agent === state.agent && s.session === state.sessionID &&
     s.attachment_id === state.attachment && s.harness === (state.harness ?? "opencode") && s.kind === "stream" &&
-    s.state === "attached" && s.occupancy === "held")
+    s.state === "attached")?.occupancy
 }
+const owns = async state => await occupancy(state) === "held"
 
 async function file(state, channel) {
   try {
@@ -492,6 +493,27 @@ class Conversation {
     }
   }
 
+  // The exact attachment must still exist. A missing row also means explicit
+  // detach or replacement, and must never authorize a fresh attachment.
+  async checkOwnership() {
+    const s = this.s
+    const state = await occupancy(s)
+    if (state === "held") return true
+    // An overlapping location may already have completed the handoff.
+    const saved = await this.ctx.storage.get(this.key)
+    if (!saved || saved.attachment !== s.attachment || saved.sessionID !== s.sessionID ||
+        saved.agent !== s.agent || saved.root !== s.root || saved.store !== s.store) {
+      this.stopped = true
+    } else if (saved.sleeping) {
+      this.s = saved
+    } else if (state === "lapsed") {
+      await this.sleep(false, state)
+    } else {
+      await this.stop()
+    }
+    return false
+  }
+
   async tick() {
     const s = this.s
     if (this.stopped) return
@@ -505,22 +527,7 @@ class Conversation {
       await this.save()
     }
     if (Date.now() >= this.checkAt) {
-      if (!await owns(s)) {
-        // A replacement location may scan while the previous plugin is
-        // still closing. Never erase its completed conditional handoff.
-        const saved = await this.ctx.storage.get(this.key)
-        if (saved?.sleeping && saved.attachment === s.attachment &&
-            saved.sessionID === s.sessionID && saved.agent === s.agent &&
-            saved.root === s.root && saved.store === s.store) {
-          this.s = saved
-          return
-        }
-        if (saved && saved.attachment !== s.attachment) {
-          this.stopped = true
-          return
-        }
-        return this.stop()
-      }
+      if (!await this.checkOwnership()) return
       // Keep a connected terminal online past the initial eight-hour lease.
       // Only initiate renewal for a verified live binding.
       if (s.tuiSeen && Date.now() - s.tuiSeen < 60_000 && Date.now() >= this.renewAt) {
@@ -535,8 +542,8 @@ class Conversation {
     const next = s.queue.findIndex(item => !behind.has(item.channel) && !(item.retryAt > Date.now()))
     if (!s.active && next < 0 && !due && !s.resume) return
     const session = await this.ctx.session.get({ sessionID: s.sessionID })
-    if (session.time.archived || session.location.directory !== this.ctx.location.directory ||
-        !await owns(s)) return this.stop()
+    if (session.time.archived || session.location.directory !== this.ctx.location.directory) return this.stop()
+    if (!await this.checkOwnership()) return
     // An undo can stay staged while the user decides whether to commit it.
     // Never inject a notice into that preview.
     if (session.revert) return
@@ -662,10 +669,13 @@ class Conversation {
 
   // A fresh tab heartbeat or prompt can reclaim the name, never old conversation
   // authority. An explicit stop, replacement or uncertain turn stays off.
-  async sleep(completed = false) {
+  async sleep(completed = false, state) {
     const s = this.s
     await this.clearActivity()
-    if (s.harness === "pi" || s.paused || s.active || s.resume || s.restartUntil || !await owns(s))
+    if (s.harness === "pi" || s.paused || s.active || s.resume || s.restartUntil)
+      return this.stop()
+    state ??= await occupancy(s)
+    if (state !== "held" && (state !== "lapsed" || s.lease || s.unresolved.length || Object.keys(s.waits).length))
       return this.stop()
     await advertise(s, false)
     await this.release(false)
@@ -937,10 +947,14 @@ export async function setupRite(ctx, pi = false) {
         for (const c of bindings.values()) {
           const s = c.s
           if (c.stopped || c.handoff || s.root !== sessionID || s.completed) continue
-          const first = !s.tuiSeen
-          s.tuiSeen = now
+          if (!s.sleeping && !s.restartUntil && !await c.checkOwnership()) {
+            if (!c.s.sleeping || c.s.completed) continue
+          }
+          const first = !c.s.tuiSeen
+          c.s.tuiSeen = now
           if (first && !c.renewAt) c.checkAt = 0
-          if (s.sleeping) {
+          if (c.s.sleeping) {
+            const s = c.s
             // Older sleeping records don't carry a completion flag. Check
             // once before reclaiming them on behalf of an open parent.
             if (s.sessionID !== s.root) {
@@ -959,7 +973,7 @@ export async function setupRite(ctx, pi = false) {
       }),
     })
     // The location can cold-start after session.created. Cover the first
-    // prompt/command too, but never resurrect a detached or expired binding.
+    // prompt/command too, but never infer opt-in from a started marker.
     const seen = new Set()
     async function start(sessionID, auto = true) {
       if (seen.has(sessionID)) return
@@ -972,21 +986,22 @@ export async function setupRite(ctx, pi = false) {
       if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
-    // Only a clean, conditional detach leaves sleeping settings. A started
-    // marker alone is ambiguous: it also survives /rite off.
+    // The persisted sleeping record holds identity settings independently
+    // of live occupancy. Its old attachment ID only fences overlapping loads.
     async function wake(sessionID, continuation = false) {
       const c = bindings.get(sessionID)
       if (!c?.s.sleeping || c.stopped || cancel.signal.aborted) return false
       const s = c.s
       if (continuation) {
-        if (s.root === sessionID) return false
         const session = await liveSession(sessionID)
-        if (!session.parentID || (session.time.busy ?? 0) <= (session.time.idle ?? 0)) return false
+        if ((session.time.busy ?? 0) <= (session.time.idle ?? 0)) return false
       }
       await attach(sessionID, [], { ...s, tuiSeen: recentTabs.get(s.root) ?? s.tuiSeen })
       return true
     }
     if (!pi) await ctx.session.hook("prompt", ({ sessionID }) => serial(async () => {
+      const c = current(sessionID)
+      if (c && !c.s.restartUntil) await c.checkOwnership()
       if (!await wake(sessionID)) await start(sessionID)
     }).catch(report))
     if (!pi) await ctx.command.transform(editor => editor.add({
@@ -1157,12 +1172,15 @@ export async function setupRite(ctx, pi = false) {
       const notice = last?.metadata?.riteNotice
       const regular = event.tools
       if (notice) event.tools = {}
-      // Background results resume the child without a prompt hook. Bind
+      // Background results resume roots and children without a prompt hook. Bind
       // before exposing Rite tools and before the first shell command.
-      if (!pi && !c && last && !notice && await wake(event.sessionID, true))
+      if (c && (c.s.paused || c.s.restartUntil)) return
+      if (c && !await c.checkOwnership()) c = undefined
+      if (!pi && !c && last && !notice && await wake(event.sessionID, true)) {
         c = current(event.sessionID)
+        if (c && !await owns(c.s)) return
+      }
       if (!c) return
-      if (c.s.paused || c.s.restartUntil || !await owns(c.s)) return
       const s = c.s
       // Independent of the outbound message budget. Never offer a public
       // status write to a synthetic conversation or status-report turn.

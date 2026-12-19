@@ -41,11 +41,24 @@ viewing that session, Rite stops picking up messages and releases the name
 once idle. Subagents also go offline 60 seconds after their own turn ends,
 even if the parent tab stays open. Pending Rite work (including questions
 and queued messages) keeps them online while the tab is open. A fresh
-OpenCode prompt or a resumed child turn (including a background shell
+OpenCode prompt or a resumed busy turn (including a background shell
 result) reclaims the name if available; parent heartbeats alone
 cannot wake a completed child. Mentions sent while offline are skipped.
 The server renews the eight-hour lease hourly while the terminal is
-connected. A session never seen by the TUI keeps the headless behavior.
+connected. Headless sessions can still reach the eight-hour limit.
+
+When a lease lapses, Rite checks that the exact attachment still belongs
+to this session and conditionally retires it. It keeps the name, project
+channels and private task settings in OpenCode storage independently of
+the lease. The next prompt, terminal heartbeat or resumed turn can reclaim
+the name. A competing holder keeps it; a later attempt can try again.
+Server startup alone does not wake an expired session.
+
+An explicit `/rite off`, external detach or replacement does not authorize
+recovery. An expired session with a pending question, unresolved delivery
+or active conversation also stays off. If an older plugin already forgot
+the settings, run `/rite on my-agent -c my-channel` once inside that session.
+The plugin cannot distinguish a missing binding from a previous opt-out.
 
 Reopening a sleeping tab tries to reclaim the same name and channels
 without taking over another session. This is a fresh attachment: old
@@ -260,7 +273,7 @@ deadline, load a plugin directory **outside** `.opencode/plugins` via
 Stopping or undoing a normal task keeps the identity online, cancels its pending
 waits and records queued messages as unresolved. Undo also forgets old reply
 links. Delivery waits until the undo preview is committed or cleared.
-Interrupting or undoing an active Rite conversation, archive, move, detach, replacement or expiry
+Interrupting or undoing an active Rite conversation, archive, move, explicit detach or replacement
 ends the binding. On a clean location unload, shutdown or plugin reload,
 sessions release their names and save settings for a fresh attachment when
 the tab reports again or a new prompt arrives. This also covers sessions
@@ -298,7 +311,8 @@ busy delivery, reminders, ordinary CLI replies, an acknowledgment followed
 by a timeout, restart with a pending reminder, a late answer under 40
 other messages, cancellation, replacement, detach, expiry, failure,
 one-shot restart, client timeout during a busy turn, child detach,
-headless isolation and reattachment after reopening.
+headless isolation, reattachment after reopening, and lease recovery on
+prompts, terminal heartbeats and background results.
 Each run gets its own database, directory and Rite store.
 
 For unscripted decisions, run Ollama locally on `127.0.0.1:11434` with

@@ -198,7 +198,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 210) return new Response("Too many steps", { status: 400 })
+  if (++steps > 240) return new Response("Too many steps", { status: 400 })
   if (activityGate && last.role === "tool" && last.content.includes("public status for")) {
     assert(JSON.stringify(messages).includes("When starting substantial work"))
     await activityGate.promise
@@ -651,7 +651,79 @@ async function deterministic() {
   await lifetime(other, b)
   await notifications()
   await terminalReload()
+  await leaseRecovery()
   await publicStatus()
+}
+
+async function leaseRecovery() {
+  const cases = ["prompt", "heartbeat", "continuation", "reload", "off", "detach", "conflict", "waiting"]
+  const ids = new Map<string,string>()
+  const row = (name: string) => rite("bob", "sessions", "list", "--name", name).sessions[0]
+  const old = new Map<string,string>()
+  for (const key of cases) {
+    const sessionID = await create(`lease ${key}`)
+    ids.set(key, sessionID)
+    await command(sessionID, "off")
+    const name = `lease-${key}`
+    await command(sessionID, `on ${name} -c recovery`)
+    old.set(key, row(name).attachment_id)
+  }
+  rite("lease-waiting", "send", "recovery", "@bob Which region?", "-L", "ask")
+  await eventually(async () => (await status(ids.get("waiting")!)).waiting.length === 1)
+  for (const [key, attachment] of old) {
+    const name = `lease-${key}`
+    if (key === "detach") rite(name, "sessions", "detach", "--attachment", attachment)
+    else rite(name, "sessions", "renew", "--attachment", attachment, "--ttl", "1s")
+  }
+  await Bun.sleep(1250)
+  const prompt = async (key: string) => {
+    const sessionID = ids.get(key)!
+    await host.sessions.prompt({ sessionID, text: "Check identity" })
+    await wait(sessionID)
+  }
+  await command(ids.get("off")!, "off")
+  await heartbeat({ sessionID: ids.get("heartbeat")! })
+  const sessionID = ids.get("continuation")!
+  await host.sessions.synthetic({ sessionID, delivery: "queue", resume: true,
+    metadata: { source: "shell", state: "completed" }, text: "Check identity" })
+  await wait(sessionID)
+  await prompt("prompt")
+  for (const key of ["prompt", "heartbeat", "continuation"]) {
+    const name = `lease-${key}`
+    assert.equal(row(name)?.occupancy, "held", key)
+    assert.notEqual(row(name).attachment_id, old.get(key))
+    assert((await status(ids.get(key)!)).channels.includes("recovery"))
+    await command(ids.get(key)!, "off")
+  }
+  // Reproduce headless expiry: let the regular ownership check retire
+  // the attachment before the prompt, then reopen the database.
+  const now = Date.now
+  try {
+    Date.now = () => now() + 31_000
+    await eventually(() => !row("lease-reload") && !row("lease-waiting"))
+  } finally {
+    Date.now = now
+  }
+  await restart()
+  assert(!row("lease-reload"))
+  rite("bob", "send", "recovery", "@lease-reload delivery probe while offline")
+  await prompt("reload")
+  assert.equal(row("lease-reload")?.occupancy, "held")
+  assert.equal((await notices(ids.get("reload")!)).length, 0)
+  await command(ids.get("reload")!, "off")
+  for (const key of ["off", "detach", "waiting"]) {
+    await heartbeat({ sessionID: ids.get(key)! })
+    await prompt(key)
+    assert(!row(`lease-${key}`))
+  }
+  rite("lease-conflict", "sessions", "attach", "--harness", "opencode", "--kind", "stream", "--session", "ses_other")
+  await heartbeat({ sessionID: ids.get("conflict")! })
+  assert.equal(row("lease-conflict").session, "ses_other")
+  rite("lease-conflict", "sessions", "detach", "--session", "ses_other")
+  await prompt("conflict")
+  assert.equal(row("lease-conflict")?.session, ids.get("conflict"))
+  await command(ids.get("conflict")!, "off")
+  log("lease recovery on prompt, heartbeat, resumed root and reload; detach, off and conflicts respected")
 }
 
 async function publicStatus() {

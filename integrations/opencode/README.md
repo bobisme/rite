@@ -199,6 +199,32 @@ set --if-unset` writes only when no live status exists, and `statuses set
 --if-set-at <timestamp>` replaces just that update. Both check under the
 log lock and return `set_at: null` in JSON when skipped.
 
+### Returning to unfinished work
+
+On a normal user prompt, `rite_task({state: "working"})` tells OpenCode
+that independent work remains. The tool checks `rite_task` permission for
+the bound identity. Use `waiting` when progress requires a result, `blocked`
+when the task cannot proceed, and `done` when finished. These states disable
+the automatic follow-up. The tool posts no channel message. While busy,
+the automatic public status can reflect the state; explicit statuses still
+take priority.
+
+For example, a user asks an agent to rewrite a resolver. The agent marks
+the assignment `working`. An FYI arrives while it is editing. If the
+agent finishes its turn with work left and that FYI queued, Rite handles
+the FYI with restricted tools. A successful `note` or ordinary `reply`
+can then trigger **one** separate turn with the original task's normal
+permissions. OpenCode shows “Continuing unfinished work”. The plugin
+omits the intervening notice exchange from that turn's model input.
+
+The follow-up is tied to one user prompt, session, agent, attachment and
+queued notice. It requires the original prompt to still be in context.
+Later messages cannot restart idle work. An interruption, superseding
+prompt, failure, reload, unresolved delivery, or background job that will
+wake the session prevents continuation. The intent stays in memory and
+cannot be replayed after a restart. The existing `rite_ask` answer and
+`rite_handle` decision path works separately.
+
 ### Choosing a tool
 
 - `rite_status({action: "set", message: "Running integration tests"})`
@@ -234,7 +260,7 @@ For an introduction such as `@sam and @kim talk to each other`, Sam can
 use `rite_handle` with `reply` and `Hello @kim, what are you working on?`
 or `rite_ask` with `peer: "kim"`. Either handles the current message once,
 in the same channel and thread. Only one other agent named in that message
-can be addressed. This exchange cannot resume a coding task. Ordinary
+can be addressed. This exchange cannot authorize a coding task. Ordinary
 replies to the sender still need no mention.
 
 All posts use `--no-hooks`, disallow unrelated `@` targets, and check OpenCode's
@@ -312,7 +338,9 @@ by a timeout, restart with a pending reminder, a late answer under 40
 other messages, cancellation, replacement, detach, expiry, failure,
 one-shot restart, client timeout during a busy turn, child detach,
 headless isolation, reattachment after reopening, and lease recovery on
-prompts, terminal heartbeats and background results.
+prompts, terminal heartbeats and background results. It also tests
+restricted notification handling and one-shot task continuation, including
+cancellation, supersession, stale metadata and late messages.
 Each run gets its own database, directory and Rite store.
 
 For unscripted decisions, run Ollama locally on `127.0.0.1:11434` with

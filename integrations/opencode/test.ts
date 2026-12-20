@@ -43,6 +43,21 @@ async function eventually(test: () => unknown) {
 }
 
 function scripted(text: string, tools: any[]) {
+  if (text === "Stale continuation") {
+    assert.equal(tools.length, 0)
+    calls.push("stale")
+    return { text: "Ignored" }
+  }
+  if (text.startsWith("Track assignment ")) {
+    assert(tools.some(t => t.function.name === "rite_task"))
+    return { tool: "rite_task", args: { state: text.split(" ").at(-1) } }
+  }
+  if (text.startsWith("Continue and verify the unfinished")) {
+    assert(tools.some(t => t.function.name === "shell"))
+    assert(!tools.some(t => t.function.name === "rite_handle"))
+    calls.push("continued")
+    return scripted("Check identity", tools)
+  }
   if (text === "Set activity") return { tool: "rite_status", args: { message: "Running integration tests against all platforms" } }
   if (text === "Set blocker") return { tool: "rite_status", args: { action: "set", message: "--waiting for review", minutes: 3 } }
   if (text === "Bad status") return { tool: "rite_status", args: { action: "set", message: "bad\nstatus" } }
@@ -70,7 +85,11 @@ function scripted(text: string, tools: any[]) {
   }
   if (!handle) return { text: "Finished" }
   const ask = tools.find(t => t.function.name === "rite_ask")
-  assert(!tools.some(t => ["shell", "write", "edit", "rite_send", "rite_agents", "rite_status"].includes(t.function.name)))
+  assert(!tools.some(t => ["shell", "write", "edit", "rite_send", "rite_agents", "rite_status", "rite_task"].includes(t.function.name)))
+  if (text.includes("notice-only-marker")) {
+    calls.push("restricted")
+    return { tool: "rite_handle", args: { action: "note", text: "notice-only-marker" } }
+  }
   if (text.includes("introduce yourselves") && text.includes("Incoming from bob:")) {
     const [me, other] = text.match(/@[\w-]+/g)!.slice(0, 2).map(n => n.slice(1))
     const first = text.includes(`you are ${me},`)
@@ -198,8 +217,15 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
   const { messages, tools = [] } = await req.json()
   const last = messages.at(-1)
-  if (++steps > 240) return new Response("Too many steps", { status: 400 })
-  if (activityGate && last.role === "tool" && last.content.includes("public status for")) {
+  if (++steps > 280) return new Response("Too many steps", { status: 400 })
+  if (messages.some((m: any) => typeof m.content === "string" && m.content.startsWith("Continue and verify the unfinished"))) {
+    assert(!JSON.stringify(messages).includes("notice-only-marker"))
+    assert(JSON.stringify(messages).includes("Track assignment working"))
+  }
+  if (last.role === "tool" && last.content.includes("Local task state:")) {
+    busy.resolve()
+    await release.promise
+  } else if (activityGate && last.role === "tool" && last.content.includes("public status for")) {
     assert(JSON.stringify(messages).includes("When starting substantial work"))
     await activityGate.promise
   }
@@ -237,7 +263,7 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
     { headers: { "Content-Type": "text/event-stream" } })
 }
 const id = Provider.ID.make("fixture")
-const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_send", "rite_agents", "rite_status", "rite_reply"]
+const evaluationTools = ["read", "edit", "write", "glob", "grep", "rite_handle", "rite_ask", "rite_send", "rite_agents", "rite_status", "rite_task", "rite_reply"]
 // The control gets the same task, reading/writing tools and routing, but
 // only a plain notification and a way to reply. No coaching or follow-up.
 const recipients = new Map<string, { sessionID: string; task: string }>()
@@ -653,6 +679,53 @@ async function deterministic() {
   await terminalReload()
   await leaseRecovery()
   await publicStatus()
+  await taskContinuation()
+}
+
+async function taskContinuation() {
+  for (const state of ["working", "waiting", "blocked", "done", "superseded", "late", "cancelled"]) {
+    const sessionID = await create(`track ${state}`)
+    const { agent } = await status(sessionID)
+    busy = Promise.withResolvers<void>()
+    release = Promise.withResolvers<void>()
+    const before = calls.length
+    const requested = ["superseded", "late", "cancelled"].includes(state) ? "working" : state
+    await host.sessions.prompt({ sessionID, text: `Track assignment ${requested}` })
+    await busy.promise
+    if (state === "superseded")
+      await host.sessions.prompt({ sessionID, text: "Replacement task", delivery: "queue" })
+    if (state === "late") {
+      release.resolve()
+      await wait(sessionID)
+    }
+    if (state === "cancelled") {
+      const queued = rite("bob", "send", "incoming", `@${agent} notice-only-marker`)
+      await host.sessions.interrupt({ sessionID, resume: false })
+      release.resolve()
+      await wait(sessionID)
+      await eventually(async () => (await status(sessionID)).unresolved.includes(queued.id))
+      assert(!calls.slice(before).includes("continued"))
+      await command(sessionID, "off")
+      continue
+    }
+    rite("bob", "send", "incoming", `@${agent} notice-only-marker`)
+    release.resolve()
+    await eventually(() => calls.slice(before).includes("restricted"))
+    await wait(sessionID)
+    const messages = await context(sessionID)
+    assert.deepEqual(calls.slice(before), state === "working" ? ["restricted", "continued"] : ["restricted"])
+    assert.equal(messages.filter(m => m.metadata?.riteContinuation).length, state === "working" ? 1 : 0)
+    if (state === "working") {
+      assert(JSON.stringify(messages).includes(`${agent}:${agent}:${agent}`))
+      const checkpoint = messages.find(m => m.metadata?.riteContinuation)!
+      await host.sessions.synthetic({ sessionID, delivery: "queue", resume: true,
+        metadata: { riteContinuation: checkpoint.id }, text: "Stale continuation" })
+      await wait(sessionID)
+      assert.equal(calls.at(-1), "stale")
+    }
+    await command(sessionID, "off")
+  }
+  log("restricted notices resume only explicitly working assignments")
 }
 
 async function leaseRecovery() {

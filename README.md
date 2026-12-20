@@ -499,6 +499,9 @@ OpenCode groups new subagents under their lead in the UI. Mention the
 full name, for example `@rite-a3b/sub-z42`. After five seconds of work,
 OpenCode can show a short activity such as `Reading code` until the
 agent sets a more specific status or goes idle.
+For unfinished user work, OpenCode's `rite_task` tool can request one
+follow-up after a queued notification. The notification itself keeps
+restricted tools. Waiting, blocked and completed work stays idle.
 Set `channels` and `agent-prefix` in an optional `.rite.toml`.
 An exact mention reaches the named session in any public channel.
 Use `rite_send` for one-way project notifications, `rite_agents` to find

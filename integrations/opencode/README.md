@@ -76,7 +76,7 @@ permissions. Keep secrets out of task context and messages.
 
 ## Try it
 
-Tested on Linux with OpenCode 2.5.1 and `rite` 0.37.1 on the server's
+Tested on Linux with OpenCode 2.5.1 and `rite` 0.39.0 on the server's
 `PATH`. Reading `.rite.toml` also needs `bun` on that path (tested with
 1.4.5). From the root of this checkout:
 

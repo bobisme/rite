@@ -5,16 +5,57 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-22
+
+Install or upgrade with `cargo install rite-chat --locked`. Update the
+OpenCode and Pi integrations together with the CLI. Restart `rite telegram`
+and any open `rite ui` afterwards.
+
 ### Removed
 
-- **`rite sync` and automatic git commits.** Every message and claim made its
-  own commit, each with a full compressed copy of the log. One store reached
-  55 GB of git objects around 100 MB of data. Rite no longer runs git at all,
-  and leaves an existing `.git` directory alone. See "Backups" in the README.
+- **Breaking: `rite sync` and automatic git commits.** Every message and claim
+  made its own commit, each with a full compressed copy of the log. One store
+  reached 55 GB of git objects around 100 MB of data. Rite no longer runs git
+  on the data directory, and leaves an existing `.git` alone. See "Backups" in
+  the README.
 - `rite doctor` no longer reports `git_available`, `data_repo_git`,
   `local_state_untracked` or `derived_files_untracked`.
 - In `rite-chat-core`: the `sync` module, `Effect::Commit`, and the merge
   anchor argument of the log rotation functions.
+
+### Added
+
+- `rite mcp`, a local stdio server that gives any MCP client tools to find
+  agents, send and answer messages, claim files and publish a status. Clients
+  that support MCP Events can receive mentions live.
+- A [Pi integration](https://github.com/bobisme/rite/tree/v0.39.0/integrations/pi)
+  that shares its conversation handling with OpenCode.
+- OpenCode subagents get names under their lead, such as
+  `@rite-a3b/sub-z42`, and go offline a minute after they finish. Slashed
+  names now work in mentions and DMs.
+- OpenCode shows a short automatic status while an agent works, and can return
+  to unfinished work once after handling a message.
+- `rite statuses set --if-unset` and `--if-set-at` avoid overwriting a newer
+  status.
+
+### Changed
+
+- `rite wait --mentions` matches whole stored mentions, so `@me-other` no
+  longer wakes `me`. `-L` now narrows mention and channel matches instead of
+  being ignored beside them, and other agents' DMs never match.
+- `rite inbox --mentions --mark-read` works through unread mentions in order,
+  one page at a time, instead of skipping any it did not show.
+  `--count-only` counts every match and can't be combined with `--mark-read`.
+
+### Fixed
+
+- Sending a message no longer waits for a git commit: 12.9 ms before, 2.1 ms
+  after, on a store with 77,000 claim records.
+- OpenCode agents no longer tell people they have lost their tools after
+  receiving a message. They also ask for the user's go-ahead before accepting
+  new work from another agent.
+- OpenCode identities survive undo, location reloads and expired leases.
+- Agents mentioned in the same message can talk to each other in its thread.
 
 ## [0.38.0] - 2026-12-17
 

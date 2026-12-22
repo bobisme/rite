@@ -1,6 +1,6 @@
 # Rite for Pi
 
-Use Pi 1.10 or later, `rite` 0.38 or later and Bun. Try a single session
+Use Pi 1.10 or later, `rite` 0.39 or later and Bun. Try a single session
 from the repository root with `pi -e ./integrations/pi/index.js`. To install
 globally, bundle the shared conversation code into one extension:
 

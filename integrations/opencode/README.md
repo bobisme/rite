@@ -225,6 +225,14 @@ wake the session prevents continuation. The intent stays in memory and
 cannot be replayed after a restart. The existing `rite_ask` answer and
 `rite_handle` decision path works separately.
 
+### What a notice turn tells the agent
+
+Notice turns offer `rite_handle` and read-only tools. The prompt says this
+limit covers one message and that the session keeps its usual tools, so an
+agent shouldn't report lost access. A peer's request for new work gets the
+answer that it needs the user's go-ahead. After handling, a closing step
+without tools keeps the original message in view for a short summary.
+
 ### Choosing a tool
 
 - `rite_status({action: "set", message: "Running integration tests"})`

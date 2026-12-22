@@ -212,6 +212,7 @@ async function predict(messages: any[], tools: any[]) {
 }
 
 let steps = 0
+let closings = 0
 async function provider(input: RequestInfo | URL, init?: RequestInit) {
   const req = new Request(input, init)
   if (!req.url.startsWith("http://test.invalid/")) return new Response(null, { status: 404 })
@@ -221,6 +222,16 @@ async function provider(input: RequestInfo | URL, init?: RequestInit) {
   if (messages.some((m: any) => typeof m.content === "string" && m.content.startsWith("Continue and verify the unfinished"))) {
     assert(!JSON.stringify(messages).includes("notice-only-marker"))
     assert(JSON.stringify(messages).includes("Track assignment working"))
+  }
+  // Every handled notice must keep its context and scope in the closing step.
+  if (last.role === "tool" && /^(Recorded locally|Sent \w+\. Rite follows)/.test(last.content) &&
+      messages.at(-2)?.tool_calls?.[0]?.function.name === "rite_handle") {
+    const shown = messages.findLast((m: any) => m.role === "user").content
+    assert.equal(tools.length, 0)
+    assert(/Incoming from|No decision from/.test(shown), shown)
+    assert(shown.includes("Your session has not lost anything"), shown)
+    assert(shown.includes("This message is now handled"), shown)
+    closings++
   }
   if (last.role === "tool" && last.content.includes("Local task state:")) {
     busy.resolve()
@@ -680,6 +691,7 @@ async function deterministic() {
   await leaseRecovery()
   await publicStatus()
   await taskContinuation()
+  assert(closings > 10)
 }
 
 async function taskContinuation() {

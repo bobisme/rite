@@ -10,10 +10,6 @@
 //!   fired on every matching message, staked its claim, failed to spawn, and
 //!   recorded `executed: false` — indistinguishable from a cooldown skip. One
 //!   had done that 228 times.
-//! - The data directory's git store was corrupt for about 2.5 days after an
-//!   unclean shutdown. Every sync commit failed silently. No messages were
-//!   lost, because the JSONL is the source of truth, but nothing recorded the
-//!   history and nothing said so.
 
 mod common;
 
@@ -201,35 +197,4 @@ fn test_valid_claim_pattern_passes() {
     let report = doctor(&project);
     let hooks = check(&report, "hooks_claim_patterns").expect("hooks_claim_patterns check");
     assert_eq!(hooks["status"], "pass", "{hooks}");
-}
-
-/// No git store means sync was never set up, which is not a problem.
-#[test]
-fn test_no_data_repo_is_not_reported() {
-    let project = TestProject::with_name("doctor-no-git");
-    let report = doctor(&project);
-    assert!(
-        check(&report, "data_repo_git").is_none(),
-        "a data dir without a repo must not report on one: {report}"
-    );
-}
-
-/// The 2026-07-06 case: a git store that cannot read its own HEAD.
-#[test]
-fn test_corrupt_data_repo_is_flagged() {
-    let project = TestProject::with_name("doctor-broken-git");
-
-    // A .git directory that git cannot make sense of.
-    let git_dir = project.data_path().join(".git");
-    std::fs::create_dir_all(&git_dir).expect("create .git");
-    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
-
-    let report = doctor(&project);
-    let git = check(&report, "data_repo_git").expect("data_repo_git check");
-    assert_eq!(git["status"], "fail", "{git}");
-    let suggestion = git["suggestion"].as_str().unwrap_or_default();
-    assert!(
-        suggestion.contains("source of truth"),
-        "must say messages are safe: {suggestion}"
-    );
 }

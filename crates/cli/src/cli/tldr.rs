@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn quick_reference_stays_out_of_advanced_workflows() {
-        for advanced in ["hooks", "claims", "sync", "telegram"] {
+        for advanced in ["hooks", "claims", "telegram"] {
             assert!(
                 !QUICK_REFERENCE.to_lowercase().contains(advanced),
                 "quick reference should not include advanced topic: {advanced}"

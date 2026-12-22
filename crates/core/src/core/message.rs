@@ -308,7 +308,7 @@ impl Attachment {
     ///
     /// Returns `true` for inline content and URLs (always available).
     /// For file attachments, checks if the file exists on disk.
-    /// This is useful after git sync, where attachments may be missing.
+    /// This is useful when the data directory was copied without its attachments.
     pub fn is_available(&self) -> bool {
         match &self.content {
             AttachmentContent::File { path } => std::path::Path::new(path).exists(),

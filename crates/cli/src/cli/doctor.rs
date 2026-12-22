@@ -19,7 +19,6 @@ use crate::core::names::is_valid_name;
 use crate::core::status::AgentStatusEntry;
 use crate::env::Env;
 use crate::storage::jsonl::{DamagedField, ScanIssues, scan_issues};
-use crate::sync::git;
 
 /// How many skipped-line details to show before truncating.
 const MAX_SKIPPED_DETAILS: usize = 5;
@@ -173,9 +172,6 @@ pub fn run(env: &Env, format: OutputFormat) -> Result<()> {
     // Check 7: Data directory permissions (security)
     check_permissions(env, &mut report);
 
-    // Check 8: Git availability (for sync features)
-    check_git_available(&mut report);
-
     // Check 9: JSONL records this build cannot read (mixed-version sync)
     check_record_readability(env, &mut report);
 
@@ -187,11 +183,6 @@ pub fn run(env: &Env, format: OutputFormat) -> Result<()> {
 
     // Check 10b: hooks whose stored claim pattern does not parse
     check_hooks_claim_patterns(env, &mut report);
-
-    // Check 11: the data directory's git store still works
-    check_data_repo_git(env, &mut report);
-    check_local_state_untracked(env, &mut report);
-    check_derived_files_untracked(env, &mut report);
 
     // Build advice based on failed/warned checks
     for check in &report.checks {
@@ -474,8 +465,7 @@ fn is_writable(path: &Path) -> bool {
 /// The counts are recomputed from disk on every run rather than persisted:
 /// whether a value is readable is a property of *this binary's* schema, not of
 /// the file, so a stored count would go stale the moment either side is
-/// upgraded, and writing to the data directory during a read-only health check
-/// would churn git sync.
+/// upgraded, and a health check should not write to the data directory.
 fn check_record_readability(env: &Env, report: &mut DoctorReport) {
     let mut issues = ScanIssues::default();
     let mut files_scanned = 0usize;
@@ -694,26 +684,6 @@ fn detail_of(details: impl Iterator<Item = String>, total: usize) -> String {
     text
 }
 
-fn check_git_available(report: &mut DoctorReport) {
-    if git::check_git_available() {
-        report.add(Check {
-            name: "git_available".to_string(),
-            status: CheckStatus::Pass,
-            message: "Git is installed and available".to_string(),
-            suggestion: None,
-        });
-    } else {
-        report.add(Check {
-            name: "git_available".to_string(),
-            status: CheckStatus::Warn,
-            message: "Git is not installed or not in PATH".to_string(),
-            suggestion: Some(
-                "Install git to use sync features (rite sync init/push/pull)".to_string(),
-            ),
-        });
-    }
-}
-
 /// Whether `program` can actually be executed.
 ///
 /// A path with a separator is taken as written; a bare name is looked up on
@@ -857,136 +827,6 @@ fn check_hooks_claim_patterns(env: &Env, report: &mut DoctorReport) {
                 .to_string(),
         ),
     });
-}
-
-/// Flag a data directory whose git store is broken.
-///
-/// Sync commits into this repository on every write. When the store is
-/// corrupt every commit fails silently, so the JSONL stays correct — it is
-/// the source of truth — while the history stops being recorded. That went
-/// unnoticed for about 2.5 days after an unclean shutdown on 2026-07-06,
-/// with doctor reporting a healthy environment throughout, because nothing
-/// asked git whether it could still read its own HEAD.
-fn check_data_repo_git(env: &Env, report: &mut DoctorReport) {
-    let dir = env.paths.data_dir();
-    if !dir.join(".git").exists() {
-        // Sync is opt-in. Not having a repo is not a problem.
-        return;
-    }
-
-    let output = std::process::Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            report.add(Check {
-                name: "data_repo_git".to_string(),
-                status: CheckStatus::Pass,
-                message: "Data directory git store is readable".to_string(),
-                suggestion: None,
-            });
-        }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            report.add(Check {
-                name: "data_repo_git".to_string(),
-                status: CheckStatus::Fail,
-                message: format!("Data directory git store is broken: {err}"),
-                suggestion: Some(format!(
-                    "Messages are safe — the JSONL files are the source of truth — but sync \
-                     commits are failing silently. Inspect with `git -C {} status`.",
-                    dir.display()
-                )),
-            });
-        }
-        Err(e) => {
-            report.add(Check {
-                name: "data_repo_git".to_string(),
-                status: CheckStatus::Warn,
-                message: format!("Could not run git in the data directory: {e}"),
-                suggestion: None,
-            });
-        }
-    }
-}
-
-/// `local/**` must never be tracked: it holds session records and the
-/// adapter table, which are executed on this host and mean nothing on
-/// another. Tracked copies are either leftovers or imports, and delivery
-/// refuses to run while they exist.
-fn check_local_state_untracked(env: &Env, report: &mut DoctorReport) {
-    let dir = env.paths.data_dir();
-    if !dir.join(".git").exists() {
-        return;
-    }
-    let tracked = crate::sync::git::tracked_local_paths(dir, "HEAD");
-    if tracked.is_empty() {
-        report.add(Check {
-            name: "local_state_untracked".to_string(),
-            status: CheckStatus::Pass,
-            message: "Host-local state (local/) is not tracked by sync".to_string(),
-            suggestion: None,
-        });
-    } else {
-        report.add(Check {
-            name: "local_state_untracked".to_string(),
-            status: CheckStatus::Fail,
-            message: format!(
-                "Host-local state is tracked by sync: {}. Push-at-send delivery is refused while this holds.",
-                tracked.join(", ")
-            ),
-            suggestion: Some(
-                "Run `rite sync commit` to untrack it (a later `rite sync pull` quarantines anything a remote brings in).".to_string(),
-            ),
-        });
-    }
-}
-
-/// Flag a derived artifact (the SQLite search index, or a `*.db`-named
-/// sibling from an older index format) that is tracked by sync's git repo.
-///
-/// It is always rebuildable from the JSONL logs — `rite index rebuild`, or
-/// `sync pull`'s own auto-rebuild — so committing it buys nothing and costs
-/// two things: its WAL/SHM siblings churn on every write, bloating history,
-/// and two hosts that each rebuild it independently commit conflicting
-/// binary blobs git cannot merge. `sync init`'s `.gitignore`, and `sync
-/// commit`'s repair of an older one, keep a repo from tracking it going
-/// forward; this check is for a repo that already does, from before either
-/// rule existed. It never untracks anything itself — the user's own
-/// `~/.local/share/rite` tracks `index.sqlite`, `index.db` and `botbus.db`
-/// today (bn-q131), and `git rm --cached` on someone's live history is not
-/// something to run without asking first. Kept in its own function so it
-/// merges cleanly alongside a sibling change adding `doctor --repair`.
-fn check_derived_files_untracked(env: &Env, report: &mut DoctorReport) {
-    let dir = env.paths.data_dir();
-    if !dir.join(".git").exists() {
-        return;
-    }
-    let tracked = crate::sync::git::tracked_derived_paths(dir);
-    if tracked.is_empty() {
-        report.add(Check {
-            name: "derived_files_untracked".to_string(),
-            status: CheckStatus::Pass,
-            message: "No derived artifacts (index.sqlite, *.db) are tracked by sync".to_string(),
-            suggestion: None,
-        });
-    } else {
-        report.add(Check {
-            name: "derived_files_untracked".to_string(),
-            status: CheckStatus::Warn,
-            message: format!(
-                "Derived artifact(s) tracked by sync, shipping a rebuildable binary between hosts: {}",
-                tracked.join(", ")
-            ),
-            suggestion: Some(format!(
-                "Untrack it (kept on disk, only removed from git): cd {} && git rm --cached -- {}. \
-                 Then `rite sync commit` to add the ignore rule and commit the removal.",
-                dir.display(),
-                tracked.join(" ")
-            )),
-        });
-    }
 }
 
 fn print_report(report: &DoctorReport) {

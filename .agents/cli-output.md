@@ -95,7 +95,7 @@ Understanding what fields represent helps agents make decisions:
 | `reply_to` | Message this one answers (ULID) | Absent means top-level. Use `rite history --thread <id>` to read the conversation |
 | `thread.root` | Topmost message of a thread | Present only for `--thread` reads |
 | `thread.complete` | Whether the whole chain is here | `false` means a parent is missing or deleted — treat the result as a fragment |
-| `thread.missing_parent` | Anchor that is not in the channel | Try `rite sync pull`, then read again |
+| `thread.missing_parent` | Anchor that is not in the channel | It was deleted, or lives in another data directory |
 | `thread.depths` | Reply depth per message, same order as `messages` | Indent by this to render the shape |
 | `damaged_field_count` | (`doctor`) Field values this build could not read | If > 0, some data was dropped from records that were otherwise kept |
 | `damaged_fields` | (`doctor`) File, line, field, and value for each drop | A dropped `reply_to` means a reply now reads as top-level |

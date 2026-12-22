@@ -1047,23 +1047,17 @@ fn compact_firings(env: &Env) -> Result<Option<FiringsCompactOutput>> {
     if !path.exists() {
         return Ok(None);
     }
-    let dir = env.paths.data_dir().to_path_buf();
-    let rotated = hooks_log::rotate_firings(&path, hooks_log::Wait::Block, || {
-        hooks_log::firings_sync_anchor(&dir)
-    })?;
+    let rotated = hooks_log::rotate_firings(&path, hooks_log::Wait::Block)?;
     Ok(Some(match rotated {
-        Rotated::Done(r) => {
-            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
-            FiringsCompactOutput {
-                rotated: true,
-                reason: None,
-                segment: Some(r.segment.display().to_string()),
-                records_before: Some(r.plan.records_before),
-                records_after: Some(r.plan.records_after),
-                bytes_before: Some(r.bytes_before),
-                bytes_after: Some(r.bytes_after),
-            }
-        }
+        Rotated::Done(r) => FiringsCompactOutput {
+            rotated: true,
+            reason: None,
+            segment: Some(r.segment.display().to_string()),
+            records_before: Some(r.plan.records_before),
+            records_after: Some(r.plan.records_after),
+            bytes_before: Some(r.bytes_before),
+            bytes_after: Some(r.bytes_after),
+        },
         other => FiringsCompactOutput {
             rotated: false,
             reason: Some(match other {
@@ -1085,26 +1079,20 @@ fn compact_firings(env: &Env) -> Result<Option<FiringsCompactOutput>> {
 /// outcome under `firings`.
 pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
     use crate::storage::segments::Rotated;
-    let dir = env.paths.data_dir().to_path_buf();
-    let rotated = hooks_log::rotate(&env.paths.hooks_path(), hooks_log::Wait::Block, || {
-        hooks_log::sync_anchor(&dir)
-    })?;
+    let rotated = hooks_log::rotate(&env.paths.hooks_path(), hooks_log::Wait::Block)?;
     let firings = compact_firings(env)?;
     let mut output = match &rotated {
-        Rotated::Done(r) => {
-            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
-            CompactOutput {
-                rotated: true,
-                reason: None,
-                segment: Some(r.segment.display().to_string()),
-                records_before: Some(r.plan.records_before),
-                records_after: Some(r.plan.records_after),
-                bytes_before: Some(r.bytes_before),
-                bytes_after: Some(r.bytes_after),
-                removed_hooks: Some(r.plan.removed_hooks),
-                firings: None,
-            }
-        }
+        Rotated::Done(r) => CompactOutput {
+            rotated: true,
+            reason: None,
+            segment: Some(r.segment.display().to_string()),
+            records_before: Some(r.plan.records_before),
+            records_after: Some(r.plan.records_after),
+            bytes_before: Some(r.bytes_before),
+            bytes_after: Some(r.bytes_after),
+            removed_hooks: Some(r.plan.removed_hooks),
+            firings: None,
+        },
         Rotated::Busy | Rotated::Skipped(_) => CompactOutput {
             rotated: false,
             reason: Some(match &rotated {

@@ -62,7 +62,7 @@ tui,telegram,otel`. The standard install enables all three.
 
 | Package | Responsibility |
 | --- | --- |
-| `rite-chat-core` | Log types, storage, search, sync, claims, sessions, hooks and posting |
+| `rite-chat-core` | Log types, storage, search, claims, sessions, hooks and posting |
 | `rite-chat-tui` | Terminal interface (`rite ui`) |
 | `rite-chat-telegram` | Telegram client, configuration and bridge |
 | `rite-chat-cli` | Argument parsing, dispatch and output formatting |
@@ -197,7 +197,7 @@ No `--reply-to` means top-level, which is the default and what every message
 written before threading is. Replies are ordinary messages: they still appear
 in `rite history`, `rite inbox`, and `rite search` exactly as before.
 
-An anchor pointing at a message that has not synced here yet is accepted with a
+An anchor pointing at a message this store does not have is accepted with a
 warning. Reading such a thread returns the visible fragment and says so
 (`complete: false`, plus the id of the parent it is missing) rather than
 presenting a dangling reply as the start of a conversation.
@@ -322,8 +322,7 @@ Rules:
   race between `rite send` and `rite wait`.
 - An id this store has never seen exits `2` immediately instead of blocking.
   A mistyped id that merely timed out is how a requester concludes it was
-  ignored. Use `--allow-missing-parent` when the parent is still syncing in
-  from another machine.
+  ignored. Use `--allow-missing-parent` when the parent may still arrive.
 
 ### Hooks
 
@@ -569,6 +568,25 @@ Set `RITE_DATA_DIR` to override it:
 - `claims.jsonl` - File claims with absolute paths
 - `state.json` - Per-agent read cursors
 - `index.sqlite` - Full-text search index
+
+### Backups
+
+Rite keeps no history beyond its logs, so back up the data directory with
+whatever you already use: restic, Borg, a filesystem snapshot, or a scheduled
+`git commit`. Skip `index.sqlite*`, `*.tmp`, `*.lock` and `local/`. The first
+three are rebuilt or temporary, and `local/` describes sessions on this
+machine.
+
+- **Include DMs in your threat model.** The logs hold every message in plain
+  text.
+- **Don't live-sync one directory between machines.** Rite's locks work on one
+  machine only, so a file syncer or a `git merge` can drop messages and claims.
+- **Restore only copies you trust.** `hooks.jsonl` contains commands that Rite
+  runs.
+
+Rite 0.38 and earlier committed every write to git after `rite sync init`.
+Later versions never touch that repository. You can keep using it yourself or
+delete the `.git` directory.
 
 ## Adding to Your Project
 

@@ -61,7 +61,7 @@
 //! Followers (`read_records_continuing`) verify the prefix they consumed and
 //! restart on a rewrite. Plain byte cursors (the search index's sync offset,
 //! read cursors) past a removed line are off by its length afterwards, just
-//! as after a `sync pull` merge. `rite index rebuild` resets the index.
+//! as after any other rewrite. `rite index rebuild` resets the index.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};

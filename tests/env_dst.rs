@@ -591,7 +591,7 @@ fn waits_for_the_fence(world: &World, what: &str, op: impl FnOnce() + Send) {
     });
 }
 
-/// A sync pull or channel rename in the Env's data directory (an exclusive
+/// A rotation or channel rename in the Env's data directory (an exclusive
 /// fence holder) holds off a post and a stake made through that Env.
 #[cfg(target_os = "linux")]
 #[test]

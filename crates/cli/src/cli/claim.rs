@@ -15,7 +15,6 @@ use crate::core::message::{Message, MessageMeta};
 use crate::core::presence::{self, Presence};
 use crate::env::Env;
 use crate::storage::jsonl::{append_record, read_records_reporting};
-use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
 /// Whether a typed path is absolute: rooted at `/`, or (on Windows) a drive
 /// or UNC path.
@@ -472,7 +471,6 @@ pub fn claim(env: &Env, options: ClaimOptions) -> Result<()> {
     );
 
     append_record(&env.paths.channel_path("claims"), &claim_msg)?;
-    auto_commit_after_claim(env.paths.data_dir(), &display_patterns);
 
     // Output (use absolute patterns for clarity)
     let output = StakeOutput {
@@ -898,9 +896,6 @@ pub fn release(
         append_record(&env.paths.channel_path("claims"), &msg)?;
     }
 
-    if output.count > 0 {
-        auto_commit_after_release(env.paths.data_dir(), "claims");
-    }
     output::emit(&output, format)
 }
 
@@ -1601,27 +1596,18 @@ struct CompactOutput {
 /// `rite claims compact`: rotate the claims log now (see `core::claims`,
 /// "Rotation"), waiting for the data directory if it is busy.
 pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
-    let dir = env.paths.data_dir().to_path_buf();
-    let rotated = claimset::rotate(
-        &env.paths.claims_path(),
-        claimset::Wait::Block,
-        env.now(),
-        || claimset::sync_anchor(&dir),
-    )?;
+    let rotated = claimset::rotate(&env.paths.claims_path(), claimset::Wait::Block, env.now())?;
     let output = match &rotated {
-        claimset::Rotated::Done(r) => {
-            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
-            CompactOutput {
-                rotated: true,
-                reason: None,
-                segment: Some(r.segment.display().to_string()),
-                records_before: Some(r.records_before),
-                records_after: Some(r.records_after),
-                bytes_before: Some(r.bytes_before),
-                bytes_after: Some(r.bytes_after),
-                pruned_claims: Some(r.pruned_claims),
-            }
-        }
+        claimset::Rotated::Done(r) => CompactOutput {
+            rotated: true,
+            reason: None,
+            segment: Some(r.segment.display().to_string()),
+            records_before: Some(r.records_before),
+            records_after: Some(r.records_after),
+            bytes_before: Some(r.bytes_before),
+            bytes_after: Some(r.bytes_after),
+            pruned_claims: Some(r.pruned_claims),
+        },
         claimset::Rotated::Busy | claimset::Rotated::Skipped(_) => CompactOutput {
             rotated: false,
             reason: Some(match &rotated {

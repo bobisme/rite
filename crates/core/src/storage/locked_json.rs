@@ -17,7 +17,7 @@
 //! [`LockedJson::update`] take it exclusive, and `update` holds it across
 //! the entire read-modify-write. For a file inside the data directory,
 //! every operation first holds the data-directory fence shared
-//! ([`crate::storage::fence`]), so `sync pull` cannot merge a new version in
+//! ([`crate::storage::fence`]), so nothing in rite can swap a new version in
 //! under a read-modify-write in flight.
 //!
 //! For compatibility with an older binary that still locks the data file
@@ -299,9 +299,8 @@ where
 }
 
 /// Build a unique temp file path next to `path`: `<path>.<pid>.<nanos>.<seq>.tmp`.
-/// The `.tmp` suffix is load-bearing: the synced data dir's `.gitignore`
-/// ignores `*.tmp`, and `rite sync` stages with `git add -A`, so a temp file
-/// left behind by a crash must never be committed and pushed.
+/// The `.tmp` suffix lets a backup skip a file a crash left behind with one
+/// `*.tmp` rule.
 /// Unique across processes (pid), across time (nanos), and across calls
 /// within the same process/nanosecond (an atomic sequence number) — so two
 /// writers that crash mid-write, even under version skew, never collide on
@@ -600,8 +599,8 @@ mod tests {
         assert_eq!(lj.load().unwrap().counter, (THREADS * PER_THREAD) as u64);
     }
 
-    /// A temp file stranded by a crash must match the synced data dir's
-    /// `*.tmp` ignore rule, or `rite sync`'s `git add -A` would push it.
+    /// A temp file stranded by a crash must match the documented `*.tmp`
+    /// backup exclusion.
     #[test]
     fn temp_files_end_in_the_ignored_tmp_extension() {
         let tmp = unique_tmp_path(Path::new("/data/state.json"));

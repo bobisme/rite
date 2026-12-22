@@ -3,18 +3,18 @@
 //! # Why
 //!
 //! Per-file flocks make concurrent appends safe against each other, but not
-//! against something that *replaces* a file. `git merge` (in `rite sync
-//! pull`) and `rite channels rename`/`delete` swap or unlink whole files. A
+//! against something that *replaces* a file. `rite channels
+//! rename`/`delete` and segment rotation swap or unlink whole files. A
 //! `rite send` that opened `channels/general.jsonl` a moment earlier holds
 //! an fd, and a flock, on the old inode; its append lands in an orphaned
-//! file and the message is lost. A reader that opens mid-merge sees a
-//! half-written replacement.
+//! file and the message is lost. A reader that opens mid-swap can miss
+//! the file altogether.
 //!
 //! The fence is one extra lock over the whole directory. Every storage
 //! operation on a file inside the data dir holds it SHARED, so ordinary
 //! writers never contend with each other on it. The few operations that
-//! replace files hold it EXCLUSIVE: sync pull around `git merge`, channel
-//! rename and delete, and (bn-2ozh) segment rotation. An exclusive holder
+//! replace files hold it EXCLUSIVE: channel rename and delete, segment
+//! rotation (bn-2ozh) and `doctor --repair`. An exclusive holder
 //! therefore runs only when no fd opened by a storage primitive is live, and
 //! nothing opens one until it is done.
 //!
@@ -27,14 +27,14 @@
 //! - Nothing can forget it. Every open of a data file goes through a
 //!   primitive, and the primitive takes the fence before it opens the file.
 //! - The hazard is exactly the lifetime of an fd, and a primitive owns that
-//!   lifetime. A command-wide hold adds nothing for correctness: a pull that
+//!   lifetime. A command-wide hold adds nothing for correctness: a rename that
 //!   lands between two primitives of one command looks the same as a
 //!   concurrent writer on this host, which the primitives already handle.
 //! - A command-wide hold would be wrong for liveness. `rite send` waits for
 //!   a `release_on_exit` hook command to exit, which can take minutes, and
 //!   the long-lived modes (`telegram`, `ui`, `channel`, `watch`, `wait`,
 //!   `mentions follow`, `history --follow`) run indefinitely. Holding the
-//!   fence across any of those would starve `sync pull`. Taking it per
+//!   fence across any of those would starve a rename. Taking it per
 //!   operation, these modes hold it only while a read or write is in flight.
 //!
 //! Which fence: the one of the data directory the path is in, found from the
@@ -43,9 +43,8 @@
 //! [`crate::env::Env`] over another directory is fenced there, like the
 //! process's own data directory is.
 //!
-//! The few writes that do not go through a primitive take it explicitly:
-//! git auto-commit and `sync commit` ([`crate::sync::git`]), and the
-//! `--id` send fence in `cli::send`.
+//! The one write that does not go through a primitive, the `--id` send fence
+//! in `cli::send`, takes it explicitly.
 //!
 //! # Lock order
 //!
@@ -79,16 +78,17 @@
 //! does this for every open), so a child never inherits the parent's hold;
 //! it takes its own. On Linux, `flock` does not queue a new shared request
 //! behind a waiting exclusive one: shared + shared is granted even while
-//! `sync pull` waits. So a parent holding shared that waits on a child
+//! an exclusive request waits. So a parent holding shared that waits on a child
 //! taking shared cannot deadlock against a pending exclusive request.
 //! `pending_exclusive_does_not_block_new_shared` below pins that down. The
 //! cost is that a steady stream of shared holders can delay an exclusive
 //! one; per-operation holds keep every gap short.
 //!
-//! # Sync
+//! # Other tools
 //!
-//! The fence file is named `.rite.lock` so that the `*.lock` rule in the
-//! `.gitignore` written by `rite sync init` keeps it out of the repo.
+//! Only rite takes the fence. A tool that swaps files in the data directory
+//! while rite runs (`git merge`, a file syncer) is not held off by it, and
+//! can lose an append made at the same moment.
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
@@ -181,8 +181,8 @@ pub fn shared_in(data_dir: &Path) -> Result<FenceGuard> {
 
 /// Hold the current data directory's fence exclusive: no storage primitive
 /// in any process has a data file open until the guard drops. For
-/// operations that replace or remove files (sync pull, channel rename and
-/// delete, segment rotation).
+/// operations that replace or remove files (channel rename and delete,
+/// segment rotation).
 ///
 /// Errors if this thread already holds the fence shared.
 pub fn exclusive() -> Result<FenceGuard> {
@@ -451,7 +451,7 @@ mod tests {
     /// with a shared holder and an exclusive request already waiting, a new
     /// shared request is still granted (Linux `flock` does not queue readers
     /// behind a waiting writer). A parent that holds shared and waits on a
-    /// child that takes shared cannot deadlock against `sync pull`.
+    /// child that takes shared cannot deadlock against a rename.
     #[cfg(target_os = "linux")]
     #[test]
     fn pending_exclusive_does_not_block_new_shared() {

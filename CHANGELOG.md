@@ -5,6 +5,17 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Removed
+
+- **`rite sync` and automatic git commits.** Every message and claim made its
+  own commit, each with a full compressed copy of the log. One store reached
+  55 GB of git objects around 100 MB of data. Rite no longer runs git at all,
+  and leaves an existing `.git` directory alone. See "Backups" in the README.
+- `rite doctor` no longer reports `git_available`, `data_repo_git`,
+  `local_state_untracked` or `derived_files_untracked`.
+- In `rite-chat-core`: the `sync` module, `Effect::Commit`, and the merge
+  anchor argument of the log rotation functions.
+
 ## [0.38.0] - 2026-12-17
 
 Install or upgrade with `cargo install rite-chat --locked`. The executable

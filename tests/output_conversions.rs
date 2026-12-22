@@ -1,6 +1,6 @@
 //! Structured `--format json` output for the commands converted by bn-3nmg
 //! (leftovers from bn-bgb0): `channels close/reopen/delete/rename`, `index
-//! rebuild/status`, `sync init/push/pull/commit`, `init`, `agents-md
+//! rebuild/status`, `init`, `agents-md
 //! init/show`, `messages delete`, `watch`, `generate-name`, `tldr`. Also
 //! pins `FORMAT=toon` in the format cascade (bn-3nmg item 3).
 //!
@@ -220,75 +220,6 @@ fn index_rebuild_and_status_are_structured() {
     let text = alice.run(&["index", "status", "--format", "text"]);
     text.assert_success();
     assert!(text.stdout_contains("up to date"));
-}
-
-// --- sync init / push / pull / commit --------------------------------------
-
-fn git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("git")
-}
-
-#[test]
-fn sync_init_push_pull_commit_are_structured() {
-    let bare = tempfile::TempDir::with_prefix("rite-bare-out-").expect("bare dir");
-    assert!(
-        git(bare.path(), &["init", "--bare", "--initial-branch=main"])
-            .status
-            .success()
-    );
-
-    let mut project = TestProject::with_name("sync-json-out");
-    let alice = project.agent("alice");
-    alice.send("general", "hello").assert_success();
-    let remote = bare.path().display().to_string();
-
-    let init = alice.run(&["sync", "init", "--remote", &remote, "--format", "json"]);
-    init.assert_success();
-    let json: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
-    assert_eq!(json["ok"], true);
-    assert_eq!(json["remote"], remote);
-    assert!(json["dir"].is_string());
-
-    // git config commit.gpgsign false, so `sync commit` does not hang on a
-    // signing prompt in this environment.
-    Command::new("git")
-        .current_dir(project.data_path())
-        .args(["config", "commit.gpgsign", "false"])
-        .status()
-        .unwrap();
-
-    let commit_nothing = alice.run(&["sync", "commit", "--format", "json"]);
-    commit_nothing.assert_success();
-    let json: serde_json::Value = serde_json::from_slice(&commit_nothing.stdout).unwrap();
-    assert_eq!(json["ok"], true);
-    assert_eq!(json["committed"], false);
-
-    // `send` auto-commits on its own, so an ordinary message leaves nothing
-    // for a manual `sync commit` to pick up; write a file directly instead.
-    std::fs::write(project.data_path().join("scratch.txt"), "x").unwrap();
-    let commit = alice.run(&["sync", "commit", "-m", "manual", "--format", "json"]);
-    commit.assert_success();
-    let json: serde_json::Value = serde_json::from_slice(&commit.stdout).unwrap();
-    assert_eq!(
-        json,
-        serde_json::json!({"ok": true, "committed": true, "message": "manual"})
-    );
-
-    let push = alice.run(&["sync", "push", "--format", "json"]);
-    push.assert_success();
-    let json: serde_json::Value = serde_json::from_slice(&push.stdout).unwrap();
-    assert_eq!(json, serde_json::json!({"ok": true}));
-
-    let pull = alice.run(&["sync", "pull", "--format", "json"]);
-    pull.assert_success();
-    let json: serde_json::Value = serde_json::from_slice(&pull.stdout).unwrap();
-    // Nothing new on the remote beyond what alice already pushed, so no
-    // index rebuild is attempted.
-    assert_eq!(json, serde_json::json!({"ok": true, "changed": false}));
 }
 
 // --- init -------------------------------------------------------------
@@ -605,11 +536,9 @@ fn format_env_var_toon_selects_text_like_format_toon_does() {
 fn doctor_unhealthy_under_json_is_still_one_json_document() {
     let mut project = TestProject::with_name("doctor-one-doc");
     let alice = project.agent("alice");
-    // A `.git` this build cannot make sense of: `data_repo_git` fails,
-    // which is a `CheckStatus::Fail`, so the report is unhealthy.
-    let git_dir = project.data_path().join(".git");
-    std::fs::create_dir_all(&git_dir).unwrap();
-    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    // A claims log that cannot be opened is a `CheckStatus::Fail`, so the
+    // report is unhealthy.
+    std::fs::create_dir(project.data_path().join("claims.jsonl")).unwrap();
 
     let out = alice.run(&["doctor", "--format", "json"]);
     assert_eq!(out.status.code(), Some(1), "{}", out.stdout_str());

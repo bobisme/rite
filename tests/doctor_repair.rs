@@ -226,51 +226,6 @@ fn repair_can_be_limited_to_one_log() {
     );
 }
 
-/// In a synced store the rewrite is committed like any other write, so peers
-/// pull the removal; the quarantine itself stays on this host.
-#[test]
-fn in_a_synced_store_the_rewrite_is_committed_and_the_quarantine_is_not() {
-    let mut project = TestProject::with_name("repair-synced");
-    let alice = project.agent("alice");
-    alice.run(&["sync", "init"]).assert_success();
-    let data = project.data_path().to_path_buf();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(&data)
-            .args(args)
-            .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-        )
-    };
-    git(&["config", "commit.gpgsign", "false"]);
-    let (_alice_line, _fragment, _bob_line) = crash_shaped_claims_log(&mut project);
-    git(&["add", "claims.jsonl"]);
-    git(&["commit", "-m", "damaged"]);
-
-    project
-        .run_rite(&["doctor", "--repair", "--yes"])
-        .assert_success();
-
-    let (_, status) = git(&["status", "--porcelain", "--", "claims.jsonl"]);
-    assert_eq!(status, "", "the rewritten log was not committed");
-    let (_, log) = git(&["log", "-1", "--format=%s"]);
-    assert!(log.contains("rite doctor --repair"), "{log}");
-    let (ignored, _) = git(&[
-        "check-ignore",
-        "-q",
-        "local/quarantine/claims.jsonl.quarantine.jsonl",
-    ]);
-    assert!(ignored, "the quarantine must not sync");
-
-    // `sync commit` stages everything; the quarantine must still stay out.
-    alice.run(&["sync", "commit"]).assert_success();
-    let (_, tracked) = git(&["ls-files", "local"]);
-    assert_eq!(tracked, "");
-}
-
 /// The rewrite runs under the data-directory fence held exclusive, so it
 /// waits for every shared holder (any storage primitive in any process) and
 /// replaces the log only once none has it open.

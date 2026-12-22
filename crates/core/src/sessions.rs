@@ -32,13 +32,8 @@
 //!   with `attach --attachment`. The reservation already holds the claim,
 //!   so there is no gap.
 //! - **Occupancy is advisory, like every rite claim.** The locks above are
-//!   file locks on the current `claims.jsonl`. `rite sync pull` merges with
-//!   git, which can replace that file under a held lock, so a commit fenced
-//!   here can validate a snapshot that a concurrent pull has just superseded.
-//!   This is the same property every claim and hook lease in rite has, and
-//!   the owner accepted it for phase one rather than serialise sync with
-//!   storage writes. Do not run `sync pull` while attaching if that window
-//!   matters to you.
+//!   file locks on the current `claims.jsonl`. A tool outside rite that
+//!   replaces that file takes no part in them.
 //! - **Leftovers are reconciled, not trusted.** A crash can still leave an
 //!   `attaching` record without a commit, or a claim whose owner is no longer
 //!   reserved. Every session command for an agent first retires reservations
@@ -63,7 +58,6 @@ use crate::mentions::MentionFilter;
 use crate::storage::jsonl::{
     ScanIssues, append_if_reporting, read_records_reporting, with_exclusive_read,
 };
-use crate::sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release};
 
 /// The folded session log plus whatever this build could not read in it.
 pub fn load_state_reporting(env: &Env) -> Result<(Vec<SessionRecord>, ScanIssues)> {
@@ -210,9 +204,6 @@ fn release_owned(env: &Env, claim_id: Ulid, attachment: Ulid) -> Result<bool> {
             .get(claim_id)
             .is_some_and(|c| c.active && owned_by(c, attachment))
     })?;
-    if released {
-        auto_commit_after_release(env.paths.data_dir(), &claim_id.to_string());
-    }
     Ok(released)
 }
 
@@ -253,9 +244,6 @@ fn hand_back(env: &Env, claim_id: Ulid, from: Ulid, to: Ulid, pattern: &str) -> 
                 attached(to) && !attached(from)
             })
     })?;
-    if written {
-        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
-    }
     Ok(written)
 }
 
@@ -329,7 +317,6 @@ fn occupy(
         latest.holder_of(pattern, env.now()).is_some_and(entitled)
             && still_reserved(env, attachment)
     })? {
-        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Extended(extended));
     }
 
@@ -345,7 +332,6 @@ fn occupy(
     if append_claim_if(env, &created, |latest| {
         latest.holder_of(pattern, env.now()).is_none() && still_reserved(env, attachment)
     })? {
-        auto_commit_after_claim(env.paths.data_dir(), &[pattern.to_string()]);
         return Ok(Occupancy::Staked(created));
     }
 
@@ -734,7 +720,7 @@ pub fn reserve(
     // Success is reported only for a reservation that is still pending and
     // still holds its claim, checked together under the claims lock: the
     // pending record was appended before the claim was staked, so a window
-    // that lapsed meanwhile (lock contention, a slow auto-commit, a
+    // that lapsed meanwhile (lock contention, a
     // concurrent detach or reconcile) can already have retired it, and a
     // launcher that then starts its harness would run without exclusion.
     if !reservation_is_live(env, claim.id, attachment, &pattern)? {
@@ -1210,10 +1196,7 @@ pub fn renew(env: &Env, id: Ulid, ttl_secs: u64) -> Result<(SessionRecord, FileC
 // session record names an adapter; the command behind that name comes from
 // this host's `local/adapters.json` or the built-in table (`codex`). That
 // file has the same trust as `hooks.jsonl`: whoever can write the data
-// directory chooses what this host executes on a send. Records that arrive
-// from anywhere else are never acted on: delivery refuses to run while
-// `local/**` is tracked by sync, and `sync pull` quarantines any `local/**`
-// a remote brings in.
+// directory chooses what this host executes on a send.
 //
 // A push result never evicts a session. No adapter result can prove that
 // every process it started has finished (a descendant can leave the
@@ -1317,13 +1300,6 @@ pub fn push_deliveries(env: &Env, msg: &Message, channel: &str, sender: &str) ->
     agents.sort();
     agents.dedup();
     if agents.is_empty() {
-        return Vec::new();
-    }
-    // Fail closed: a tracked local/ may have come from a remote.
-    if crate::sync::git::local_state_is_tracked(env.paths.data_dir()) {
-        eprintln!(
-            "warning: local/ is tracked by sync, so its session records may not be this host's; not pushing. Run rite doctor."
-        );
         return Vec::new();
     }
     let adapters = load_adapters(env);

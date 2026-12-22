@@ -17,7 +17,7 @@ Chat-oriented coordination CLI for AI coding agents. When multiple agents work o
 
 **Architecture:** Single binary (`rite`). Storage at `~/.local/share/rite/` — channels are `channels/<name>.jsonl`, claims in `claims.jsonl`, agent state in SQLite (derived). Telegram bridge (`rite telegram`) runs as a long-lived process. TUI (`rite ui`) is a separate mode.
 
-**Scope boundaries — rite is a coordination primitive.** It is NOT a task runner, CI system, build tool, or general-purpose message queue. Push back on scope creep into: job scheduling, build automation, git operations beyond sync, file editing/patching, or process management.
+**Scope boundaries — rite is a coordination primitive.** It is NOT a task runner, CI system, build tool, or general-purpose message queue. Push back on scope creep into: job scheduling, build automation, git operations, backups or multi-machine sync, file editing/patching, or process management.
 
 ---
 
@@ -183,11 +183,10 @@ genuinely can overlap, so the message claim is what makes the overlap safe.
 | `messages` | `rite messages get <id>\|delete <id> [-y]` |
 | `watch` | `rite watch [-c channel] [--all]` — live tail; JSONL stream under `--format json`, one `Message` per line, like `mentions follow` |
 
-### Sync & Infra
+### Infra
 
 | Command | Usage |
 |---------|-------|
-| `sync` | `rite sync init [--remote <url>]\|push\|pull\|status\|log\|check\|commit [-m <message>]` |
 | `index` | `rite index rebuild [--if-needed]\|status` |
 | `telegram` | `rite telegram` — run Telegram bridge |
 | `ui` | `rite ui [-c channel]` — terminal UI |
@@ -209,9 +208,6 @@ their flags:
 | `messages delete` | `{"ok": true, "id"}` — same side-effect shape |
 | `index rebuild` | `{"rebuilt", "channels_synced"?, "messages_indexed"?, "errors"?}` — `rebuilt: false` (no other fields) means `--if-needed` found it current and skipped |
 | `index status` | `{"exists", "needs_rebuild", "messages_indexed"?, "index_path"}` |
-| `sync init` | `{"ok": true, "dir", "remote"?}` |
-| `sync push`/`commit` | `{"ok": true}` / `{"ok": true, "committed", "message"}` |
-| `sync pull` | `{"ok": true, "changed", "index"?}` — `index` appears only when `changed` is true: `{"rebuilt", "channels_synced"?, "messages_indexed"?, "errors"?, "error"?}` (`error` is set if the rebuild itself failed; `pull` still succeeds) |
 | `init` | `{"created", "path"}` |
 | `agentsmd init` | `{"ok": true, "action": "added"\|"updated"\|"removed", "path", "message"}` |
 | `agentsmd show` | `{"content"}` |
@@ -239,9 +235,7 @@ line verbatim to `local/quarantine/<log>.quarantine.jsonl` (with its offset and
 byte. **This is the only sanctioned non-append rewrite of a log**; never edit a
 log by hand while rite runs. A line that parses as JSON with the record's key
 fields but not as the record may come from a newer rite: it is refused, never
-removed, and the command exits 1. Upgrade rite or inspect it. In a synced store
-the rewritten log is committed like any write; the quarantine stays on this
-host (`local/` never syncs). After repairing a channel, run
+removed, and the command exits 1. Upgrade rite or inspect it. After repairing a channel, run
 `rite index rebuild`.
 
 ### Attachments
@@ -278,7 +272,7 @@ Rules:
 
 - No `--reply-to` means top-level. That is the default and every message
   written before threading existed.
-- `--reply-to` accepts an id that has not synced here yet. You get a warning,
+- `--reply-to` accepts an id this store has never seen. You get a warning,
   not an error.
 - `--thread` finds the channel from the id, so you do not have to name one.
 - A thread whose parent is missing or deleted comes back as a fragment, marked
@@ -314,7 +308,7 @@ arm. Only DMs you participate in count; `-c @peer` includes plain DMs from
 that peer. Your own reply does not acknowledge you. A reply
 that landed before the wait started is still reported, so there is no race
 between `rite send` and `rite wait`. Use `--allow-missing-parent` only when the
-parent is still syncing in from another machine.
+parent may still arrive.
 
 ### Changing a Hook
 
@@ -501,7 +495,7 @@ in `[workspace.dependencies]` together. Package with `cargo package
 - Storage: `~/.local/share/rite/` (override with `RITE_DATA_DIR`)
 - Identity: `RITE_AGENT` env var or `--agent` flag
 - Claims stored with absolute paths, displayed relative when in same directory tree
-- Git sync disables GPG signing in data repos automatically
+- Rite never runs git on the data directory. Backups are the user's job (README, "Backups")
 - JSONL is append-only; indexes derived via `rite index rebuild`
 
 ### Output Formats

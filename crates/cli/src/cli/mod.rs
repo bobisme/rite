@@ -27,7 +27,6 @@ pub mod sessions;
 pub mod status;
 pub mod statuses;
 pub mod subscribe;
-pub mod sync;
 #[cfg(feature = "telegram")]
 pub mod telegram;
 pub mod tldr;
@@ -485,19 +484,13 @@ pub enum Commands {
         command: MessagesCommands,
     },
 
-    /// Git-based multi-machine sync
-    Sync {
-        #[command(subcommand)]
-        command: Option<SyncCommands>,
-    },
-
     /// Manage search index
     Index {
         #[command(subcommand)]
         command: IndexCommands,
     },
 
-    /// Apply the hooks, pushes and auto-commit of a message already written.
+    /// Apply the hooks and pushes of a message already written.
     /// Internal: `rite ui` hands its sends' effects to this so they finish
     /// after the UI exits.
     #[command(hide = true)]
@@ -1098,42 +1091,6 @@ pub enum AgentsMdCommands {
 }
 
 #[derive(Subcommand)]
-pub enum SyncCommands {
-    /// Initialize git repository in data directory
-    Init {
-        /// Remote URL (e.g., git@github.com:user/rite-data.git)
-        #[arg(long)]
-        remote: Option<String>,
-    },
-
-    /// Push local commits to remote
-    Push,
-
-    /// Pull and merge changes from remote
-    Pull,
-
-    /// Show git status (uncommitted changes, ahead/behind)
-    Status,
-
-    /// Show recent git commits in the data directory
-    Log {
-        /// Number of commits to show (default: 10)
-        #[arg(short = 'n', long, default_value = "10")]
-        count: usize,
-    },
-
-    /// Check sync repository health
-    Check,
-
-    /// Commit all uncommitted changes in the data directory
-    Commit {
-        /// Commit message (default: "chore: manual commit")
-        #[arg(short, long)]
-        message: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
 pub enum IndexCommands {
     /// Rebuild the search index from JSONL files
     Rebuild {
@@ -1181,7 +1138,6 @@ mod env_seam_guard {
         "src/cli/status.rs",
         "src/cli/statuses.rs",
         "src/cli/subscribe.rs",
-        "src/cli/sync.rs",
         "src/cli/telegram.rs",
         "src/cli/wait.rs",
         "src/cli/watch.rs",
@@ -1196,12 +1152,10 @@ mod env_seam_guard {
     ];
 
     /// Below `cli`, but handed `now` by their callers rather than reading
-    /// the clock: read-cursor stamps, attachment ages and `stored_at`, and
-    /// the sync quarantine directory's timestamp.
+    /// the clock: read-cursor stamps, attachment ages and `stored_at`.
     const CLOCK_FREE: &[&str] = &[
         "../core/src/attachments/cache.rs",
         "../core/src/storage/agent_state.rs",
-        "../core/src/sync/git.rs",
     ];
 
     const CLOCK_READS: &[&str] = &["Utc::now(", "Local::now(", "SystemTime::now("];

@@ -1,10 +1,10 @@
-//! Following one channel file as it grows, and as sync rewrites it.
+//! Following one channel file as it grows, and when something rewrites it.
 //!
 //! `watch`, `wait`, the TUI, the Telegram bridge and `history --follow` each
 //! tail a channel. They used to keep a raw byte offset and read what came
-//! after it. That holds only while the file is append-only, and a data
-//! directory shared through `rite sync` is not: a git merge (fast-forward or
-//! not) can insert another host's lines *before* the offset. A raw offset
+//! after it. That holds only while the file is append-only, and a file
+//! that a tool outside rite replaces (a git merge, a restored backup) is not:
+//! it can gain lines *before* the offset. A raw offset
 //! then skips the inserted messages, and, since the old offset now points
 //! into the middle of some line, can start parsing mid-record or deliver a
 //! shifted message twice (bn-10ov).
@@ -23,7 +23,7 @@
 //! identity, length and modification time with those seen before the last
 //! read, and skips the read when none changed, so a follower that polls on a
 //! timer (the Telegram bridge) pays for a read only when the file changed.
-//! Appends always change the length and git replaces files (a new inode), so
+//! Appends always change the length and most tools replace files (a new inode), so
 //! the one change this can miss is an in-place rewrite to the same length
 //! within the filesystem's timestamp granularity; the next change to the
 //! file delivers it.

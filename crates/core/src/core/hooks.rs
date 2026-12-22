@@ -54,7 +54,7 @@
 //! a hook without a spawn lease, fires only if `cooldown_secs` have passed
 //! since. For as long as such a build still runs `rite send` against the
 //! data directory (the installed binary until the release is installed, or
-//! another host sharing it through `rite sync`), a firing it cannot see is
+//! a process started before it), a firing it cannot see is
 //! a cooldown it does not enforce. Four ways to record a firing were
 //! weighed:
 //!
@@ -149,13 +149,12 @@
 //!    `(updated_at, position)` (the new fold's configuration; likewise
 //!    never read for a removed id).
 //!
-//! and every line equal to the sync anchor (below): at most three lines
-//! per hook, and on a log one host wrote usually one, since the last
+//! at most three lines per hook, and on a log one host wrote usually one, since the last
 //! record is then also the configuration's winner and carries the latest
 //! `last_fired` any record of the log does.
 //!
 //! For every hook id in `hooks_fired.jsonl`'s `x`, `K(x)` keeps a record
-//! with the greatest `last_fired`, the last such, and the anchor lines.
+//! with the greatest `last_fired`, the last such.
 //! Older builds never read that log, so only the new fold matters there.
 //!
 //! Each rule picks a record by an extreme of the id's records that only
@@ -175,34 +174,26 @@
 //! is the copy in `S` of `x`'s winner (every other record of `S` with that
 //! `updated_at` comes before it in `x`), the same line; so kept lines
 //! re-appended after the lines they were copied from change nothing, which
-//! is what makes a segment followed by the next one (or an undone
-//! rotation, see `storage::segments::undo_rotations`) fold like the
-//! history. The proptests `rotation_is_exact_for_both_folds`,
+//! is what makes a segment followed by the next one fold like the history. The proptests `rotation_is_exact_for_both_folds`,
 //! `kept_lines_appended_again_change_nothing` and
 //! `firings_rotation_is_exact` check this over repeated rotations at random
-//! points of logs as sync merges leave them.
+//! points of logs with records out of order.
 //!
 //! ## Nothing is pruned: a removed hook keeps a tombstone
 //!
 //! Claims and statuses drop an id altogether once none of its records can
 //! matter any more, because their records expire: a stale line that comes
 //! back later is harmless once its time is past. A hook never expires. A
-//! removed hook's active records stay active forever, and two ways can
-//! bring one back after a rotation dropped it: a union merge restores lines
-//! a rotation deleted ("Git sync" in `core::claims`), and a host that has
-//! not yet merged the removal fires the hook and appends a new active
-//! legacy bump. Either way, without an inactive record of the id in the
+//! removed hook's active records stay active forever, and one can come
+//! back after a rotation dropped it: a process that read the hook before
+//! its removal fires it and appends a new active legacy bump, or a tool
+//! outside rite merges old lines back in. Either way, without an inactive record of the id in the
 //! log, both folds would show the hook again and it would fire: fail open,
-//! spawning whatever it runs. How long a host may go without syncing has no
-//! bound rite could rely on, so there is no grace after which that stops
-//! being possible.
+//! spawning whatever it runs. No grace period bounds that.
 //!
 //! So a removed hook is never dropped, only reduced to rule (2)'s inactive
 //! record (plus its last record when a merge left an active one after it),
-//! and that record is kept for as long as the log is. A kept line survives
-//! every later merge: `rite sync` merges this rotation with append-only
-//! histories, or with a rotation it undoes first, and neither deletes a
-//! line both sides have or one side added. With it present the new fold
+//! and that record is kept for as long as the log is. With it present the new fold
 //! reads the id as removed whatever else comes back or is appended, and so
 //! does the old fold whenever it did on the full history
 //! (`lines_a_merge_brings_back_change_nothing`). The cost is one line per
@@ -213,18 +204,6 @@
 //! `hooks add` looks to avoid reusing one. A removed hook's firings are
 //! never read (the fold hides the hook) but are kept too, one line per id:
 //! pruning them would need the other log, and they cost a line each.
-//!
-//! ## Git sync, rites that predate the fence
-//!
-//! Exactly as for claims (`core::claims`, "Git sync"): rotation keeps the
-//! sync anchor, the last line of the log at the merge base of `HEAD` and
-//! `origin/main`, and refuses if it is not there; `rite sync pull` undoes
-//! this host's unpushed rotations of any rotatable log the remote rotated
-//! too; and the swap carries over whatever a pre-fence writer appended to
-//! the old inode. The anchor's id never needs pinning here, as a status's
-//! agent does: no id is ever dropped, so its decisive records are always
-//! kept alongside it. The argument in `core::claims` is about folds that
-//! take a per-id extreme by position, which every fold here is.
 //!
 //! ## When
 //!
@@ -390,18 +369,15 @@ pub fn needs_legacy_bump(hook: &Hook) -> bool {
 pub fn record_firing(paths: &Paths, hook_id: &str, at: DateTime<Utc>) -> Result<()> {
     let path = paths.hooks_fired_path();
     crate::storage::jsonl::append_record(&path, &HookFired::new(hook_id, at))?;
-    maybe_rotate(&path, |path, wait, data_dir| {
-        rotate_firings(path, wait, || firings_sync_anchor(data_dir)).map(erased)
-    });
+    maybe_rotate(&path, |path, wait| rotate_firings(path, wait).map(erased));
     Ok(())
 }
 
 /// Which records of the whole hooks log `records` (in log order) a rotated
 /// log keeps: per id its last record; its last inactive record if it has
 /// one, else its last record with the greatest `last_fired` and its record
-/// with the greatest `(updated_at, position)`; and every record at
-/// `anchors`. See the module docs ("Rotation").
-pub fn retained(records: &[Hook], anchors: &[usize]) -> Vec<bool> {
+/// with the greatest `(updated_at, position)`. See the module docs ("Rotation").
+pub fn retained(records: &[Hook]) -> Vec<bool> {
     #[derive(Default)]
     struct Picks {
         last: usize,
@@ -440,17 +416,14 @@ pub fn retained(records: &[Hook], anchors: &[usize]) -> Vec<bool> {
             keep[fired] = true;
         }
     }
-    for &i in anchors {
-        keep[i] = true;
-    }
     keep
 }
 
 /// Which records of the whole firings log `records` (in log order) a
 /// rotated log keeps: per hook id its last record with the greatest
-/// `last_fired`, and every record at `anchors`. See the module docs
+/// `last_fired`. See the module docs
 /// ("Rotation").
-pub fn retained_firings(records: &[HookFired], anchors: &[usize]) -> Vec<bool> {
+pub fn retained_firings(records: &[HookFired]) -> Vec<bool> {
     let mut best: HashMap<&str, (DateTime<Utc>, usize)> = HashMap::new();
     for (pos, record) in records.iter().enumerate() {
         best.entry(record.hook_id.as_str())
@@ -465,9 +438,6 @@ pub fn retained_firings(records: &[HookFired], anchors: &[usize]) -> Vec<bool> {
     let mut keep = vec![false; records.len()];
     for &(_, pos) in best.values() {
         keep[pos] = true;
-    }
-    for &i in anchors {
-        keep[i] = true;
     }
     keep
 }
@@ -490,10 +460,9 @@ pub struct KeptFirings {
 }
 
 /// The active log a rotation of `content` would leave, or why it will not.
-fn plan(content: &[u8], anchor: Option<&[u8]>) -> std::result::Result<(Vec<u8>, Kept), String> {
+fn plan(content: &[u8]) -> std::result::Result<(Vec<u8>, Kept), String> {
     let (lines, records) = segments::parse_lines::<Hook>(content)?;
-    let anchors = segments::anchor_positions(&lines, anchor, "hooks.jsonl")?;
-    let keep = retained(&records, &anchors);
+    let keep = retained(&records);
     let removed: HashSet<&str> = records
         .iter()
         .filter(|r| !r.active)
@@ -508,13 +477,9 @@ fn plan(content: &[u8], anchor: Option<&[u8]>) -> std::result::Result<(Vec<u8>, 
 }
 
 /// The firings log a rotation of `content` would leave, or why it will not.
-fn plan_firings(
-    content: &[u8],
-    anchor: Option<&[u8]>,
-) -> std::result::Result<(Vec<u8>, KeptFirings), String> {
+fn plan_firings(content: &[u8]) -> std::result::Result<(Vec<u8>, KeptFirings), String> {
     let (lines, records) = segments::parse_lines::<HookFired>(content)?;
-    let anchors = segments::anchor_positions(&lines, anchor, "hooks_fired.jsonl")?;
-    let keep = retained_firings(&records, &anchors);
+    let keep = retained_firings(&records);
     let report = KeptFirings {
         records_before: records.len(),
         records_after: keep.iter().filter(|&&k| k).count(),
@@ -523,33 +488,14 @@ fn plan_firings(
 }
 
 /// Rotate the hooks log at `path` (module docs, "Rotation"): seal all of
-/// it as the next segment and keep what the folds depend on. `anchor` is
-/// called under the locks and returns the sync anchor, `None` when the
-/// data directory does not sync.
-pub fn rotate<A>(path: &Path, wait: Wait, anchor: A) -> Result<Rotated<Kept>>
-where
-    A: FnOnce() -> Result<Option<Vec<u8>>>,
-{
-    segments::rotate(path, wait, anchor, plan)
+/// it as the next segment and keep what the folds depend on.
+pub fn rotate(path: &Path, wait: Wait) -> Result<Rotated<Kept>> {
+    segments::rotate(path, wait, plan)
 }
 
 /// [`rotate`] for the firings log at `path`.
-pub fn rotate_firings<A>(path: &Path, wait: Wait, anchor: A) -> Result<Rotated<KeptFirings>>
-where
-    A: FnOnce() -> Result<Option<Vec<u8>>>,
-{
-    segments::rotate(path, wait, anchor, plan_firings)
-}
-
-/// The anchor [`rotate`] needs in a data directory synced with git: the last
-/// line of `hooks.jsonl` at the merge base of `HEAD` and `origin/main`.
-pub fn sync_anchor(data_dir: &Path) -> Result<Option<Vec<u8>>> {
-    crate::sync::git::merge_base_last_line(data_dir, "hooks.jsonl")
-}
-
-/// [`sync_anchor`] for `hooks_fired.jsonl`.
-pub fn firings_sync_anchor(data_dir: &Path) -> Result<Option<Vec<u8>>> {
-    crate::sync::git::merge_base_last_line(data_dir, "hooks_fired.jsonl")
+pub fn rotate_firings(path: &Path, wait: Wait) -> Result<Rotated<KeptFirings>> {
+    segments::rotate(path, wait, plan_firings)
 }
 
 /// Suggested threshold for automatic rotation once an operator opts in:
@@ -561,8 +507,7 @@ pub const SUGGESTED_ROTATE_BYTES: u64 = 1024 * 1024;
 pub const ROTATE_BYTES_ENV: &str = "RITE_HOOKS_ROTATE_BYTES";
 
 /// The automatic rotation threshold in bytes, `0` for never. Off by
-/// default, for the reason `core::claims::rotate_bytes` gives: rotation
-/// rewrites a log `rite sync` shares and commits it.
+/// default, for the reason `core::claims::rotate_bytes` gives.
 pub fn rotate_bytes() -> u64 {
     std::env::var(ROTATE_BYTES_ENV)
         .ok()
@@ -580,9 +525,7 @@ where
 {
     let appended = crate::storage::jsonl::append_computed(path, f)?;
     if appended.is_some() {
-        maybe_rotate(path, |path, wait, data_dir| {
-            rotate(path, wait, || sync_anchor(data_dir)).map(erased)
-        });
+        maybe_rotate(path, |path, wait| rotate(path, wait).map(erased));
     }
     Ok(appended)
 }
@@ -608,7 +551,7 @@ fn erased<S>(r: Rotated<S>) -> Rotated<()> {
 /// claims: a rotation that does not happen now happens on a later append.
 fn maybe_rotate<R>(path: &Path, rotate_log: R)
 where
-    R: Fn(&Path, Wait, &Path) -> Result<Rotated<()>>,
+    R: Fn(&Path, Wait) -> Result<Rotated<()>>,
 {
     let limit = rotate_bytes();
     if limit == 0 || std::fs::metadata(path).map_or(true, |m| m.len() < limit) {
@@ -619,7 +562,7 @@ where
     };
     let Some(outcome) = segments::retry_while_busy(
         data_dir,
-        || rotate_log(path, Wait::Try, data_dir),
+        || rotate_log(path, Wait::Try),
         |r| matches!(r, Rotated::Busy),
     ) else {
         return;
@@ -632,7 +575,6 @@ where
                 bytes_after = sealed.bytes_after,
                 "rotated hooks log"
             );
-            crate::sync::auto_commit::auto_commit_after_rotation(data_dir, &sealed.segment);
         }
         Ok(Rotated::Busy) => {
             tracing::debug!("hooks log not rotated: the data directory stayed busy");
@@ -793,7 +735,6 @@ mod tests {
     fn rotate_firings_at(
         log: &[HookFired],
         cuts: &[usize],
-        pin: Option<usize>,
     ) -> (Vec<HookFired>, Vec<Vec<HookFired>>) {
         let mut cuts: Vec<usize> = cuts.iter().map(|&c| c.min(log.len())).collect();
         cuts.sort();
@@ -806,9 +747,8 @@ mod tests {
             if active.is_empty() {
                 continue;
             }
-            let anchor = pin.and_then(|p| active.get(p)).map(firing_line);
             let content: Vec<u8> = active.iter().flat_map(firing_line).collect();
-            let (kept, _) = plan_firings(&content, anchor.as_deref()).unwrap();
+            let (kept, _) = plan_firings(&content).unwrap();
             let kept: Vec<HookFired> = kept
                 .split(|&b| b == b'\n')
                 .filter(|l| !l.is_empty())
@@ -822,9 +762,8 @@ mod tests {
 
     /// Rotate in memory the way [`rotate`] does, through [`plan`] on the
     /// log's bytes, at each of `cuts` (record counts, sorted and clamped).
-    /// The line at `pin`, if the active log has one, is the sync anchor.
     /// Returns the active log and the segments, oldest first.
-    fn rotate_at(log: &[Hook], cuts: &[usize], pin: Option<usize>) -> (Vec<Hook>, Vec<Vec<Hook>>) {
+    fn rotate_at(log: &[Hook], cuts: &[usize]) -> (Vec<Hook>, Vec<Vec<Hook>>) {
         let mut cuts: Vec<usize> = cuts.iter().map(|&c| c.min(log.len())).collect();
         cuts.sort();
         let mut active: Vec<Hook> = Vec::new();
@@ -836,8 +775,7 @@ mod tests {
             if active.is_empty() {
                 continue;
             }
-            let anchor = pin.and_then(|p| active.get(p)).map(line);
-            let (kept, _) = plan(&lines_of(&active), anchor.as_deref()).unwrap();
+            let (kept, _) = plan(&lines_of(&active)).unwrap();
             sealed.push(std::mem::replace(&mut active, parse(&kept)));
         }
         active.extend_from_slice(&log[from..]);
@@ -850,36 +788,33 @@ mod tests {
 
     proptest! {
         /// fold(K(x) ++ y) == fold(x ++ y) for this build's fold and
-        /// 0.35.1's, over repeated rotations, with or without a sync anchor.
+        /// 0.35.1's, over repeated rotations.
         #[test]
         fn rotation_is_exact_for_both_folds(
             log in arb_log(),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
         ) {
-            let (active, _) = rotate_at(&log, &cuts, pin);
+            let (active, _) = rotate_at(&log, &cuts);
             prop_assert_eq!(new_fold(&active), new_fold(&log));
             prop_assert_eq!(old_fold(&active), old_fold(&log));
         }
 
         /// Segments, oldest first, then the active log fold like the
-        /// history, and so does an undone rotation: kept lines appended
-        /// again after the lines they were copied from change nothing.
+        /// history: kept lines appended again after the lines they were copied from change nothing.
         #[test]
         fn kept_lines_appended_again_change_nothing(
             log in arb_log(),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
         ) {
-            let (active, sealed) = rotate_at(&log, &cuts, pin);
+            let (active, sealed) = rotate_at(&log, &cuts);
             let mut all: Vec<Hook> = sealed.concat();
             all.extend(active);
             prop_assert_eq!(new_fold(&all), new_fold(&log));
             prop_assert_eq!(old_fold(&all), old_fold(&log));
         }
 
-        /// A union merge can bring back lines a rotation deleted, in their
-        /// order, and a host that missed a removal can append a stale
+        /// A merge can bring back lines a rotation deleted, in their
+        /// order, and a writer that missed a removal can append a stale
         /// active bump of the hook ("Nothing is pruned"): any subsequence
         /// of `x` that holds `K(x)`, then any `y`, folds like `x ++ y`, for
         /// both folds. So no removed hook comes back and no live one hides.
@@ -891,8 +826,8 @@ mod tests {
         ) {
             prop_assume!(!x.is_empty());
             // What rotate() would keep, through its own plan.
-            let kept = parse(&plan(&lines_of(&x), None).unwrap().0);
-            let keep = retained(&x, &[]);
+            let kept = parse(&plan(&lines_of(&x)).unwrap().0);
+            let keep = retained(&x);
             let picked: Vec<Hook> =
                 x.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect();
             prop_assert_eq!(lines_of(&kept), lines_of(&picked));
@@ -910,20 +845,18 @@ mod tests {
 
         /// The firings log rotates exactly for this build's fold (no other
         /// build reads it), over repeated rotations and with the segments
-        /// or an undone rotation in front, and keeps one line per id plus
-        /// the anchor.
+        /// in front, and keeps one line per id.
         #[test]
         fn firings_rotation_is_exact(
             log in pvec(arb_firing(), 0..40),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
         ) {
-            let (active, sealed) = rotate_firings_at(&log, &cuts, pin);
+            let (active, sealed) = rotate_firings_at(&log, &cuts);
             prop_assert_eq!(firings_fold(&active), firings_fold(&log));
             let mut all: Vec<HookFired> = sealed.concat();
             all.extend(active);
             prop_assert_eq!(firings_fold(&all), firings_fold(&log));
-            let keep = retained_firings(&log, &[]);
+            let keep = retained_firings(&log);
             let ids: HashSet<&str> = log.iter().map(|f| f.hook_id.as_str()).collect();
             prop_assert_eq!(keep.iter().filter(|&&k| k).count(), ids.len());
         }
@@ -933,7 +866,7 @@ mod tests {
         /// firings.
         #[test]
         fn every_id_keeps_one_to_three_lines(x in arb_log()) {
-            let keep = retained(&x, &[]);
+            let keep = retained(&x);
             let mut per_id: BTreeMap<&str, usize> = BTreeMap::new();
             for r in &x {
                 per_id.entry(r.id.as_str()).or_default();
@@ -969,7 +902,7 @@ mod tests {
         let path = dir.path().join("hooks.jsonl");
         let log = history();
         std::fs::write(&path, lines_of(&log)).unwrap();
-        let Rotated::Done(r) = rotate(&path, Wait::Block, || Ok(None)).unwrap() else {
+        let Rotated::Done(r) = rotate(&path, Wait::Block).unwrap() else {
             panic!()
         };
         assert_eq!(r.segment, dir.path().join("hooks.1.jsonl"));
@@ -1008,7 +941,7 @@ mod tests {
             hook("hk-x", true, Some(9), 3),
             hook("hk-x", true, Some(2), 4),
         ];
-        let keep = retained(&log, &[]);
+        let keep = retained(&log);
         assert_eq!(keep, [false, true, false, true]);
         let kept: Vec<Hook> = log
             .iter()
@@ -1028,41 +961,12 @@ mod tests {
     }
 
     #[test]
-    fn rotate_keeps_the_sync_anchor() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hooks.jsonl");
-        let log = history();
-        std::fs::write(&path, lines_of(&log)).unwrap();
-        // The merge base ended at the live hook's 40th firing.
-        let anchor = line(&log[40]);
-        let Rotated::Done(_) = rotate(&path, Wait::Block, || Ok(Some(anchor.clone()))).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            [line(&log[40]), line(&log[101]), line(&log[104])].concat(),
-            "the anchor, then what decides, in log order"
-        );
-
-        // An anchor that is not in the log refuses the rotation.
-        let before = std::fs::read(&path).unwrap();
-        let Rotated::Skipped(reason) =
-            rotate(&path, Wait::Block, || Ok(Some(b"{}".to_vec()))).unwrap()
-        else {
-            panic!()
-        };
-        assert!(reason.contains("hooks.jsonl at the merge base"), "{reason}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
     fn rotate_skips_when_less_than_half_would_go() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.jsonl");
         let log: Vec<Hook> = IDS.iter().map(|id| hook(id, true, Some(1), 0)).collect();
         std::fs::write(&path, lines_of(&log)).unwrap();
-        let Rotated::Skipped(reason) = rotate(&path, Wait::Block, || Ok(None)).unwrap() else {
+        let Rotated::Skipped(reason) = rotate(&path, Wait::Block).unwrap() else {
             panic!()
         };
         assert!(reason.contains("half"), "{reason}");
@@ -1123,7 +1027,7 @@ mod tests {
             edited(hook("hk-x", true, Some(2), 4), 5),
             edited(hook("hk-x", true, Some(3), 0), 1),
         ];
-        assert_eq!(retained(&log, &[]), [false, true, true, true]);
+        assert_eq!(retained(&log), [false, true, true, true]);
         let fold = build_active_hooks(&log);
         assert_eq!(fold["hk-x"].description.as_deref(), Some("d4"));
         assert_eq!(fold["hk-x"].last_fired.map(|t| t.timestamp()), Some(9));

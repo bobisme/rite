@@ -3,8 +3,7 @@
 //! A post is a message someone writes to a channel: `rite send`, a line
 //! typed into `rite ui`, a message relayed in from Telegram. Each of them
 //! used to build its record and pick its follow-on effects by hand, and they
-//! drifted: the TUI and Telegram never pushed into live sessions or
-//! auto-committed. Now every entry point builds a [`Draft`], [`prepare`]
+//! drifted: the TUI and Telegram never pushed into live sessions. Now every entry point builds a [`Draft`], [`prepare`]
 //! turns it into a record and the list of effects that record implies, and
 //! one executor ([`crate::post`]) applies them. Deciding *what* happens is
 //! here and pure; *doing* it lives next to the hooks and sessions code it
@@ -48,8 +47,6 @@ pub enum Effect {
     /// Write the record to its channel. `fenced` when the id was supplied by
     /// the caller: it is then refused if any channel already has it.
     Append { fenced: bool },
-    /// Commit the channel file, if the data dir is a git repo.
-    Commit,
     /// Evaluate the channel's hooks, subject to the body's `!flags`.
     Hooks { flags: HookFlags },
     /// Push the record into the live session of every agent it addresses.
@@ -140,19 +137,16 @@ pub fn prepare(draft: Draft, now: DateTime<Utc>, fresh_id: Ulid) -> Result<Plann
 /// hands the rest to a child, which re-derives them from the stored record;
 /// both must come out the same.
 pub fn follow_on_effects(record: &Message, no_hooks: bool) -> Vec<Effect> {
-    let mut effects = vec![Effect::Commit];
     if !acts_on_behalf(record) {
-        return effects;
+        return Vec::new();
     }
     let flags = parse_flags(&record.body).flags;
     // Hooks and pushes are suppressed by the same switches: both run
     // commands on the sender's behalf.
     if no_hooks || flags.suppress_all() {
-        return effects;
+        return Vec::new();
     }
-    effects.push(Effect::Hooks { flags });
-    effects.push(Effect::Push);
-    effects
+    vec![Effect::Hooks { flags }, Effect::Push]
 }
 
 /// Whether a record may make anything run on its sender's behalf (hooks,
@@ -186,7 +180,6 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Effect::Append { .. } => "append",
-                Effect::Commit => "commit",
                 Effect::Hooks { .. } => "hooks",
                 Effect::Push => "push",
             })
@@ -196,18 +189,15 @@ mod tests {
     #[test]
     fn a_plain_post_implies_every_effect_in_order() {
         let planned = prepare(draft("hello"), Utc::now(), ulid::Ulid::new()).unwrap();
-        assert_eq!(
-            kinds(&planned.effects),
-            ["append", "commit", "hooks", "push"]
-        );
+        assert_eq!(kinds(&planned.effects), ["append", "hooks", "push"]);
         assert_eq!(planned.effects[0], Effect::Append { fenced: false });
         assert_eq!(planned.record.body, "hello");
     }
 
     #[test]
-    fn nohooks_suppresses_hooks_and_push_but_not_commit() {
+    fn nohooks_suppresses_hooks_and_push() {
         let by_flag = prepare(draft("quiet !nohooks"), Utc::now(), ulid::Ulid::new()).unwrap();
-        assert_eq!(kinds(&by_flag.effects), ["append", "commit"]);
+        assert_eq!(kinds(&by_flag.effects), ["append"]);
         let by_switch = prepare(
             Draft {
                 no_hooks: true,
@@ -217,7 +207,7 @@ mod tests {
             ulid::Ulid::new(),
         )
         .unwrap();
-        assert_eq!(kinds(&by_switch.effects), ["append", "commit"]);
+        assert_eq!(kinds(&by_switch.effects), ["append"]);
     }
 
     #[test]
@@ -228,12 +218,12 @@ mod tests {
             ulid::Ulid::new(),
         )
         .unwrap();
-        let Effect::Hooks { flags } = &planned.effects[2] else {
+        let Effect::Hooks { flags } = &planned.effects[1] else {
             panic!("{:?}", planned.effects);
         };
         assert!(flags.no_at_hooks);
         assert!(flags.has_custom_flag("dev"));
-        assert_eq!(planned.effects[3], Effect::Push);
+        assert_eq!(planned.effects[2], Effect::Push);
     }
 
     #[test]
@@ -269,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn system_records_only_commit() {
+    fn system_records_imply_nothing() {
         let record = Message::new(
             "system",
             "general",
@@ -280,7 +270,7 @@ mod tests {
         .with_meta(MessageMeta::System {
             event: SystemEvent::AgentRegistered,
         });
-        assert_eq!(kinds(&follow_on_effects(&record, false)), ["commit"]);
+        assert!(follow_on_effects(&record, false).is_empty());
     }
 
     #[test]

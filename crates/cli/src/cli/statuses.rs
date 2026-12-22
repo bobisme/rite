@@ -306,27 +306,18 @@ struct CompactOutput {
 /// `core::statuses`, "Rotation"), waiting for the data directory if it is
 /// busy. Same shape as `rite claims compact`.
 pub fn compact(env: &Env, format: OutputFormat) -> Result<()> {
-    let dir = env.paths.data_dir().to_path_buf();
-    let rotated = statuses::rotate(
-        &env.paths.statuses_path(),
-        statuses::Wait::Block,
-        env.now(),
-        || statuses::sync_anchor(&dir),
-    )?;
+    let rotated = statuses::rotate(&env.paths.statuses_path(), statuses::Wait::Block, env.now())?;
     let output = match &rotated {
-        Rotated::Done(r) => {
-            crate::sync::auto_commit::auto_commit_after_rotation(&dir, &r.segment);
-            CompactOutput {
-                rotated: true,
-                reason: None,
-                segment: Some(r.segment.display().to_string()),
-                records_before: Some(r.plan.records_before),
-                records_after: Some(r.plan.records_after),
-                bytes_before: Some(r.bytes_before),
-                bytes_after: Some(r.bytes_after),
-                pruned_agents: Some(r.plan.pruned_agents),
-            }
-        }
+        Rotated::Done(r) => CompactOutput {
+            rotated: true,
+            reason: None,
+            segment: Some(r.segment.display().to_string()),
+            records_before: Some(r.plan.records_before),
+            records_after: Some(r.plan.records_after),
+            bytes_before: Some(r.bytes_before),
+            bytes_after: Some(r.bytes_after),
+            pruned_agents: Some(r.plan.pruned_agents),
+        },
         Rotated::Busy | Rotated::Skipped(_) => CompactOutput {
             rotated: false,
             reason: Some(match &rotated {

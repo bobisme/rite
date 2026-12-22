@@ -1,7 +1,7 @@
 //! The data-directory fence (`<data>/.rite.lock`, bn-3hdk): commands that
-//! replace files (sync pull, channel rename/delete) hold it exclusive, and
+//! replace files (channel rename/delete, rotation) hold it exclusive, and
 //! every storage operation holds it shared, so no append lands in an inode
-//! that git or a rename has already swapped out.
+//! that a rename has already swapped out.
 //!
 //! Linux only: a child is known to be parked on the flock by reading
 //! `/proc/<pid>/wchan`.
@@ -65,8 +65,7 @@ fn finish(child: Child) {
     );
 }
 
-/// Replace `path` the way `git merge` does: a new inode with the merged
-/// content.
+/// Replace `path` by renaming a new inode over it.
 fn replace(path: &Path, content: &str) {
     let tmp = path.with_extension("merge-tmp");
     std::fs::write(&tmp, content).unwrap();
@@ -113,65 +112,6 @@ fn send_racing_a_merge_waits_and_loses_nothing() {
         bodies(&project, "general"),
         ["before", "from-remote", "racing"]
     );
-}
-
-/// `sync pull` waits for shared holders before merging, and the pulled
-/// messages arrive once it runs. The fence file stays out of the repo.
-#[test]
-fn sync_pull_waits_for_shared_holders() {
-    let bare = tempfile::TempDir::with_prefix("rite-bare-fence-").unwrap();
-    let git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(bare.path(), &["init", "--bare", "-b", "main"]);
-    let origin = bare.path().display().to_string();
-
-    let mut a = TestProject::with_name("fence-a");
-    let alice = a.agent("alice");
-    alice.run(&["sync", "init"]).assert_success();
-    git(a.data_path(), &["config", "commit.gpgsign", "false"]);
-    git(a.data_path(), &["remote", "add", "origin", &origin]);
-    alice.send("general", "first").assert_success();
-    git(a.data_path(), &["push", "-u", "origin", "main"]);
-
-    // The fence file exists by now and is ignored by the .gitignore that
-    // `sync init` wrote.
-    assert!(a.data_path().join(".rite.lock").exists());
-    git(a.data_path(), &["check-ignore", "-q", ".rite.lock"]);
-
-    let mut b = TestProject::with_name("fence-b");
-    let bob = b.agent("bob");
-    git(b.data_path(), &["clone", &origin, "."]);
-    git(b.data_path(), &["config", "commit.gpgsign", "false"]);
-    assert_eq!(bodies(&b, "general"), ["first"]);
-
-    alice.send("general", "second").assert_success();
-    git(a.data_path(), &["push", "origin", "main"]);
-
-    let held = fence(&b);
-    held.lock_shared().unwrap();
-    let mut pull = spawn(&b, "bob", &["sync", "pull"]);
-    wait_until_parked_on_lock(&mut pull);
-    assert_eq!(
-        bodies(&b, "general"),
-        ["first"],
-        "merged under a shared hold"
-    );
-
-    drop(held);
-    finish(pull);
-    assert_eq!(bodies(&b, "general"), ["first", "second"]);
-    bob.send("general", "after").assert_success();
-    assert_eq!(bodies(&b, "general"), ["first", "second", "after"]);
 }
 
 /// Long-lived modes take the fence per operation, never for their
@@ -266,151 +206,4 @@ fn channel_rename_and_delete_wait_for_shared_holders() {
     assert!(!channels.join("old.jsonl").exists());
     assert!(!channels.join("doomed.jsonl").exists());
     assert_eq!(bodies(&project, "new"), ["hello"]);
-}
-
-/// `sync commit` must not `git add` a channel file while another process is
-/// mid-append (bn-1y47): before staging, it takes that file's own flock
-/// shared, and a writer (`storage::jsonl::append_record`) holds it
-/// exclusive for exactly the duration of its write. A shared request
-/// therefore waits out any write in flight, so `git add` can only ever see
-/// a file with no writer still touching it.
-#[test]
-fn sync_commit_waits_for_an_in_flight_append() {
-    let mut project = TestProject::with_name("fence-commit-append");
-    let alice = project.agent("alice");
-    alice.run(&["sync", "init"]).assert_success();
-    let data = project.data_path().to_path_buf();
-    assert!(
-        Command::new("git")
-            .current_dir(&data)
-            .args(["config", "commit.gpgsign", "false"])
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    alice.send("general", "before").assert_success();
-    let channel = data.join("channels").join("general.jsonl");
-    let original = std::fs::read_to_string(&channel).unwrap();
-
-    // Simulate an in-flight append: hold the file's own flock exclusive,
-    // the way `append_record` does for the duration of its write, and put
-    // down only a torn, newline-less line — exactly what a reader would
-    // see mid-write.
-    let held = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&channel)
-        .unwrap();
-    held.lock_exclusive().unwrap();
-    let torn = format!(
-        "{original}{{\"ts\":\"2026-01-01T00:00:00Z\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"agent\":\"alice\",\"channel\":\"general\",\"body\":\"raci"
-    );
-    std::fs::write(&channel, &torn).unwrap();
-
-    let mut commit = spawn(&project, "alice", &["sync", "commit", "-m", "racing"]);
-    wait_until_parked_on_lock(&mut commit);
-    assert!(
-        commit.try_wait().unwrap().is_none(),
-        "sync commit finished (staged the file) without waiting for the in-flight append"
-    );
-
-    // The append finishes: the full record lands, then the writer's lock
-    // releases.
-    let complete = format!(
-        "{original}{{\"ts\":\"2026-01-01T00:00:00Z\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"agent\":\"alice\",\"channel\":\"general\",\"body\":\"racing\"}}\n"
-    );
-    std::fs::write(&channel, &complete).unwrap();
-    drop(held);
-    finish(commit);
-
-    let committed = String::from_utf8_lossy(
-        &Command::new("git")
-            .current_dir(&data)
-            .args(["show", "HEAD:channels/general.jsonl"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
-    assert_eq!(
-        committed, complete,
-        "commit staged a torn line instead of waiting for the append to finish"
-    );
-}
-
-/// Auto-commit (`commit_files`, the code path `send` and `claims stake` use,
-/// distinct from `sync commit`'s `commit_all`) must wait the same way
-/// (bn-1y47). Called in-process, on a background thread, so the wait shows
-/// up as that thread's own `wchan` — the same technique `storage::fence`'s
-/// unit tests use for the fence file itself.
-#[test]
-fn auto_commit_waits_for_an_in_flight_append() {
-    let mut project = TestProject::with_name("fence-autocommit-append");
-    let alice = project.agent("alice");
-    alice.run(&["sync", "init"]).assert_success();
-    let data = project.data_path().to_path_buf();
-    assert!(
-        Command::new("git")
-            .current_dir(&data)
-            .args(["config", "commit.gpgsign", "false"])
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    alice.send("general", "before").assert_success();
-    let channel = data.join("channels").join("general.jsonl");
-    let original = std::fs::read_to_string(&channel).unwrap();
-
-    let held = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&channel)
-        .unwrap();
-    held.lock_exclusive().unwrap();
-    let torn = format!(
-        "{original}{{\"ts\":\"2026-01-01T00:00:00Z\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FBW\",\"agent\":\"alice\",\"channel\":\"general\",\"body\":\"raci"
-    );
-    std::fs::write(&channel, &torn).unwrap();
-
-    let data_for_worker = data.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        tx.send(unsafe { libc::gettid() }).unwrap();
-        rite::sync::git::commit_files(&data_for_worker, &["channels/general.jsonl"], "racing")
-            .unwrap();
-    });
-    let tid = rx.recv().unwrap();
-    let wchan = format!("/proc/self/task/{tid}/wchan");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&wchan).is_ok_and(|w| w.contains("lock")) {
-        assert!(
-            !worker.is_finished(),
-            "auto-commit staged the file without waiting for the in-flight append"
-        );
-        assert!(Instant::now() < deadline, "auto-commit never waited");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let complete = format!(
-        "{original}{{\"ts\":\"2026-01-01T00:00:00Z\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FBW\",\"agent\":\"alice\",\"channel\":\"general\",\"body\":\"racing\"}}\n"
-    );
-    std::fs::write(&channel, &complete).unwrap();
-    drop(held);
-    worker.join().unwrap();
-
-    let committed = String::from_utf8_lossy(
-        &Command::new("git")
-            .current_dir(&data)
-            .args(["show", "HEAD:channels/general.jsonl"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
-    assert_eq!(
-        committed, complete,
-        "auto-commit staged a torn line instead of waiting for the append to finish"
-    );
 }

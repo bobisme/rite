@@ -11,7 +11,6 @@ pub mod post;
 pub mod send;
 pub mod sessions;
 pub mod storage;
-pub mod sync;
 pub mod telemetry;
 
 pub use core::{

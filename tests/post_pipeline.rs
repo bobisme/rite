@@ -1,8 +1,7 @@
 //! Every way of posting a message goes through one pipeline (bn-2avr), so a
 //! post from `rite send`, from `rite ui`, or relayed in from Telegram has the
-//! same effects: it fires hooks (seen in the hook audit log), is pushed into
-//! the live session of an agent it mentions (a fake adapter records it), and
-//! is auto-committed when the data dir is a git repo.
+//! same effects: it fires hooks (seen in the hook audit log), and is pushed
+//! into the live session of an agent it mentions (a fake adapter records it).
 
 #[allow(dead_code)]
 mod common;
@@ -16,14 +15,6 @@ use std::time::{Duration, Instant};
 
 /// The agent every test post mentions.
 const TARGET: &str = "codex-a";
-
-fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap()
-}
 
 /// Register a host adapter that appends `$RITE_MESSAGE_ID` to `out`.
 fn write_recorder(project: &TestProject, name: &str, out: &Path) {
@@ -66,18 +57,12 @@ struct Fixture {
     hooked: PathBuf,
 }
 
-/// A git-synced data dir, a push session for [`TARGET`] behind a recording
+/// A push session for [`TARGET`] behind a recording
 /// adapter, and a mention hook for it. The hook releases on exit and sleeps
 /// after recording, so evaluating it blocks for a second before the push
 /// runs: a pipeline that dies with its caller loses the push and the audit.
 fn fixture(name: &str) -> Fixture {
     let mut project = TestProject::with_name(name);
-    project
-        .agent("setup")
-        .run(&["sync", "init"])
-        .assert_success();
-    git(project.data_path(), &["config", "commit.gpgsign", "false"]);
-
     let pushed = project.work_dir().join("pushed.txt");
     let hooked = project.work_dir().join("hooked.txt");
     write_recorder(&project, "recorder", &pushed);
@@ -164,15 +149,7 @@ fn audited(project: &TestProject, id: &str) -> bool {
         .any(|r| r["message_id"] == id && r["executed"] == true)
 }
 
-fn committed(project: &TestProject, id: &str) -> bool {
-    let out = git(
-        project.data_path(),
-        &["log", "-p", "--format=%s", "--", "channels/general.jsonl"],
-    );
-    String::from_utf8_lossy(&out.stdout).contains(id)
-}
-
-/// Assert the three effects of the post `id`, waiting up to `timeout` for
+/// Assert the effects of the post `id`, waiting up to `timeout` for
 /// ones that may still be in flight.
 fn assert_effects(fx: &Fixture, id: &str, timeout: Duration) {
     assert!(
@@ -187,10 +164,6 @@ fn assert_effects(fx: &Fixture, id: &str, timeout: Duration) {
     assert!(
         eventually(timeout, || audited(&fx.project, id)),
         "no executed hook audit record for {id}"
-    );
-    assert!(
-        eventually(timeout, || committed(&fx.project, id)),
-        "message {id} was not auto-committed"
     );
 }
 

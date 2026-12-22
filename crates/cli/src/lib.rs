@@ -5,7 +5,7 @@ use std::path::Path;
 
 pub mod cli;
 use cli::{Cli, Commands, OutputFormat};
-use rite_chat_core::{core, env, index, platform, storage, sync};
+use rite_chat_core::{core, env, index, platform, storage};
 #[cfg(feature = "telegram")]
 use rite_chat_telegram as telegram;
 #[cfg(feature = "tui")]
@@ -723,25 +723,6 @@ fn run(cli: Cli, format: OutputFormat) -> Result<()> {
                 MessagesCommands::Get { id } => cli::messages::get(env, &id, format),
                 MessagesCommands::Delete { id, yes } => {
                     cli::messages::delete(env, &id, yes, cli.agent.as_deref(), format)
-                }
-            }
-        }
-
-        Commands::Sync { command } => {
-            use cli::SyncCommands;
-            match command.as_ref() {
-                Some(SyncCommands::Init { remote }) => cli::sync::init(env, remote.clone(), format),
-                Some(SyncCommands::Push) => cli::sync::push(env, format),
-                Some(SyncCommands::Pull) => cli::sync::pull(env, format),
-                Some(SyncCommands::Status) => cli::sync::status(env, format),
-                Some(SyncCommands::Log { count }) => cli::sync::log(env, *count, format),
-                Some(SyncCommands::Check) => cli::sync::check(env, format),
-                Some(SyncCommands::Commit { message }) => {
-                    cli::sync::commit(env, message.clone(), format)
-                }
-                None => {
-                    // Default: push
-                    cli::sync::push(env, format)
                 }
             }
         }

@@ -1,8 +1,8 @@
 //! The executor for [`crate::core::post`]: applies a planned post's effects.
 //!
 //! Every post (`rite send`, `rite ui`, the Telegram bridge) is applied here,
-//! so a message fires hooks, reaches live push sessions and is auto-committed
-//! the same way whoever wrote it.
+//! so a message fires hooks and reaches live push sessions the same way
+//! whoever wrote it.
 //!
 //! A caller that cannot wait for the effects uses [`post_detached`]: the
 //! append happens in-process and the rest is handed to a short-lived child
@@ -22,7 +22,6 @@ use crate::core::post::{Draft, Effect, Planned, follow_on_effects, prepare};
 use crate::core::project::DATA_DIR_ENV_VAR;
 use crate::env::Env;
 use crate::storage::jsonl::{append_if, append_record, read_records};
-use crate::sync::auto_commit::auto_commit_after_send;
 
 use super::hooks::HookFireResult;
 use super::sessions::Delivery;
@@ -51,7 +50,6 @@ pub fn execute(env: &Env, record: &Message, effects: &[Effect]) -> Result<Applie
     for effect in effects {
         match effect {
             Effect::Append { fenced } => append(env, record, *fenced)?,
-            Effect::Commit => auto_commit_after_send(env.paths.data_dir(), &record.channel),
             Effect::Hooks { flags } => {
                 applied.hooks = super::hooks::evaluate_hooks_with_flags(
                     env,

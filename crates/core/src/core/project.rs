@@ -95,7 +95,7 @@ pub fn cache_dir() -> PathBuf {
 /// A sibling of [`Paths`] rather than part of it: the cache is a second,
 /// separately configured root (`RITE_CACHE_DIR` or the XDG cache), and it
 /// holds host-local secrets (the Telegram bot token) that must never land
-/// in the data directory sync pushes. The CLI builds this once, beside
+/// in the data directory, which people back up and copy. The CLI builds this once, beside
 /// `Paths`, in `crate::env::Env`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachePaths {
@@ -239,9 +239,8 @@ impl Paths {
         self.channels_dir().join(format!("{}.jsonl", safe_channel))
     }
 
-    /// Host-local state that must never sync: a harness session id means
-    /// nothing on another machine. Ignored by `sync init` and excluded from
-    /// `sync push`.
+    /// Host-local state: a harness session id means nothing on another
+    /// machine. Leave it out of anything that copies the store between hosts.
     pub fn local_dir(&self) -> PathBuf {
         self.data_dir.join("local")
     }

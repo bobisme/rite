@@ -292,8 +292,8 @@ fn follow_requires_an_agent_identity() {
     );
 }
 
-/// A channel file replaced under the follower (git sync merging in a remote's
-/// messages, a backup copied back) at equal or greater length is rescanned,
+/// A channel file replaced under the follower (a git merge, a backup
+/// copied back) at equal or greater length is rescanned,
 /// and the rescan delivers each new mention once: nothing already delivered
 /// and nothing that predates the follower is replayed.
 #[test]

@@ -24,17 +24,17 @@
 //! ## What `K(x)` keeps, and why every build's fold stays exact
 //!
 //! `K(x)` keeps, for every agent it does not prune, the agent's last
-//! record in `x` (and the sync anchor, below). The fold is "per agent, the
+//! record in `x`. The fold is "per agent, the
 //! maximum by position", so for any subsequence `S` of `x` in `x`'s order that holds each agent's last
 //! record, and any `y`: `fold(S ++ y) == fold(x ++ y)` (an agent with a
 //! record in `y` takes `y`'s last; any other takes its last in `S`, which
 //! is its last in `x`), and `fold(x ++ S ++ y) == fold(x ++ y)` (the same
 //! record comes last), which makes segments followed by the next segment
-//! (or an undone rotation) fold like the history they came from. There is
+//! fold like the history they came from. There is
 //! only one fold here, old builds included, so there is nothing more to
 //! keep. The proptests `rotation_is_exact_for_every_fold` and
 //! `kept_lines_appended_again_change_nothing` check this over repeated
-//! rotations at random points of logs as sync merges leave them.
+//! rotations at random points of logs with records out of order.
 //!
 //! ## Pruning
 //!
@@ -50,8 +50,8 @@
 //! `expires_in_secs` and the same "ago" (each comes from the same record,
 //! kept verbatim), and the TUI overlays the same messages.
 //!
-//! Every record, not just the last: a union merge can bring back lines a
-//! rotation deleted ("Git sync" in `core::claims`), in their order but
+//! Every record, not just the last: a merge made outside rite can bring back
+//! lines a rotation deleted, in their order but
 //! without the pruned last record that superseded them. Such a line is a
 //! record of `x`, so if its agent was pruned it is not shown either
 //! (`lines_a_merge_brings_back_show_nothing`). A rule on the last record
@@ -61,25 +61,13 @@
 //!
 //! What pruning gives up is the analogue of claims' stale merged record.
 //! Say another host sets a status for an agent this host pruned, and this
-//! host's union merge writes that host's lines first. Unrotated, this
+//! host's merge writes that host's lines first. Unrotated, this
 //! host's days-old records of the agent would follow it and hide it; with
 //! them pruned, the new status is the agent's last record and shows. The
 //! difference only ever shows the status the agent most recently set.
 //!
 //! Nothing lists statuses from further back than [`recent`], so no
 //! listing reads the segments. They are history for an operator.
-//!
-//! ## Git sync, rites that predate the fence
-//!
-//! Exactly as for claims (`core::claims`, "Git sync"): rotation keeps the
-//! sync anchor, the last line of `statuses.jsonl` at the merge base of
-//! `HEAD` and `origin/main` (with its agent's last record, since a kept
-//! anchor line alone would fold as the agent's status), and refuses if it
-//! is not there; `rite sync pull` undoes this host's unpushed rotations of
-//! any rotatable log the remote rotated too; and the swap carries over
-//! whatever a pre-fence writer appended to the old inode. The argument
-//! there is about a fold that takes the last record by position, which is
-//! this one.
 //!
 //! ## When
 //!
@@ -136,14 +124,9 @@ pub fn prune_grace() -> Duration {
 
 /// Which records of the whole log `records` (in log order) a rotated log
 /// keeps: for every agent with a record shown at some time from
-/// `prune_before` on (every agent when `prune_before` is `None`, and the
-/// agent of every record at one of `anchors`), its last record; and every
-/// record at `anchors`. See the module docs ("Rotation", "Pruning").
-pub fn retained(
-    records: &[AgentStatusEntry],
-    anchors: &[usize],
-    prune_before: Option<DateTime<Utc>>,
-) -> Vec<bool> {
+/// `prune_before` on (every agent when `prune_before` is `None`), its last
+/// record. See the module docs ("Rotation", "Pruning").
+pub fn retained(records: &[AgentStatusEntry], prune_before: Option<DateTime<Utc>>) -> Vec<bool> {
     // Per agent: its last position, and whether any of its records is
     // still shown from `prune_before` on. That is whether it is shown at
     // `prune_before` itself: a status's window only closes.
@@ -154,19 +137,11 @@ pub fn retained(
         entry.0 = pos;
         entry.1 |= live;
     }
-    for &i in anchors {
-        if let Some(entry) = agents.get_mut(records[i].agent.as_str()) {
-            entry.1 = true;
-        }
-    }
     let mut keep = vec![false; records.len()];
     for &(last, live) in agents.values() {
         if live {
             keep[last] = true;
         }
-    }
-    for &i in anchors {
-        keep[i] = true;
     }
     keep
 }
@@ -184,11 +159,9 @@ pub struct Kept {
 fn plan(
     content: &[u8],
     prune_before: Option<DateTime<Utc>>,
-    anchor: Option<&[u8]>,
 ) -> std::result::Result<(Vec<u8>, Kept), String> {
     let (lines, records) = segments::parse_lines::<AgentStatusEntry>(content)?;
-    let anchors = segments::anchor_positions(&lines, anchor, "statuses.jsonl")?;
-    let keep = retained(&records, &anchors, prune_before);
+    let keep = retained(&records, prune_before);
     let all: std::collections::HashSet<&str> = records.iter().map(|r| r.agent.as_str()).collect();
     let kept: std::collections::HashSet<&str> = records
         .iter()
@@ -206,21 +179,10 @@ fn plan(
 
 /// Rotate the statuses log at `path` (module docs, "Rotation"): seal all
 /// of it as the next segment and keep each shown agent's latest record.
-/// `anchor` is called under the locks and returns the sync anchor, `None`
-/// when the data directory does not sync.
-pub fn rotate<A>(path: &Path, wait: Wait, now: DateTime<Utc>, anchor: A) -> Result<Rotated<Kept>>
-where
-    A: FnOnce() -> Result<Option<Vec<u8>>>,
-{
-    segments::rotate(path, wait, anchor, |content, anchor| {
-        plan(content, Some(now - prune_grace()), anchor)
+pub fn rotate(path: &Path, wait: Wait, now: DateTime<Utc>) -> Result<Rotated<Kept>> {
+    segments::rotate(path, wait, |content| {
+        plan(content, Some(now - prune_grace()))
     })
-}
-
-/// The anchor [`rotate`] needs in a data directory synced with git: the last
-/// line of `statuses.jsonl` at the merge base of `HEAD` and `origin/main`.
-pub fn sync_anchor(data_dir: &Path) -> Result<Option<Vec<u8>>> {
-    crate::sync::git::merge_base_last_line(data_dir, "statuses.jsonl")
 }
 
 /// Suggested threshold for automatic rotation once an operator opts in:
@@ -232,8 +194,7 @@ pub const SUGGESTED_ROTATE_BYTES: u64 = 1024 * 1024;
 pub const ROTATE_BYTES_ENV: &str = "RITE_STATUSES_ROTATE_BYTES";
 
 /// The automatic rotation threshold in bytes, `0` for never. Off by
-/// default, for the reason `core::claims::rotate_bytes` gives: rotation
-/// rewrites a log `rite sync` shares and commits it.
+/// default, for the reason `core::claims::rotate_bytes` gives.
 pub fn rotate_bytes() -> u64 {
     std::env::var(ROTATE_BYTES_ENV)
         .ok()
@@ -291,7 +252,7 @@ fn maybe_rotate(path: &Path, now: DateTime<Utc>) {
     };
     let Some(outcome) = segments::retry_while_busy(
         data_dir,
-        || rotate(path, Wait::Try, now, || sync_anchor(data_dir)),
+        || rotate(path, Wait::Try, now),
         |r| matches!(r, Rotated::Busy),
     ) else {
         return;
@@ -304,7 +265,6 @@ fn maybe_rotate(path: &Path, now: DateTime<Utc>) {
                 records_after = sealed.plan.records_after,
                 "rotated statuses log"
             );
-            crate::sync::auto_commit::auto_commit_after_rotation(data_dir, &sealed.segment);
         }
         Ok(Rotated::Busy) => {
             tracing::debug!("statuses log not rotated: the data directory stayed busy");
@@ -442,13 +402,11 @@ mod tests {
 
     /// Rotate in memory the way [`rotate`] does, through [`plan`] on the
     /// log's bytes, at each of `cuts` (record counts, sorted and clamped),
-    /// each with its own `prune_before` when `prune` is set. The line at
-    /// `pin`, if the active log has one, is the sync anchor. Returns the
+    /// each with its own `prune_before` when `prune` is set. Returns the
     /// active log and the segments, oldest first.
     fn rotate_at(
         log: &[AgentStatusEntry],
         cuts: &[(usize, i64)],
-        pin: Option<usize>,
         prune: bool,
     ) -> (Vec<AgentStatusEntry>, Vec<Vec<AgentStatusEntry>>) {
         let mut cuts: Vec<(usize, i64)> =
@@ -463,9 +421,8 @@ mod tests {
             if active.is_empty() {
                 continue;
             }
-            let anchor = pin.and_then(|p| active.get(p)).map(line);
             let prune_before = prune.then(|| t0() + Duration::seconds(prune_at));
-            let (kept, _) = plan(&lines_of(&active), prune_before, anchor.as_deref()).unwrap();
+            let (kept, _) = plan(&lines_of(&active), prune_before).unwrap();
             sealed.push(std::mem::replace(&mut active, parse(&kept)));
         }
         active.extend_from_slice(&log[from..]);
@@ -478,14 +435,13 @@ mod tests {
 
     proptest! {
         /// fold(K(x) ++ y) == fold(x ++ y) for this build's fold and 0.35.1's,
-        /// over repeated rotations, with or without a sync anchor.
+        /// over repeated rotations.
         #[test]
         fn rotation_is_exact_for_every_fold(
             log in arb_log(),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
         ) {
-            let (active, _) = rotate_at(&log, &cuts, pin, false);
+            let (active, _) = rotate_at(&log, &cuts, false);
             prop_assert_eq!(new_fold(&active), new_fold(&log));
             prop_assert_eq!(old_fold(&active), old_fold(&log));
         }
@@ -496,10 +452,9 @@ mod tests {
         fn pruning_never_changes_what_is_shown(
             log in arb_log(),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
             later in pvec(0i64..6 * 86_400, 1..6),
         ) {
-            let (active, _) = rotate_at(&log, &cuts, pin, true);
+            let (active, _) = rotate_at(&log, &cuts, true);
             let from = t0() + Duration::seconds(cuts.iter().map(|&(_, p)| p).max().unwrap());
             // Random times, and both sides of every window's end.
             let mut times: Vec<DateTime<Utc>> =
@@ -520,23 +475,21 @@ mod tests {
         }
 
         /// Segments, oldest first, then the active log fold like the
-        /// history, and so does an undone rotation: kept lines appended
-        /// again after the lines they were copied from change nothing.
+        /// history: kept lines appended again after the lines they were copied from change nothing.
         #[test]
         fn kept_lines_appended_again_change_nothing(
             log in arb_log(),
             cuts in arb_cuts(),
-            pin in proptest::option::of(0usize..40),
             prune in any::<bool>(),
         ) {
-            let (active, sealed) = rotate_at(&log, &cuts, pin, prune);
+            let (active, sealed) = rotate_at(&log, &cuts, prune);
             let mut all: Vec<AgentStatusEntry> = sealed.concat();
             all.extend(active);
             prop_assert_eq!(new_fold(&all), new_fold(&log));
             prop_assert_eq!(old_fold(&all), old_fold(&log));
         }
 
-        /// A union merge can bring back lines a rotation deleted, in their
+        /// A merge can bring back lines a rotation deleted, in their
         /// order ("Pruning"): any subsequence of `x` that holds `K(x)`,
         /// then `y`, shows what `x ++ y` shows from `prune_before` on.
         #[test]
@@ -550,8 +503,8 @@ mod tests {
             let prune_before = t0() + Duration::seconds(prune_at);
             prop_assume!(!x.is_empty());
             // What rotate() would keep, through its own plan.
-            let kept = parse(&plan(&lines_of(&x), Some(prune_before), None).unwrap().0);
-            let keep = retained(&x, &[], Some(prune_before));
+            let kept = parse(&plan(&lines_of(&x), Some(prune_before)).unwrap().0);
+            let keep = retained(&x, Some(prune_before));
             prop_assert_eq!(
                 lines_of(&kept),
                 lines_of(&x.iter().zip(&keep).filter(|(_, k)| **k).map(|(r, _)| r.clone()).collect::<Vec<_>>())
@@ -630,7 +583,7 @@ mod tests {
         // Three days on: the old statuses left the window a day ago, plus
         // the grace; keeper's runs for a week.
         let now = t0() + Duration::days(3) + Duration::seconds(100);
-        let Rotated::Done(r) = rotate(&path, Wait::Block, now, || Ok(None)).unwrap() else {
+        let Rotated::Done(r) = rotate(&path, Wait::Block, now).unwrap() else {
             panic!()
         };
         assert_eq!(r.segment, dir.path().join("statuses.1.jsonl"));
@@ -660,7 +613,7 @@ mod tests {
         let records = log.clone();
         let end = t0() + Duration::seconds(1_000) + recent();
         let kept_agents = |prune_before| -> Vec<String> {
-            let keep = retained(&records, &[], Some(prune_before));
+            let keep = retained(&records, Some(prune_before));
             let mut agents: Vec<String> = records
                 .iter()
                 .zip(keep)
@@ -680,7 +633,7 @@ mod tests {
         let path = dir.path().join("statuses.jsonl");
         std::fs::write(&path, lines_of(&log)).unwrap();
         let now = end + prune_grace() - Duration::nanoseconds(1);
-        let Rotated::Done(_) = rotate(&path, Wait::Block, now, || Ok(None)).unwrap() else {
+        let Rotated::Done(_) = rotate(&path, Wait::Block, now).unwrap() else {
             panic!()
         };
         let active: Vec<String> = parse(&std::fs::read(&path).unwrap())
@@ -691,49 +644,12 @@ mod tests {
     }
 
     #[test]
-    fn rotate_keeps_the_sync_anchor_and_its_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("statuses.jsonl");
-        let log = history();
-        std::fs::write(&path, lines_of(&log)).unwrap();
-        // The merge base ended at old-3's first status, long superseded.
-        let anchor = line(&log[9]);
-        let now = t0() + Duration::days(3) + Duration::seconds(100);
-        let Rotated::Done(_) =
-            rotate(&path, Wait::Block, now, || Ok(Some(anchor.clone()))).unwrap()
-        else {
-            panic!()
-        };
-        let active = parse(&std::fs::read(&path).unwrap());
-        assert_eq!(
-            lines_of(&active),
-            [line(&log[9]), line(&log[11]), line(&log[151])].concat(),
-            "the anchor, its agent's latest after it, and keeper's"
-        );
-        assert_eq!(new_fold(&active)["old-3"], new_fold(&log)["old-3"]);
-
-        // An anchor that is not in the log refuses the rotation.
-        let before = std::fs::read(&path).unwrap();
-        let Rotated::Skipped(reason) =
-            rotate(&path, Wait::Block, now, || Ok(Some(b"{}".to_vec()))).unwrap()
-        else {
-            panic!()
-        };
-        assert!(
-            reason.contains("statuses.jsonl at the merge base"),
-            "{reason}"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
     fn rotate_skips_when_less_than_half_would_go() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("statuses.jsonl");
         let log: Vec<_> = AGENTS.iter().map(|a| set(a, 0, 10 * 86_400)).collect();
         std::fs::write(&path, lines_of(&log)).unwrap();
-        let Rotated::Skipped(reason) = rotate(&path, Wait::Block, t0(), || Ok(None)).unwrap()
-        else {
+        let Rotated::Skipped(reason) = rotate(&path, Wait::Block, t0()).unwrap() else {
             panic!()
         };
         assert!(reason.contains("half"), "{reason}");

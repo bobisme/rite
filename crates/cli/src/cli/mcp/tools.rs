@@ -9,7 +9,6 @@ use rite_chat_core::{
     mentions::MentionFilter,
     post,
     storage::jsonl::read_records,
-    sync::auto_commit::{auto_commit_after_claim, auto_commit_after_release},
 };
 
 pub(super) fn catalog() -> Vec<Value> {
@@ -258,7 +257,6 @@ impl Server<'_> {
                         && set.conflicts(&claim.patterns, None, now).is_empty())?,
                     "Claim conflict"
                 );
-                auto_commit_after_claim(env.paths.data_dir(), &claim.patterns);
                 Ok(json!({"id":claim.id,"patterns":claim.patterns,"expires_at":claim.expires_at}))
             }
             "release" => {
@@ -273,7 +271,6 @@ impl Server<'_> {
                         && latest.get(id) == Some(claim))?,
                     "Claim changed"
                 );
-                auto_commit_after_release(env.paths.data_dir(), arg("id"));
                 Ok(json!({"released":id}))
             }
             _ => unreachable!(),

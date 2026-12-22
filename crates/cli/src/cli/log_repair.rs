@@ -7,26 +7,13 @@
 //! record of that type carries (the "key fields" the possibly-newer-format
 //! heuristic looks for).
 //!
-//! # Where quarantined lines go, and why they do not sync
+//! # Where quarantined lines go
 //!
 //! `<data>/local/quarantine/<log>.quarantine.jsonl`, for example
 //! `local/quarantine/claims.jsonl.quarantine.jsonl` and
-//! `local/quarantine/channels/general.jsonl.quarantine.jsonl`.
-//!
-//! - A quarantined line is crash residue, not data: it does not belong in
-//!   other hosts' stores. The *removal* does sync, as an ordinary commit of
-//!   the rewritten log, so every host that pulled the damaged line also
-//!   pulls its removal.
-//! - `local/` is the one path that never syncs in every store, including
-//!   stores whose `.gitignore` predates any rule we could add now: `sync
-//!   init` ignores it, `sync commit` untracks it, and doctor fails if it is
-//!   tracked. A new `*.quarantine` ignore rule would only reach newly
-//!   initialised stores, and `sync commit` (`git add -A`) would commit the
-//!   quarantine everywhere else.
-//! - Not beside the log: a `channels/<name>.jsonl.quarantine.jsonl` would
-//!   be listed as a channel. `local/quarantine/` already holds what `sync
-//!   pull` moves aside; these names cannot collide with its timestamped
-//!   directories.
+//! `local/quarantine/channels/general.jsonl.quarantine.jsonl`. Not beside the
+//! log: a `channels/<name>.jsonl.quarantine.jsonl` would be listed as a
+//! channel.
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -320,24 +307,6 @@ pub fn run(env: &Env, format: OutputFormat, apply: bool, only: &[String]) -> Res
             }
             report.lines.push(DamagedLineReport::of(&log.name, d));
         }
-    }
-
-    // The rewrite is history-visible in a synced store: commit it like any
-    // other write, so peers pull the removal. Host-local logs never sync.
-    let synced: Vec<&str> = rewritten
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !name.starts_with("local/"))
-        .collect();
-    if !synced.is_empty() {
-        crate::sync::git::commit_files(
-            &data_dir,
-            &synced,
-            &format!(
-                "fix: quarantine damaged lines in {} (rite doctor --repair)",
-                synced.join(", ")
-            ),
-        )?;
     }
 
     match format {

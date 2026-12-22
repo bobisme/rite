@@ -455,8 +455,7 @@ fn locate_thread_channel(env: &Env, anchor: Ulid, preferred: &str) -> Result<Str
 
     Err(anyhow!(
         "Message {} is not in #{} or any other channel.\n\n\
-         It may not have synced to this machine yet, or it may have been deleted.\n\
-         Try: rite sync pull",
+         It may have been deleted, or written to another data directory.",
         anchor,
         preferred
     ))
@@ -479,7 +478,7 @@ fn read_thread(
     let thread = collect_thread(&all, anchor).ok_or_else(|| {
         anyhow!(
             "Message {} is not in #{}.\n\n\
-             It may have been deleted, or it may not have synced here yet.",
+             It may have been deleted.",
             anchor,
             channel
         )
@@ -496,7 +495,7 @@ fn read_thread(
     let mut advice = Vec::new();
     if let Some(missing) = thread.missing_parent {
         advice.push(format!(
-            "thread is a fragment: parent {} is not in #{} (try: rite sync pull)",
+            "thread is a fragment: parent {} is not in #{}",
             missing, channel
         ));
     }

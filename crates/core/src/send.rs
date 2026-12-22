@@ -54,7 +54,7 @@ pub struct SendResult {
 /// Send a message with pre-parsed Attachment structs (for Telegram bridge).
 ///
 /// Goes through the same post pipeline as `rite send`: the message fires
-/// hooks, is pushed into live sessions it addresses, and is auto-committed.
+/// hooks and is pushed into live sessions it addresses.
 #[instrument(skip(message, _meta, labels, attachments), fields(target = %target, no_hooks))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_attachments(

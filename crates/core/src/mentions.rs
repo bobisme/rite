@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(position(&cursors, "general"), end);
     }
 
-    /// A replacement with a new inode and greater length, as git sync or a
+    /// A replacement with a new inode and greater length, as a git merge or a
     /// backup copied back produces.
     #[test]
     fn a_longer_replacement_file_is_rescanned_and_only_new_messages_delivered() {

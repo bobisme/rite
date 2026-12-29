@@ -17,7 +17,7 @@ const writers: string[] = []
 const readers: string[] = []
 const started = Date.now()
 const log = (...args: unknown[]) => console.log(`${((Date.now() - started) / 1000).toFixed(1)}s`, ...args)
-const until = AbortSignal.timeout(180_000)
+const until = AbortSignal.timeout(240_000)
 const channel = "handoff"
 let busy = Promise.withResolvers<void>()
 let release = Promise.withResolvers<void>()
@@ -63,6 +63,7 @@ function scripted(text: string, tools: any[]) {
   if (text === "Bad status") return { tool: "rite_status", args: { action: "set", message: "bad\nstatus" } }
   if (text === "Clear activity") return { tool: "rite_status", args: { action: "clear" } }
   if (text === "Find listeners") return { tool: "rite_agents", args: { channel: "ward-next", project: "ward-next" } }
+  if (text === "Find everyone") return { tool: "rite_agents", args: { channel: "recovery" } }
   if (text === "Notify project") return { tool: "rite_send", args: { channel: "ward-next", text: "Pod up: pod-42@ssh.example.org" } }
   if (text === "Notify peer") return { tool: "rite_send", args: { channel: "ward-next", peer: "operator", text: "FYI: ready?" } }
   if (text === "Retry ask") return { tool: "rite_ask", args: { peer: "operator", text: "Check @someone?" } }
@@ -315,6 +316,7 @@ const { presence } = await import(new URL("./rpc.js", `file://${process.env.RITE
 let heartbeat: (input: { sessionID: string }) => Promise<boolean>
 const legacy = new Set<string>()
 let overlap: any
+let beforeSave: ((value: any) => Promise<void>) | undefined
 const open = () => OpenCode.create({
   database: { path: `${scratch}/host.sqlite` }, fetch: provider,
   models: { snapshot: false, fetch: false }, config: { project: false, claude: false },
@@ -325,13 +327,16 @@ const open = () => OpenCode.create({
       if (input.prefix.startsWith("bindings/") && input.prefix !== "bindings/") {
         const crash = page.entries.find((e: any) => e.value.agent === "crash-test")
         // Set the deadline at the scan boundary, independent of host boot time.
-        if (crash) rite("crash-test", "sessions", "renew", "--attachment", crash.value.attachment, "--ttl", "1s")
+        // Stopped bindings keep their record, so check it is still attached.
+        if (crash && rite("crash-test", "sessions", "list", "--name", "crash-test").sessions.length)
+          rite("crash-test", "sessions", "renew", "--attachment", crash.value.attachment, "--ttl", "1s")
       }
       // An evicted instance finished saving while its successor was scanning.
       return { ...page, entries: page.entries.map((entry: any) =>
         overlap && entry.value.sleeping && entry.value.attachment === overlap.attachment
           ? { ...entry, value: structuredClone(overlap) } : entry) }
-    }, set: (key: string, value: any) => {
+    }, set: async (key: string, value: any) => {
+      await beforeSave?.(value)
       // Simulate a crash: the wrapper below also skips the CLI detach.
       if (["crash-test", "crash-replaced"].includes(value.agent) && value.sleeping) return
       if (value.agent === "reload-test" && !value.sleeping) overlap = structuredClone(value)
@@ -572,8 +577,19 @@ async function deterministic() {
     await wait(sessionID)
     if (agent === "cancel") {
       await Bun.sleep(1300)
-      assert.equal(rite(agent, "sessions", "list").sessions[0].attachment_id, attachment)
-      assert.equal((await notices(sessionID)).length, 0)
+      const live = () => rite(agent, "sessions", "list").sessions[0]
+      if (live()) {
+        assert.equal(live().attachment_id, attachment)
+        assert.equal((await notices(sessionID)).length, 0)
+      } else {
+        // Delivery began just before the interrupt event arrived. That drops
+        // the message and the attachment, but never the name.
+        await host.sessions.prompt({ sessionID, text: "Check identity" })
+        await wait(sessionID)
+        assert.equal(live()?.agent, agent)
+        assert.equal(live().session, sessionID)
+        log("interrupt raced a delivery; name returned on the next prompt")
+      }
       await command(sessionID, "off")
       continue
     }
@@ -689,6 +705,7 @@ async function deterministic() {
   await notifications()
   await terminalReload()
   await leaseRecovery()
+  await serverOverlap()
   await publicStatus()
   await taskContinuation()
   assert(closings > 10)
@@ -796,6 +813,11 @@ async function leaseRecovery() {
   assert.equal(row("lease-reload")?.occupancy, "held")
   assert.equal((await notices(ids.get("reload")!)).length, 0)
   await command(ids.get("reload")!, "off")
+  // The question is dropped, but the session must keep its name.
+  await prompt("waiting")
+  assert.equal(row("lease-waiting")?.occupancy, "held")
+  assert.deepEqual((await status(ids.get("waiting")!)).waiting, [])
+  await command(ids.get("waiting")!, "off")
   for (const key of ["off", "detach", "waiting"]) {
     await heartbeat({ sessionID: ids.get(key)! })
     await prompt(key)
@@ -809,6 +831,130 @@ async function leaseRecovery() {
   assert.equal(row("lease-conflict")?.session, ids.get("conflict"))
   await command(ids.get("conflict")!, "off")
   log("lease recovery on prompt, heartbeat, resumed root and reload; detach, off and conflicts respected")
+}
+
+// A restarted OpenCode service can load while the old one is still closing.
+async function serverOverlap() {
+  const row = (name: string) => rite("bob", "sessions", "list", "--name", name).sessions[0]
+  const ids = new Map<string, string>()
+  for (const key of ["idle", "asking", "opted-out"]) {
+    const sessionID = await create(`overlap ${key}`)
+    ids.set(key, sessionID)
+    await command(sessionID, "off")
+    await command(sessionID, `on overlap-${key} -c recovery`)
+    await heartbeat({ sessionID })
+  }
+  rite("overlap-asking", "send", "recovery", "@bob Which region?", "-L", "ask")
+  await eventually(async () => (await status(ids.get("asking")!)).waiting.length === 1)
+  const patterns = [...ids.keys()].map(key =>
+    `"sessions detach --attachment ${row(`overlap-${key}`).attachment_id}"`)
+  // Hold the old server between detaching each session and its next step.
+  const prior = process.env.PATH!
+  const wrapper = `${scratch}/overlap/rite`
+  await Bun.write(wrapper, `#!/bin/sh
+case "$5 $6 $7 $8" in
+${patterns.join("|")})
+  "$REAL_RITE" "$@" || exit 1
+  sleep 1
+  exit 0;;
+esac
+exec "$REAL_RITE" "$@"
+`)
+  chmodSync(wrapper, 0o700)
+  process.env.REAL_RITE = Bun.which("rite")!
+  process.env.PATH = `${scratch}/overlap:${prior}`
+  const previous = host
+  try {
+    host = await open()
+    await host.command.list({ location: { directory: dir } })
+    await status(ids.get("idle")!)
+    let closed = false
+    const closing = previous.close().finally(() => { closed = true })
+    while (!closed) {
+      for (const key of ["idle", "asking"]) await heartbeat({ sessionID: ids.get(key)! })
+      await Bun.sleep(100)
+    }
+    await closing
+    // Opt out on one server while another is part way through waking.
+    const sessionID = ids.get("opted-out")!
+    assert(!row("overlap-opted-out"))
+    const other = await open()
+    try {
+      await other.command.list({ location: { directory: dir } })
+      let raced = false
+      beforeSave = async value => {
+        if (raced || value?.agent !== "overlap-opted-out" || value.sleeping) return
+        raced = true
+        await other.sessions.command({ sessionID, name: "rite", text: "off" })
+        await other.sessions.command({ sessionID, name: "rite", text: "on overlap-renamed -c recovery" })
+      }
+      await host.sessions.prompt({ sessionID, text: "Check identity" })
+      await wait(sessionID)
+      assert(raced)
+      beforeSave = undefined
+      const renamed = row("overlap-renamed")?.attachment_id
+      assert(renamed, "a wake in progress must not undo /rite on")
+      assert(!row("overlap-opted-out"), "a wake in progress must not undo /rite off")
+    } finally {
+      beforeSave = undefined
+      await other.close()
+    }
+    await host.sessions.prompt({ sessionID, text: "Check identity" })
+    await wait(sessionID)
+    assert.equal(row("overlap-renamed")?.session, sessionID, "the newer name must survive a restart")
+    assert(!row("overlap-opted-out"))
+    await command(sessionID, "off")
+    // Closing it retired both names. Leave one held by an attachment its
+    // record doesn't mention, as a stale write or a crash would.
+    rite("overlap-idle", "sessions", "attach", "--harness", "opencode", "--kind", "stream", "--session", ids.get("idle")!)
+  } finally {
+    process.env.PATH = prior
+    delete process.env.REAL_RITE
+  }
+  for (const key of ["idle", "asking"]) {
+    const sessionID = ids.get(key)!, name = `overlap-${key}`
+    await host.sessions.prompt({ sessionID, text: "Check identity" })
+    await wait(sessionID)
+    assert(JSON.stringify(await context(sessionID)).includes(`${name}:${name}:${name}`), `${key} lost its name`)
+    assert.equal(row(name).session, sessionID)
+  }
+  await host.sessions.prompt({ sessionID: ids.get("opted-out")!, text: "Check identity" })
+  await wait(ids.get("opted-out")!)
+  assert(!row("overlap-opted-out"), "opt-out must survive a server overlap")
+  const found = await context(ids.get("idle")!)
+  await host.sessions.prompt({ sessionID: ids.get("idle")!, text: "Find everyone" })
+  await wait(ids.get("idle")!)
+  assert(JSON.stringify((await context(ids.get("idle")!)).slice(found.length)).includes("overlap-asking"),
+    "rite_agents must list a session that returned")
+  // Two servers wake the same session at once. Hold the first one's record
+  // until the second has taken over, then crash-restart from what is stored.
+  const contested = ids.get("idle")!
+  await restart()
+  assert(!row("overlap-idle"))
+  const rival = await open()
+  try {
+    await rival.command.list({ location: { directory: dir } })
+    let held = false
+    beforeSave = async value => {
+      if (held || value?.agent !== "overlap-idle" || value.sleeping) return
+      held = true
+      await rival.sessions.prompt({ sessionID: contested, text: "Check identity" })
+      await eventually(() => row("overlap-idle")?.attachment_id !== value.attachment)
+      await Bun.sleep(500)
+    }
+    await host.sessions.prompt({ sessionID: contested, text: "Check identity" })
+    await wait(contested)
+    assert(held)
+  } finally {
+    beforeSave = undefined
+    await rival.close()
+  }
+  await restart()
+  await host.sessions.prompt({ sessionID: contested, text: "Check identity" })
+  await wait(contested)
+  assert.equal(row("overlap-idle")?.session, contested, "racing servers lost the name")
+  for (const key of ["idle", "asking"]) await command(ids.get(key)!, "off")
+  log("overlapping servers kept names, including one with a pending question; explicit off stayed off")
 }
 
 async function publicStatus() {

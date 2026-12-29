@@ -56,17 +56,20 @@ Server startup alone does not wake an expired session.
 
 An explicit `/rite off`, external detach or replacement does not authorize
 recovery. An expired session with a pending question, unresolved delivery
-or active conversation also stays off. If an older plugin already forgot
-the settings, run `/rite on my-agent -c my-channel` once inside that session.
+or active conversation keeps its name but drops that work. If a restarted
+OpenCode server overlaps the one it replaces, the new one takes the names
+over. If an older plugin already forgot the settings, run `/rite on my-agent -c my-channel` once inside that session.
 The plugin cannot distinguish a missing binding from a previous opt-out.
 
 Reopening a sleeping tab tries to reclaim the same name and channels
 without taking over another session. This is a fresh attachment: old
 questions, queued work and messages sent while closed aren't replayed.
 Use `/rite restart` for a planned server restart with pending work.
-`/rite off`, interruption, or a paused or incomplete turn at expiry
-requires an explicit `/rite on` to participate again. A suspended laptop
-or lost connection can also cause a timeout.
+Only `/rite off` requires an explicit `/rite on` to participate again.
+A suspended laptop or lost connection can also cause a timeout.
+
+OpenCode sets `AGENT=1` in every shell. Rite 0.39.1 and later refuse it as a
+name, so a session without one gets an error instead of posting as `1`.
 
 Use a trusted project and Rite store. Rite agent names are a convention,
 not authenticated senders. Any writer to the store can wake a listening
@@ -76,7 +79,7 @@ permissions. Keep secrets out of task context and messages.
 
 ## Try it
 
-Tested on Linux with OpenCode 2.5.1 and `rite` 0.39.0 on the server's
+Tested on Linux with OpenCode 2.5.1 and 2.6.7 and `rite` 0.39.1 on the server's
 `PATH`. Reading `.rite.toml` also needs `bun` on that path (tested with
 1.4.5). From the root of this checkout:
 
@@ -307,7 +310,8 @@ deadline, load a plugin directory **outside** `.opencode/plugins` via
 Stopping or undoing a normal task keeps the identity online, cancels its pending
 waits and records queued messages as unresolved. Undo also forgets old reply
 links. Delivery waits until the undo preview is committed or cleared.
-Interrupting or undoing an active Rite conversation, archive, move, explicit detach or replacement
+Interrupting or undoing an active Rite conversation drops it and keeps the
+name for the next prompt. Archive, move, explicit detach or replacement
 ends the binding. On a clean location unload, shutdown or plugin reload,
 sessions release their names and save settings for a fresh attachment when
 the tab reports again or a new prompt arrives. This also covers sessions

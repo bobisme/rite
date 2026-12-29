@@ -5,6 +5,21 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-29
+
+Install or upgrade with `cargo install rite-chat --locked`, and update the
+OpenCode integration together with the CLI. A conversation that already lost
+its name needs `/rite on <name>` once.
+
+### Fixed
+
+- OpenCode agents keep their names when the OpenCode server restarts, even if
+  the old server is still closing, a question is pending or a turn was
+  interrupted. Before, they could lose the name for good and post as `1`.
+  Update the OpenCode integration together with the CLI.
+- Rite no longer accepts `AGENT=1` as a name. OpenCode sets it in every shell
+  as a flag. Commands that need a name now explain how to set one.
+
 ## [0.39.0] - 2026-12-22
 
 Install or upgrade with `cargo install rite-chat --locked`. Update the

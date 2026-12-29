@@ -119,6 +119,28 @@ async function occupancy(state) {
 }
 const owns = async state => await occupancy(state) === "held"
 
+// Servers can overlap and storage has no compare-and-set, so no two of them
+// may write the same key with different intent:
+// - the session's record is written only by /rite on (or the first start)
+// - current/<origin> by a return to the binding that record started
+// - state/, retired/ and forgotten/<attachment> only about that attachment;
+//   forgotten outranks retired, which outranks state. forgotten/<origin>
+//   ends every attachment that came from the same opt-in
+// A slow server can then never overwrite a newer opt-in or attachment.
+const currentKey = origin => `current/${origin}`
+const stateKey = attachment => `state/${attachment}`
+const retiredKey = attachment => `retired/${attachment}`
+const forgottenKey = attachment => `forgotten/${attachment}`
+async function load(storage, key) {
+  const record = await storage.get(key)
+  if (!record?.attachment) return record
+  const origin = record.attachment
+  if (await storage.get(forgottenKey(origin))) return
+  const latest = await storage.get(currentKey(origin)) ?? record
+  if (await storage.get(forgottenKey(latest.attachment))) return
+  return { ...await storage.get(retiredKey(latest.attachment)) ?? await storage.get(stateKey(latest.attachment)) ?? latest, origin }
+}
+
 async function file(state, channel) {
   try {
     const info = await lstat(join(state.store, "channels", channel + ".jsonl"))
@@ -192,8 +214,10 @@ async function agents(ctx, state, { channel, project }) {
   let after
   do {
     const page = await ctx.storage.scan({ prefix: "bindings/", after })
-    for (const { value: s } of page.entries) {
-      const binding = live.get(s.attachment)
+    for (const { key, value } of page.entries) {
+      // A returned session's live attachment isn't in its opt-in record.
+      const s = state.harness === "pi" ? value : await load(ctx.storage, key)
+      const binding = live.get(s?.attachment)
       if (!binding || binding.agent !== s.agent || binding.session !== s.sessionID || s.store !== state.store ||
           s.sessionID === state.sessionID || s.sleeping || s.paused || s.restartUntil || !s.channels) continue
       const channels = watched(s)
@@ -438,7 +462,7 @@ class Conversation {
   async save(sending = false) {
     try {
       if (!sending && (!this.s.active || this.s.paused)) await this.release(!this.s.active)
-      await this.ctx.storage.set(this.key, this.s)
+      await this.ctx.storage.set(this.s.harness === "pi" ? this.key : stateKey(this.s.attachment), this.s)
     } catch (error) {
       this.s.paused = "Storage error. Check the session and channel before rebinding."
       throw error
@@ -510,8 +534,14 @@ class Conversation {
     const s = this.s
     const state = await occupancy(s)
     if (state === "held") return true
+    // The plugin leaves a note before every detach of its own. Without one,
+    // someone else ended this attachment, wherever the record points now.
+    if (state !== "lapsed" && !await this.handedOff()) {
+      await this.stop()
+      return false
+    }
     // An overlapping location may already have completed the handoff.
-    const saved = await this.ctx.storage.get(this.key)
+    const saved = await load(this.ctx.storage, this.key)
     if (!saved || saved.attachment !== s.attachment || saved.sessionID !== s.sessionID ||
         saved.agent !== s.agent || saved.root !== s.root || saved.store !== s.store) {
       this.stopped = true
@@ -529,10 +559,10 @@ class Conversation {
     const s = this.s
     if (this.stopped) return
     if (s.restartUntil) {
-      if (Date.now() >= s.restartUntil) return this.stop()
+      if (Date.now() >= s.restartUntil) return this.sleep()
       if (this.handoff) return
       // Only a new instance may consume an explicit, one-shot handoff.
-      if (!await owns(s)) return this.stop()
+      if (!await owns(s)) return this.sleep()
       await this.renewTerminal()
       s.restartUntil = null
       await this.save()
@@ -596,7 +626,7 @@ class Conversation {
       const index = messages.findIndex(m => m.id === item.notice)
       if (index >= 0) {
         const idle = messages.slice(index + 1).find(m => m.type === "idle")
-        if (idle?.outcome === "interrupted") return this.stop()
+        if (idle?.outcome === "interrupted") return this.sleep()
         if (idle?.outcome !== "succeeded") {
           s.paused = `Incomplete turn at ${item.id}; inspect the session before rebinding.`
           return this.save()
@@ -714,35 +744,54 @@ class Conversation {
     await this.clearActivity()
     try {
       await this.release(false)
-      await this.ctx.storage.remove(this.key)
+      await this.forget()
     } finally {
       await rite(this.s, "sessions", "detach", "--attachment", this.s.attachment)
     }
   }
 
   // A fresh tab heartbeat or prompt can reclaim the name, never old conversation
-  // authority. An explicit stop, replacement or uncertain turn stays off.
+  // authority. Pending work is dropped, but only an explicit stop, external
+  // detach or replacement forgets the name.
   async sleep(completed = false, state) {
     const s = this.s
     await this.clearActivity()
-    if (s.harness === "pi" || s.paused || s.active || s.resume || s.restartUntil)
-      return this.stop()
+    if (s.harness === "pi") return this.stop()
     state ??= await occupancy(s)
-    if (state !== "held" && (state !== "lapsed" || s.lease || s.unresolved.length || Object.keys(s.waits).length))
-      return this.stop()
+    if (state !== "held" && state !== "lapsed") {
+      if (!await this.handedOff()) return this.stop()
+      // Another server already retired this attachment.
+      this.stopped = true
+      return
+    }
     await advertise(s, false)
     await this.release(false)
-    const result = await rite(s, "sessions", "detach", "--attachment", s.attachment)
-    // A replacement can win after owns(). A stale detach exits zero too;
-    // only our conditional retirement and claim release authorize a return.
-    if (result.detached !== s.attachment || !result.released_claim) {
-      this.stopped = true
-      return this.ctx.storage.remove(this.key)
-    }
-    const { sessionID, root, agent, store, attachment, task, tuiSeen } = s
-    this.s = { sessionID, root, agent, store, attachment, task, tuiSeen, sleeping: true, completed,
+    const { sessionID, root, agent, store, attachment, origin, task, tuiSeen } = s
+    this.s = { sessionID, root, agent, store, attachment, origin, task, tuiSeen, sleeping: true, completed,
       channels: watched(s).map(channel => ({ channel })) }
-    await this.ctx.storage.set(this.key, this.s)
+    // Save before detaching. An overlapping server that sees the detached
+    // attachment must also see that this was a handoff, not an opt-out.
+    await this.ctx.storage.set(retiredKey(attachment), { ...this.s, key: this.key, at: Date.now() })
+    const result = await rite(s, "sessions", "detach", "--attachment", attachment)
+    if (result.detached === attachment && result.released_claim) return
+    // A stale detach exits zero too. If this session already returned on
+    // another server, its newer record stands. Otherwise someone else took
+    // over and this attachment must not come back.
+    this.stopped = true
+    const { sessions } = await rite(s, "sessions", "list", "--name", agent)
+    if (!sessions.some(x => x.session === sessionID && x.state === "attached")) await this.forget(false)
+  }
+
+  async handedOff() {
+    return this.s.harness !== "pi" && !!await this.ctx.storage.get(retiredKey(this.s.attachment))
+  }
+
+  // Never remove the shared record here: a newer attachment may own it.
+  async forget(optIn = true) {
+    const { harness, attachment, origin = attachment } = this.s
+    if (harness === "pi") return this.ctx.storage.remove(this.key)
+    for (const id of new Set(optIn ? [attachment, origin] : [attachment]))
+      await this.ctx.storage.set(forgottenKey(id), { key: this.key, attachment: id, at: Date.now() })
   }
 
   async restart() {
@@ -864,6 +913,10 @@ export async function setupRite(ctx, pi = false) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400) throw new Error("Invalid Rite timeoutSeconds")
     const add = (s, recovered = false) => bindings.set(s.sessionID,
       new Conversation(ctx, s, prefix + s.sessionID, timeout * 1000, recovered))
+    const savedBinding = sessionID => load(ctx.storage, prefix + sessionID)
+    // This marker outlives the attachment, so a server that was already
+    // waking the session can't undo it.
+    const optOut = sessionID => `off/${sessionID}`
     async function liveSession(sessionID) {
       const session = await ctx.session.get({ sessionID })
       if (session.time.archived || session.revert || session.location.directory !== ctx.location.directory ||
@@ -883,8 +936,10 @@ export async function setupRite(ctx, pi = false) {
     do {
       const page = await ctx.storage.scan({ prefix, after })
       const recoveries = []
-      for (const { key, value } of page.entries) {
-        if (value.store !== store || key !== prefix + value.sessionID) continue
+      for (const { key, value: record } of page.entries) {
+        if (record.store !== store || key !== prefix + record.sessionID) continue
+        const value = pi ? record : await load(ctx.storage, key)
+        if (!value) continue
         // Do not widen an older, explicitly single-peer opt-in on upgrade.
         if (value.peer && !value.channels) {
           await new Conversation(ctx, value, key, timeout * 1000).stop()
@@ -900,7 +955,7 @@ export async function setupRite(ctx, pi = false) {
             await new Conversation(ctx, value, key, timeout * 1000).stop()
             continue
           }
-          await ctx.storage.set(key, value)
+          await ctx.storage.set(pi ? key : stateKey(value.attachment), value)
         }
         value.project = projectName(ctx.location)
         // Give a reconnecting terminal one full window after a server crash.
@@ -912,11 +967,51 @@ export async function setupRite(ctx, pi = false) {
       await Promise.all(recoveries)
       after = page.next
     } while (after)
+    // Sweep what replaced attachments left behind. An ID that is neither the
+    // record's own nor its current one never comes back.
+    if (!pi) {
+      const expired = Date.now() - 86_400_000
+      for (const prefixed of ["retired/", "forgotten/"]) {
+        after = undefined
+        do {
+          const page = await ctx.storage.scan({ prefix: prefixed, after })
+          for (const { key, value } of page.entries) {
+            if (value.at > expired || !value.key?.startsWith(prefix)) continue
+            const origin = (await ctx.storage.get(value.key))?.attachment
+            if (origin === value.attachment ||
+                (origin && (await ctx.storage.get(currentKey(origin)))?.attachment === value.attachment)) continue
+            await ctx.storage.remove(currentKey(value.attachment))
+            await ctx.storage.remove(stateKey(value.attachment))
+            await ctx.storage.remove(key)
+          }
+          after = page.next
+        } while (after)
+      }
+    }
 
     async function command({ sessionID, prompt }) {
       const [operation, ...args] = prompt.text.trim().split(/\s+/)
       const c = current(sessionID)
-      if (operation === "off") return bindings.get(sessionID)?.stop()
+      if (operation === "off") {
+        if (pi) return bindings.get(sessionID)?.stop()
+        const token = randomInt(2 ** 47)
+        await ctx.storage.set(optOut(sessionID), token)
+        await adopt(sessionID)
+        const agent = bindings.get(sessionID)?.s.agent ?? "opencode"
+        try {
+          await bindings.get(sessionID)?.stop()
+        } finally {
+          // Another server may have attached this session in the meantime.
+          // /rite on clears the marker before attaching. If ours is still set
+          // after listing, everything listed predates any newer opt-in.
+          const { sessions } = await rite({ agent, store }, "sessions", "list")
+          if (await ctx.storage.get(optOut(sessionID)) === token) {
+            for (const x of sessions.filter(x => x.session === sessionID))
+              await rite({ agent, store }, "sessions", "detach", "--attachment", x.attachment_id)
+          }
+        }
+        return
+      }
       if (operation === "restart" && c) return c.restart()
       if (operation === "status" || !operation) {
         const s = c?.s
@@ -935,6 +1030,7 @@ export async function setupRite(ctx, pi = false) {
       }
       if (operation !== "on" || !isAbsolute(store) || prompt.text.length > 1000) throw new Error(usage)
       if (c) throw new Error("Already bound; use /rite off before rebinding")
+      if (!pi) await ctx.storage.remove(optOut(sessionID))
       await attach(sessionID, args)
     }
 
@@ -946,9 +1042,9 @@ export async function setupRite(ctx, pi = false) {
       const cursors = []
       const root = await rootOf(session)
       const lead = !pi && !agent && session.parentID && current(root)
-      const prefix = lead && actor(lead.s.agent) && lead.s.agent.length <= 120 && await owns(lead.s)
+      const namePrefix = lead && actor(lead.s.agent) && lead.s.agent.length <= 120 && await owns(lead.s)
         ? `${lead.s.agent}/sub` : stem
-      const base = { sessionID, agent: agent ?? generate(prefix), task, store, child: !!session.parentID, channels: cursors,
+      const base = { sessionID, agent: agent ?? generate(namePrefix), task, store, child: !!session.parentID, channels: cursors,
         harness: pi ? "pi" : "opencode" }
       base.project = projectName(ctx.location)
       base.root = root
@@ -968,21 +1064,49 @@ export async function setupRite(ctx, pi = false) {
           result = await rite(base, "sessions", "attach", "--harness", base.harness, "--kind", "stream", "--session", sessionID)
           break
         } catch (error) {
+          // Our own earlier attachment can hold the name if a crash or a
+          // racing server left an older record behind. No one else owns it.
+          if (returning && !attempt) {
+            const { sessions } = await rite(base, "sessions", "list", "--name", agent)
+            const own = sessions.find(s => s.session === sessionID && s.occupancy === "held")
+            if (!own || (await savedBinding(sessionID))?.attachment !== returning.attachment) throw error
+            // Another server may still be saving that attachment. Record a
+            // handoff first, so it cannot mistake this for an external detach.
+            await ctx.storage.set(retiredKey(own.attachment_id), { ...returning, sleeping: true,
+              attachment: own.attachment_id, key: prefix + sessionID, at: Date.now() })
+            await rite(base, "sessions", "detach", "--attachment", own.attachment_id)
+            continue
+          }
           // Retry only a confirmed collision, never an uncertain attach.
           if (agent || attempt >= 4) throw error
           const { sessions } = await rite(base, "sessions", "list", "--name", base.agent)
           if (!sessions.some(s => s.session !== sessionID && s.occupancy === "held")) throw error
-          base.agent = generate(prefix)
+          base.agent = generate(namePrefix)
         }
       }
-      if (cancel.signal.aborted || (returning && bindings.get(sessionID)?.stopped)) {
+      // /rite off on another server removes the record while we attach.
+      const revoked = returning && (await savedBinding(sessionID))?.attachment !== returning.attachment
+      if (cancel.signal.aborted || revoked || (returning && bindings.get(sessionID)?.stopped)) {
         await rite(base, "sessions", "detach", "--attachment", result.attachment_id)
+        if (revoked) bindings.delete(sessionID)
         return
       }
-      add({ ...base, attachment: result.attachment_id,
+      const attachment = result.attachment_id
+      add({ ...base, attachment, origin: returning?.origin ?? attachment,
         posts: [], queue: [], waits: {}, active: null, unresolved: [], turns: {}, total: 0, paused: null })
       try {
         await current(sessionID).save()
+        const c = current(sessionID)
+        if (!pi) await ctx.storage.set(returning ? currentKey(c.s.origin) : c.key, c.s)
+        // Check after saving. Either we see the marker or newer opt-in here,
+        // or /rite off sees and detaches this attachment.
+        if (returning && await ctx.storage.get(optOut(sessionID))) return await c.stop()
+        if (returning && (await savedBinding(sessionID))?.attachment !== attachment) {
+          // A newer return or opt-in won. Give up only this attachment.
+          c.stopped = true
+          await rite(c.s, "sessions", "detach", "--attachment", attachment)
+          return
+        }
         await advertise(current(sessionID).s, true).catch(report)
       } catch (error) {
         await current(sessionID).stop()
@@ -999,6 +1123,7 @@ export async function setupRite(ctx, pi = false) {
         const now = Date.now()
         if (recentTabs.size >= 512) recentTabs.delete(recentTabs.keys().next().value)
         recentTabs.set(sessionID, now)
+        await adopt(sessionID)
         for (const c of bindings.values()) {
           const s = c.s
           if (c.stopped || c.handoff || s.root !== sessionID || s.completed) continue
@@ -1017,12 +1142,12 @@ export async function setupRite(ctx, pi = false) {
               if (!child) continue
               if (completedChild(child)) {
                 s.completed = true
-                await ctx.storage.set(c.key, s).catch(report)
+                await ctx.storage.set(retiredKey(s.attachment), { ...s, key: c.key, at: Date.now() }).catch(report)
                 continue
               }
             }
-            await attach(s.sessionID, [], s).catch(report)
-          } else if (first) await ctx.storage.set(c.key, s)
+            await wake(s.sessionID).catch(report)
+          } else if (first) await ctx.storage.set(stateKey(s.attachment), s)
         }
         return true
       }),
@@ -1041,16 +1166,30 @@ export async function setupRite(ctx, pi = false) {
       if (!session.time.archived && !session.revert && session.location.directory === ctx.location.directory)
         await command({ sessionID, prompt: { text: "on" } })
     }
+    // An overlapping server can retire a session after this one loaded.
+    async function adopt(sessionID) {
+      if (pi || (bindings.has(sessionID) && !bindings.get(sessionID).stopped)) return
+      const saved = await savedBinding(sessionID)
+      if (saved?.sleeping && saved.sessionID === sessionID && saved.store === store) add(saved, true)
+    }
     // The persisted sleeping record holds identity settings independently
     // of live occupancy. Its old attachment ID only fences overlapping loads.
     async function wake(sessionID, continuation = false) {
+      await adopt(sessionID)
       const c = bindings.get(sessionID)
       if (!c?.s.sleeping || c.stopped || cancel.signal.aborted) return false
+      if (await ctx.storage.get(optOut(sessionID))) {
+        await c.stop()
+        return false
+      }
       const s = c.s
       if (continuation) {
         const session = await liveSession(sessionID)
         if ((session.time.busy ?? 0) <= (session.time.idle ?? 0)) return false
       }
+      // Shutdown may have died between saving this record and detaching. This
+      // releases only the old attachment and is harmless if it is gone.
+      await rite(s, "sessions", "detach", "--attachment", s.attachment)
       await attach(sessionID, [], { ...s, tuiSeen: recentTabs.get(s.root) ?? s.tuiSeen })
       return true
     }
@@ -1378,7 +1517,7 @@ export async function setupRite(ctx, pi = false) {
             }
             if (c.s.paused) return c.save()
             if (interrupted) {
-              if (c.s.active || c.s.resume) return c.stop()
+              if (c.s.active || c.s.resume) return c.sleep()
               c.s.unresolved.push(...c.s.queue.map(item => item.id))
               c.s.queue = []
               c.s.waits = {}
@@ -1441,10 +1580,9 @@ export async function setupRite(ctx, pi = false) {
       // occupancy now; a returning TUI or fresh prompt can activate settings.
       for (const c of bindings.values()) {
         if (!live.has(c) || c.s.sleeping || (c.handoff && c.s.restartUntil > Date.now())) continue
-        await c.sleep().catch(async error => {
-          report(error)
-          await c.stop().catch(report)
-        })
+        // On failure the saved record still names this session. The next
+        // server recovers it, or the lease lapses.
+        await c.sleep().catch(report)
       }
     }
     if (!pi) return async () => {

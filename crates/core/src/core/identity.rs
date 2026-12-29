@@ -3,7 +3,8 @@
 //! Identity is determined by (in order of precedence):
 //! 1. Explicit --agent flag
 //! 2. RITE_AGENT environment variable
-//! 3. AGENT environment variable (generic fallback)
+//! 3. AGENT environment variable (generic fallback), unless it is the flag
+//!    `1`, which OpenCode sets in every shell to say an agent is running
 //! 4. USER environment variable (only when stdout is a TTY — human convenience)
 //!
 //! The TUI's sender is a different rule, [`Identity::user`]: whoever is at
@@ -76,17 +77,38 @@ impl Identity {
     /// Resolve the agent: the explicit name (from `--agent`), else
     /// `RITE_AGENT`, else `AGENT`, else `USER` on a TTY. `None` if no
     /// identity is configured.
+    ///
+    /// `AGENT=1` is a flag, not a name: every agent that lost its identity
+    /// would share it. It resolves to `None` even on a TTY, where falling
+    /// through to `USER` would post an agent's words as the person.
     pub fn resolve(&self, explicit: Option<&str>) -> Option<String> {
-        explicit
+        let named = explicit
             .map(str::to_string)
-            .or_else(|| self.rite_agent.clone())
+            .or_else(|| self.rite_agent.clone());
+        if named.is_none() && self.agent_is_flag() {
+            return None;
+        }
+        named
             .or_else(|| self.agent.clone())
             .or_else(|| self.tty_user.clone())
+    }
+
+    fn agent_is_flag(&self) -> bool {
+        self.agent.as_deref() == Some("1")
     }
 
     /// [`Identity::resolve`], or an error that says how to set one.
     pub fn require(&self, explicit: Option<&str>) -> Result<String> {
         self.resolve(explicit).ok_or_else(|| {
+            if self.agent_is_flag() {
+                return anyhow!(
+                    "This session has no Rite name. AGENT=1 only says that an agent is \
+                     running, so rite won't use it as a name.\n\n\
+                     In OpenCode, ask the user to run /rite on, or /rite on <name> to \
+                     take back an earlier name.\n\
+                     Elsewhere, pass --agent <name> or set RITE_AGENT."
+                );
+            }
             anyhow!(
                 "RITE_AGENT environment variable not set.\n\n\
                  Set your identity:\n  \
@@ -139,6 +161,19 @@ mod tests {
     fn test_agent_env_fallback() {
         let id = ident(None, Some("generic-agent"), Some("user"));
         assert_eq!(id.resolve(None), Some("generic-agent".to_string()));
+    }
+
+    #[test]
+    fn agent_flag_is_not_a_name() {
+        let id = ident(None, Some("1"), Some("human"));
+        assert_eq!(id.resolve(None), None);
+        let error = id.require(None).unwrap_err().to_string();
+        assert!(error.contains("AGENT=1"), "{error}");
+        assert_eq!(id.resolve(Some("me")), Some("me".to_string()));
+        assert_eq!(
+            ident(Some("me"), Some("1"), None).resolve(None),
+            Some("me".to_string())
+        );
     }
 
     #[test]

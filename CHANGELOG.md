@@ -19,6 +19,7 @@ its name needs `/rite on <name>` once.
   Update the OpenCode integration together with the CLI.
 - Rite no longer accepts `AGENT=1` as a name. OpenCode sets it in every shell
   as a flag. Commands that need a name now explain how to set one.
+- Update `zbus`, used for desktop notifications, for RUSTSEC-2026-0724.
 
 ## [0.39.0] - 2026-12-22
 
